@@ -1,0 +1,7 @@
+perf_unavailable=1
+perf_stat_unavailable=1
+strace_unavailable=0
+gprof_bin=/work/build/server-prof
+gprof_bin_exists=1
+gprof_has_pg_mcount=0
+fallback_note=perf_event_open unavailable; gprof binary available at /work/build/server-prof (mcount=0)

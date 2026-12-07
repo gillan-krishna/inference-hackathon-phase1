@@ -46,12 +46,12 @@ RUN set -eu; \
         --enable-all-crypto --enable-opensslextra --enable-opensslall \
         --enable-session-ticket --enable-earlydata --enable-alpn --enable-sni \
         --enable-savesession --enable-savecert --enable-harden \
-        --enable-aesni --enable-sp --enable-sp-asm --disable-ech \
+        --enable-aesni --enable-intelasm --enable-sp --enable-sp-asm --disable-ech \
         --disable-jobserver --disable-rng-autofork --disable-webclient \
         --disable-ocsp --disable-ocspstapling --disable-ocspstapling2 \
         --disable-ocsp-responder --disable-crl --disable-crl-monitor \
         --disable-examples --disable-crypttests --disable-benchmark \
-        CFLAGS="-O3 -fPIC -ffunction-sections -fdata-sections"; \
+        CFLAGS="-O3 -fPIC -ffunction-sections -fdata-sections -DWOLFSSL_NO_GETPID -DWC_RNG_SEED_CB"; \
     make -j4; \
     make install; \
     cd /tmp/dependencies/nghttp3; \

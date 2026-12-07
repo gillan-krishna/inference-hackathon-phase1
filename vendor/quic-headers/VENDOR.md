@@ -5,7 +5,7 @@ Generated offline from our pinned git submodules in `dependencies/` so static an
 - **wolfSSL**
   - url: https://github.com/wolfSSL/wolfssl.git
   - version: v5.9.4-stable (commit 3c5eead44904df64e6a5a1f4ebdce377d35a849a)
-  - sha256: 62747c444fa61fa9caf48b2d47b98418197f203908fe9db42c8161ba2d873473 (wolfssl/options.h)
+  - sha256: 3a367b65492e47db3c5c81b25bc85248b11f0a58e14600f0a98e2e1c694ad560 (wolfssl/options.h)
 
 - **ngtcp2**
   - url: https://github.com/ngtcp2/ngtcp2.git

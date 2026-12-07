@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <time.h>
@@ -278,19 +279,191 @@ static uint64_t hash_stream_key(uint32_t slot_idx, int64_t stream_id)
     return x;
 }
 
-static int fill_secure_random(uint8_t *dest, size_t len)
+typedef struct tr_csprng {
+    uint32_t state[16];
+    uint8_t buf[64];
+    size_t pos;
+    bool initialized;
+} tr_csprng_t;
+
+static _Thread_local tr_csprng_t tls_csprng;
+
+static uint32_t chacha_rotl32(uint32_t v, unsigned int n)
+{
+    return (v << n) | (v >> (32u - n));
+}
+
+static uint32_t chacha_load_le32(const uint8_t *p)
+{
+    return ((uint32_t)p[0]) |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void chacha_store_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void chacha_qr(uint32_t x[16], unsigned int a, unsigned int b,
+                      unsigned int c, unsigned int d)
+{
+    x[a] += x[b]; x[d] = chacha_rotl32(x[d] ^ x[a], 16u);
+    x[c] += x[d]; x[b] = chacha_rotl32(x[b] ^ x[c], 12u);
+    x[a] += x[b]; x[d] = chacha_rotl32(x[d] ^ x[a], 8u);
+    x[c] += x[d]; x[b] = chacha_rotl32(x[b] ^ x[c], 7u);
+}
+
+static void chacha20_refill(tr_csprng_t *rng)
+{
+    uint32_t x[16];
+    (void)memcpy(x, rng->state, sizeof(x));
+
+    for (unsigned int r = 0u; r < 10u; r++) {
+        chacha_qr(x, 0u, 4u, 8u, 12u);
+        chacha_qr(x, 1u, 5u, 9u, 13u);
+        chacha_qr(x, 2u, 6u, 10u, 14u);
+        chacha_qr(x, 3u, 7u, 11u, 15u);
+        chacha_qr(x, 0u, 5u, 10u, 15u);
+        chacha_qr(x, 1u, 6u, 11u, 12u);
+        chacha_qr(x, 2u, 7u, 8u, 13u);
+        chacha_qr(x, 3u, 4u, 9u, 14u);
+    }
+
+    for (unsigned int i = 0u; i < 16u; i++) {
+        chacha_store_le32(rng->buf + ((size_t)i * 4u), x[i] + rng->state[i]);
+    }
+
+    rng->state[12]++;
+    if (rng->state[12] == 0u) {
+        rng->state[13]++;
+    }
+    rng->pos = 0u;
+}
+
+static int os_getrandom_exact(uint8_t *dest, size_t len)
 {
     size_t off = 0u;
     while (off < len) {
-        size_t rem = len - off;
-        int chunk = (rem > 65536u) ? 65536 : (int)rem;
-        if (wolfSSL_RAND_bytes(dest + off, chunk) != 1) {
+        ssize_t n = getrandom(dest + off, len - off, 0u);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             return -1;
         }
-        off += (size_t)chunk;
+        if (n == 0) {
+            return -1;
+        }
+        off += (size_t)n;
     }
     return 0;
 }
+
+static int tr_csprng_init_tls(void)
+{
+    uint8_t seed[40];
+    if (os_getrandom_exact(seed, sizeof(seed)) != 0) {
+        return -1;
+    }
+
+    tls_csprng.state[0] = 0x61707865u;
+    tls_csprng.state[1] = 0x3320646eu;
+    tls_csprng.state[2] = 0x79622d32u;
+    tls_csprng.state[3] = 0x6b206574u;
+    for (unsigned int i = 0u; i < 8u; i++) {
+        tls_csprng.state[4u + i] = chacha_load_le32(seed + ((size_t)i * 4u));
+    }
+    tls_csprng.state[12] = 0u;
+    tls_csprng.state[13] = 0u;
+    tls_csprng.state[14] = chacha_load_le32(seed + 32u);
+    tls_csprng.state[15] = chacha_load_le32(seed + 36u);
+    tls_csprng.pos = sizeof(tls_csprng.buf);
+    tls_csprng.initialized = true;
+    return 0;
+}
+
+static int tr_csprng_fill(uint8_t *dest, size_t len)
+{
+    if (!tls_csprng.initialized) {
+        if (tr_csprng_init_tls() != 0) {
+            return -1;
+        }
+    }
+
+    size_t off = 0u;
+    while (off < len) {
+        if (tls_csprng.pos >= sizeof(tls_csprng.buf)) {
+            chacha20_refill(&tls_csprng);
+        }
+        size_t avail = sizeof(tls_csprng.buf) - tls_csprng.pos;
+        size_t take = (len - off < avail) ? (len - off) : avail;
+        (void)memcpy(dest + off, tls_csprng.buf + tls_csprng.pos, take);
+        tls_csprng.pos += take;
+        off += take;
+    }
+    return 0;
+}
+
+#ifdef WC_RNG_SEED_CB
+static int tr_wolfssl_seed_cb(OS_Seed *os, byte *seed, word32 sz)
+{
+    (void)os;
+    if (seed == NULL) {
+        return -1;
+    }
+    return (tr_csprng_fill((uint8_t *)seed, (size_t)sz) == 0) ? 0 : -1;
+}
+#endif
+
+static int fill_secure_random(uint8_t *dest, size_t len)
+{
+    return tr_csprng_fill(dest, len);
+}
+
+static void *tr_mem_malloc(size_t size, void *user_data)
+{
+    (void)user_data;
+    return alloc_pool_malloc(size);
+}
+
+static void tr_mem_free(void *ptr, void *user_data)
+{
+    (void)user_data;
+    alloc_pool_free(ptr);
+}
+
+static void *tr_mem_calloc(size_t nmemb, size_t size, void *user_data)
+{
+    (void)user_data;
+    return alloc_pool_calloc(nmemb, size);
+}
+
+static void *tr_mem_realloc(void *ptr, size_t size, void *user_data)
+{
+    (void)user_data;
+    return alloc_pool_realloc(ptr, size);
+}
+
+static const ngtcp2_mem g_ngtcp2_mem = {
+    .user_data = NULL,
+    .malloc = tr_mem_malloc,
+    .free = tr_mem_free,
+    .calloc = tr_mem_calloc,
+    .realloc = tr_mem_realloc,
+};
+
+static const nghttp3_mem g_nghttp3_mem = {
+    .user_data = NULL,
+    .malloc = tr_mem_malloc,
+    .free = tr_mem_free,
+    .calloc = tr_mem_calloc,
+    .realloc = tr_mem_realloc,
+};
 
 /* ------------------------------------------------------------------------- */
 /* ODCID open-addressed hash table (backward-shift deletion)                 */
@@ -1562,7 +1735,8 @@ static int setup_httpconn(tr_conn_slot_t *slot)
     settings.qpack_max_dtable_capacity = 4096u;
     settings.qpack_blocked_streams = 100u;
 
-    if (nghttp3_conn_server_new(&slot->httpconn, &g_h3_callbacks, &settings, NULL, slot) != 0) {
+    if (nghttp3_conn_server_new(&slot->httpconn, &g_h3_callbacks, &settings,
+                                &g_nghttp3_mem, slot) != 0) {
         return -1;
     }
 
@@ -1777,7 +1951,19 @@ static int q_stream_stop_sending_cb(ngtcp2_conn *conn, int64_t stream_id,
 static void q_rand_cb(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *rand_ctx)
 {
     (void)rand_ctx;
-    (void)fill_secure_random(dest, destlen);
+    (void)tr_csprng_fill(dest, destlen);
+}
+
+static int q_get_path_challenge_data2_cb(ngtcp2_conn *conn,
+                                         ngtcp2_path_challenge_data *data,
+                                         void *user_data)
+{
+    (void)conn;
+    (void)user_data;
+    if (tr_csprng_fill(data->data, NGTCP2_PATH_CHALLENGE_DATALEN) != 0) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
 }
 
 static int q_get_new_cid2_cb(ngtcp2_conn *conn, ngtcp2_cid *cid,
@@ -1889,7 +2075,7 @@ static const ngtcp2_callbacks g_q_callbacks = {
     .version_negotiation = ngtcp2_crypto_version_negotiation_cb,
     .recv_tx_key = q_recv_tx_key_cb,
     .get_new_connection_id2 = q_get_new_cid2_cb,
-    .get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb,
+    .get_path_challenge_data2 = q_get_path_challenge_data2_cb,
     .stream_close2 = q_stream_close2_cb,
     .rand = q_rand_cb,
 };
@@ -1968,7 +2154,7 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
     path.user_data = w;
 
     if (ngtcp2_conn_server_new(&slot->conn, &hd->scid, &scid, &path, hd->version,
-                               &g_q_callbacks, &settings, &params, NULL, slot) != 0) {
+                               &g_q_callbacks, &settings, &params, &g_ngtcp2_mem, slot) != 0) {
         destroy_conn_slot(w, slot);
         return NULL;
     }
@@ -2672,10 +2858,17 @@ int transport_run(const transport_deps_t *deps)
         return -1;
     }
 
+    (void)wolfSSL_SetAllocators(alloc_pool_malloc, alloc_pool_free, alloc_pool_realloc);
+
     if (wolfSSL_Init() != WOLFSSL_SUCCESS) {
         (void)fprintf(stderr, "transport: wolfSSL_Init failed\n");
         return -1;
     }
+
+#ifdef WC_RNG_SEED_CB
+    /* wolfSSL_Init() resets seedCb to wc_GenerateSeed; install ours after init. */
+    (void)wc_SetSeed_Cb(tr_wolfssl_seed_cb);
+#endif
 
     uint32_t cpu_ids[TR_MAX_WORKERS];
     uint32_t cpu_count = collect_affinity_cpus(cpu_ids, TR_MAX_WORKERS);
@@ -2694,7 +2887,7 @@ int transport_run(const transport_deps_t *deps)
     size_t cap = alloc_capacity_bytes();
     size_t used = alloc_used_bytes();
     size_t avail = (cap > used) ? (cap - used) : 0u;
-    size_t budget_per_worker = avail / (size_t)worker_count;
+    size_t budget_per_worker = ((avail * 3u) / 4u) / (size_t)worker_count;
 
     for (uint32_t i = 0u; i < worker_count; i++) {
         tr_worker_t *w = &workers[i];

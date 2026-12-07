@@ -456,6 +456,7 @@ run_conformance_stage() {
         echo "== Running kit/conformance.py against ASan/UBSan server =="
         docker run -d --name "$srv_cname" --cpuset-cpus "$OUT_SRV_CPUS" --memory "$SRV_MEM" --memory-swap "$SRV_MEM" \
             --pids-limit 4096 --ulimit nofile=1048576:1048576 --user 10001:10001 \
+            --security-opt seccomp=unconfined \
             -e PORT=8443 -e MODELS_DIR=/models \
             -e TLS_CERT_FILE=/certs/server.crt -e TLS_KEY_FILE=/certs/server.key \
             -e DATA_DIR=/data -e SINK_DIR=/sinks \
@@ -465,14 +466,15 @@ run_conformance_stage() {
             -v "$HOST_ROOT:/work:ro" \
             -v "$HOST_MODELS:/models:ro" -v "$HOST_CERTS:/certs:ro" \
             -v "$HOST_DATA:/data:ro" -v "$host_sinks:/sinks" \
-            --entrypoint "$asan_bin" "$LAB_IMAGE" >/dev/null
+            --entrypoint setarch "$LAB_IMAGE" x86_64 -R "$asan_bin" >/dev/null
     else
         echo "== Running kit/conformance.py against candidate server =="
         start_scratch_server "$CAND_IMAGE" "$srv_cname" "$OUT_SRV_CPUS" "$SRV_MEM" "$sinks_dir" 4
     fi
 
     if ! wait_ready_container "$srv_cname"; then
-        docker logs "$srv_cname" > "$OUT_DIR/conformance_server.log" 2>&1 || true
+        docker stop -t 2 "$srv_cname" >/dev/null 2>&1 || true
+        docker logs --tail 200 "$srv_cname" > "$OUT_DIR/conformance_server.log" 2>&1 || true
         docker rm -f "$srv_cname" >/dev/null 2>&1 || true
         echo "FAIL" > "$OUT_DIR/asan_status.txt"
         return 0

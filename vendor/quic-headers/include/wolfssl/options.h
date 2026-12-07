@@ -596,6 +596,12 @@ extern "C" {
 #undef  HAVE_WC_INTROSPECTION
 #define HAVE_WC_INTROSPECTION
 
+#undef  WOLFSSL_NO_GETPID
+#define WOLFSSL_NO_GETPID
+
+#undef  WC_RNG_SEED_CB
+#define WC_RNG_SEED_CB
+
 
 #ifdef __cplusplus
 }

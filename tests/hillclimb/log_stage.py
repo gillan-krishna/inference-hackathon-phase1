@@ -203,11 +203,13 @@ def build_candidate_record(
     scores = report.get("scores") or {}
 
     requests_ok = syscalls.get("requests_ok") or 0
-    getpid_cnt = raw_counts.get("getpid")
-    getrandom_cnt = raw_counts.get("getrandom")
+    getpid_cnt = int(raw_counts.get("getpid", 0) or 0)
+    getrandom_cnt = int(raw_counts.get("getrandom", 0) or 0)
     rng_per_req: float | None = None
-    if requests_ok and getpid_cnt is not None and getrandom_cnt is not None:
+    mprotect_cnt: int | None = None
+    if requests_ok:
         rng_per_req = round(float(getpid_cnt + getrandom_cnt) / float(requests_ok), 4)
+        mprotect_cnt = int(raw_counts.get("mprotect", 0) or 0)
 
     binary_size: int | None = None
     if args.binary:
@@ -242,7 +244,7 @@ def build_candidate_record(
         "rng_syscalls_per_req": rng_per_req,
         "write_per_req": rround(syscalls.get("write_per_req"), 4),
         "pread64_per_req": rround(syscalls.get("pread64_per_req"), 4),
-        "mprotect_calls": raw_counts.get("mprotect"),
+        "mprotect_calls": mprotect_cnt,
         "worker_cpu_skew_ratio": rround(telemetry.get("worker_cpu_skew_ratio"), 2),
         "rss_mib": rround(telemetry.get("rss_mib"), 2),
         "cgroup_peak_mib": rround(telemetry.get("cgroup_peak_mib"), 2),

@@ -11,6 +11,7 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | `S0` | `S0-nginx` | `3ace454` | `fast` | 195.9 | 327.8 | 516.4 | — | — | 147.46 | 1,556.48 | 1.00x | ref |
 | `S1` | `S1-c17-base` | `9cd74cb` | `fast` | 4,507.1 | 7,874.5 | 12,765.0 | 14,936.3 | 33,740.8 | 8.96 | 25.09 | 24.68x | PASS |
+| `S2` | `S2-rng-arena-asm` | `b7b3b74` | `fast` | 4,144.0 | 6,777.1 | 11,213.5 | 14,182.8 | 32,826.4 | 8.58 | 38.91 | 21.71x | PASS |
 
 ---
 
@@ -20,6 +21,7 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
 | `S0` | — | — | — | — | — | — | — | —x | — |
 | `S1` | +2371.9% (better) | -98.4% (better) | 0.9847 | 0.4512 | 0.2034 | 0.0537 | 728 | 170.0x | 22.98 |
+| `S2` | -12.2% (worse) | +55.1% (worse) | 0.4007 | 0.0000 | 0.1820 | 0.0521 | 0 | 162.0x | 22.86 |
 
 ---
 
@@ -29,44 +31,44 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 ```mermaid
 xychart-beta
     title "Fast-Mode Throughput by Stage (RPS)"
-    x-axis ["S0-nginx", "S1-c17-base"]
+    x-axis ["S0-nginx", "S1-c17-base", "S2-rng-arena-asm"]
     y-axis "Throughput RPS" 0 --> 15000
-    bar [516.4, 12765.0]
-    line [327.8, 7874.5]
-    line [195.9, 4507.1]
+    bar [516.4, 12765.0, 11213.5]
+    line [327.8, 7874.5, 6777.1]
+    line [195.9, 4507.1, 4144.0]
 ```
 
 ### Graph 2: Clean Zero-Slow 4-Core RPS vs. 8-Core Projection (C17 Stages)
 ```mermaid
 xychart-beta
     title "Clean 4c RPS vs. 8-Core Projected RPS"
-    x-axis ["S1-c17-base"]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm"]
     y-axis "Throughput RPS" 0 --> 75000
-    bar [33740.8]
-    line [14936.3]
-    line [8435.2]
+    bar [33740.8, 32826.4]
+    line [14936.3, 14182.8]
+    line [8435.2, 7863.3]
 ```
 
 ### Graph 3: 4-Core Latency Reduction (`p50` & `p99` ms, C17 Stages)
 ```mermaid
 xychart-beta
     title "4-Core Tail & Median Latency by Stage (ms)"
-    x-axis ["S1-c17-base"]
-    y-axis "Latency ms" 0 --> 50
-    bar [25.09]
-    line [8.96]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm"]
+    y-axis "Latency ms" 0 --> 70
+    bar [25.09, 38.91]
+    line [8.96, 8.58]
 ```
 
 ### Graph 4: 4-Core Syscall Efficiency (`total`, `rng`, `write`, `pread64` per req)
 ```mermaid
 xychart-beta
     title "Syscalls per Request by Stage"
-    x-axis ["S1-c17-base"]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm"]
     y-axis "Syscalls per Request" 0 --> 1.2
-    bar [0.9847]
-    line [0.4512]
-    line [0.2034]
-    line [0.0537]
+    bar [0.9847, 0.4007]
+    line [0.4512, 0.0]
+    line [0.2034, 0.182]
+    line [0.0537, 0.0521]
 ```
 
 ---
@@ -85,3 +87,10 @@ xychart-beta
 - **What Was Modified:** ngtcp2+nghttp3+wolfSSL server, O3+gc-sections, wolfSSL explicit flags, static release
 - **Files Touched:** `src/*.c,include/*.h,Dockerfile.build,Makefile`
 - **Achieved Snapshot:** 4c fast `12,765.0` RPS (`p50=8.96 ms`, `p99=25.09 ms`), clean 4c `14,936.3` RPS, 8c proj `33,740.8` RPS, skew `170.0x`
+
+### `S2` — Zero-syscall CSPRNG + R3 slab pool + wolfSSL intelasm
+- **Run ID:** `20261207T135228Z-1716-fast` (`mode=fast`, `sha=b7b3b74`)
+- **Binary Size:** `6,171,504` bytes (`5.89 MiB`)
+- **What Was Modified:** Thread-local ChaCha20 CSPRNG, post-init wc_SetSeed_Cb, -DWOLFSSL_NO_GETPID, --enable-intelasm, lock-free R3 slab allocator wired to wolfSSL/ngtcp2/nghttp3
+- **Files Touched:** `Dockerfile.build,tests/hillclimb/Dockerfile.lab,src/alloc.c,include/alloc.h,src/transport.c,include/quic_sys.h,vendor/quic-headers/include/wolfssl/options.h`
+- **Achieved Snapshot:** 4c fast `11,213.5` RPS (`p50=8.58 ms`, `p99=38.91 ms`), clean 4c `14,182.8` RPS, 8c proj `32,826.4` RPS, skew `162.0x`
