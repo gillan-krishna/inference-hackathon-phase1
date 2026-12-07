@@ -34,6 +34,21 @@ static int write_all_fd(int fd, const char *buf, size_t len) {
 }
 
 static size_t format_u32_dec(uint32_t val, char *out) {
+    if (val < 10u) {
+        out[0] = (char)('0' + (int)val);
+        return 1u;
+    }
+    if (val < 100u) {
+        out[0] = (char)('0' + (int)(val / 10u));
+        out[1] = (char)('0' + (int)(val % 10u));
+        return 2u;
+    }
+    if (val < 1000u) {
+        out[0] = (char)('0' + (int)(val / 100u));
+        out[1] = (char)('0' + (int)((val / 10u) % 10u));
+        out[2] = (char)('0' + (int)(val % 10u));
+        return 3u;
+    }
     char tmp[16];
     size_t n = 0u;
     do {
@@ -109,6 +124,7 @@ int sink_writer_init(sink_writer_t *w, const char *sink_dir, size_t batch_cap) {
         w->batch_bufs[k] = NULL;
         w->batch_len[k] = 0u;
     }
+    w->dirty_mask = 0u;
 
     size_t cap = (batch_cap == 0u) ? SINK_DEFAULT_BATCH_CAP : batch_cap;
     w->batch_cap = cap;
@@ -153,6 +169,7 @@ void sink_writer_close(sink_writer_t *w) {
         w->batch_len[k] = 0u;
     }
     w->batch_cap = 0u;
+    w->dirty_mask = 0u;
 }
 
 int sink_stage_matches(sink_writer_t *w,
@@ -199,6 +216,7 @@ int sink_stage_matches(sink_writer_t *w,
                     return -1;
                 }
                 w->batch_len[s] = 0u;
+                w->dirty_mask &= (uint8_t)~(1u << s);
             }
         }
 
@@ -231,6 +249,7 @@ int sink_stage_matches(sink_writer_t *w,
                                           rule_len,
                                           matches[i].raw_value);
         w->batch_len[s] += written;
+        w->dirty_mask |= (uint8_t)(1u << s);
     }
 
     return 0;
@@ -240,9 +259,16 @@ int sink_flush_all(sink_writer_t *w) {
     if (w == NULL) {
         return -1;
     }
+    uint8_t mask = w->dirty_mask;
+    if (mask == 0u) {
+        return 0;
+    }
 
     int rc = 0;
     for (size_t k = 0u; k < (size_t)SINK_FILE_COUNT; k++) {
+        if ((mask & (uint8_t)(1u << k)) == 0u) {
+            continue;
+        }
         if (w->batch_len[k] > 0u) {
             if (w->fds[k] < 0 || w->batch_bufs[k] == NULL) {
                 rc = -1;
@@ -254,6 +280,7 @@ int sink_flush_all(sink_writer_t *w) {
             }
             w->batch_len[k] = 0u;
         }
+        w->dirty_mask &= (uint8_t)~(1u << k);
     }
     return rc;
 }

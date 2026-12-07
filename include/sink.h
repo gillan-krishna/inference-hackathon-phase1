@@ -13,6 +13,7 @@ typedef struct sink_writer {
     char *batch_bufs[SINK_FILE_COUNT];
     size_t batch_cap;
     size_t batch_len[SINK_FILE_COUNT];
+    uint8_t dirty_mask;
 } sink_writer_t;
 
 int sink_writer_init(sink_writer_t *w, const char *sink_dir, size_t batch_cap);

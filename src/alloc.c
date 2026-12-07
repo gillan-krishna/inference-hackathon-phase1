@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "alloc.h"
 
 #include <errno.h>
@@ -6,6 +10,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 #if defined(__SANITIZE_ADDRESS__)
 #include <sanitizer/asan_interface.h>
@@ -50,6 +58,7 @@ static const size_t k_class_caps[ALLOC_NUM_CLASSES] = {
 static unsigned char *g_arena_base = NULL;
 static size_t g_arena_cap = 0u;
 static size_t g_arena_used = 0u;
+static bool g_arena_mmap = false;
 
 static _Alignas(64) alloc_pool_t g_pools[ALLOC_MAX_POOLS];
 static uint32_t g_pool_count = 0u;
@@ -58,9 +67,36 @@ static uint32_t g_pool_gen = 1u;
 static _Thread_local int32_t tls_pool_id = -1;
 static _Thread_local uint32_t tls_pool_gen = 0u;
 
+static size_t detect_cgroup_default_mb(void) {
+#ifdef __linux__
+    FILE *fp = fopen("/sys/fs/cgroup/memory.max", "r");
+    if (fp != NULL) {
+        char buf[64];
+        size_t n = fread(buf, 1u, sizeof(buf) - 1u, fp);
+        (void)fclose(fp);
+        buf[n] = '\0';
+        if (buf[0] >= '0' && buf[0] <= '9') {
+            char *end = NULL;
+            errno = 0;
+            unsigned long long limit_bytes = strtoull(buf, &end, 10);
+            if (errno == 0 && end != buf && limit_bytes > 0ull) {
+                unsigned long long half_mb = (limit_bytes / 2ull) / (unsigned long long)ALLOC_BYTES_PER_MIB;
+                if (half_mb < (unsigned long long)ALLOC_MIN_MEM_MB) {
+                    return ALLOC_MIN_MEM_MB;
+                }
+                if (half_mb < (unsigned long long)ALLOC_DEFAULT_MEM_MB) {
+                    return (size_t)half_mb;
+                }
+            }
+        }
+    }
+#endif
+    return ALLOC_DEFAULT_MEM_MB;
+}
+
 static size_t parse_mem_mb(const char *env_val) {
     if (env_val == NULL || env_val[0] == '\0') {
-        return ALLOC_DEFAULT_MEM_MB;
+        return detect_cgroup_default_mb();
     }
 
     const char *p = env_val;
@@ -97,7 +133,23 @@ void alloc_init(void) {
     }
 
     size_t cap_bytes = mem_mb * ALLOC_BYTES_PER_MIB;
-    unsigned char *buf = calloc((size_t)1u, cap_bytes);
+    unsigned char *buf = NULL;
+    bool used_mmap = false;
+
+#ifdef __linux__
+    void *mapped = mmap(NULL, cap_bytes, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, (off_t)0);
+    if (mapped != MAP_FAILED) {
+        buf = (unsigned char *)mapped;
+        used_mmap = true;
+#ifdef MADV_HUGEPAGE
+        (void)madvise(mapped, cap_bytes, MADV_HUGEPAGE);
+#endif
+    }
+#endif
+    if (buf == NULL) {
+        buf = (unsigned char *)calloc((size_t)1u, cap_bytes);
+    }
     if (buf == NULL) {
         (void)fprintf(stderr, "alloc_init: failed to allocate %zu bytes\n", cap_bytes);
         exit(EXIT_FAILURE);
@@ -106,6 +158,7 @@ void alloc_init(void) {
     g_arena_base = buf;
     g_arena_cap = cap_bytes;
     g_arena_used = 0u;
+    g_arena_mmap = used_mmap;
 
     (void)memset(g_pools, 0, sizeof(g_pools));
     __atomic_store_n(&g_pool_count, 0u, __ATOMIC_RELEASE);
@@ -126,11 +179,20 @@ void alloc_init(void) {
 void alloc_shutdown(void) {
     if (g_arena_base != NULL) {
         ALLOC_ASAN_UNPOISON(g_arena_base, g_arena_cap);
+#ifdef __linux__
+        if (g_arena_mmap) {
+            (void)munmap(g_arena_base, g_arena_cap);
+        } else {
+            free(g_arena_base);
+        }
+#else
         free(g_arena_base);
+#endif
     }
     g_arena_base = NULL;
     g_arena_cap = 0u;
     g_arena_used = 0u;
+    g_arena_mmap = false;
     (void)memset(g_pools, 0, sizeof(g_pools));
     __atomic_store_n(&g_pool_count, 0u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_pool_gen, 1u, __ATOMIC_RELEASE);
@@ -188,12 +250,14 @@ size_t alloc_used_bytes(void) {
 /* ------------------------------------------------------------------------- */
 
 static int32_t size_to_class(size_t size) {
-    for (uint32_t i = 0u; i < ALLOC_NUM_CLASSES; i++) {
-        if (size <= k_class_caps[i]) {
-            return (int32_t)i;
-        }
+    if (size <= 32u) {
+        return 0;
     }
-    return -1;
+    if (size > 65536u) {
+        return -1;
+    }
+    unsigned int lz = (unsigned int)__builtin_clzll((unsigned long long)(size - 1u));
+    return (int32_t)(59u - lz);
 }
 
 static size_t class_refill_count(uint32_t class_idx) {

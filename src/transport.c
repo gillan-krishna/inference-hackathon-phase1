@@ -2941,6 +2941,9 @@ static void *worker_thread_main(void *arg)
             break;
         }
         if (nfds == 0) {
+            if (w->worker_id == 0u) {
+                store_pre_reduce_step(w->store);
+            }
             continue;
         }
 

@@ -13,10 +13,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define STORE_SCORE_UNSET UINT64_C(0x7ff8000000000001)
+#define STORE_SCAN_BUF_BYTES ((size_t)65536u)
+#define STORE_FADVISE_GRANULARITY ((uint64_t)1024u * 1024u)
+
 _Static_assert(sizeof(store_index_entry_t) == STORE_INDEX_ENTRY_BYTES,
                "store_index_entry_t must match on-disk 16-byte layout");
-_Static_assert((STORE_CACHE_SLOTS & (STORE_CACHE_SLOTS - 1u)) == 0u,
-               "STORE_CACHE_SLOTS must be a power of 2");
+_Static_assert((STORE_CACHE_SETS & (STORE_CACHE_SETS - 1u)) == 0u,
+               "STORE_CACHE_SETS must be a power of 2");
+_Static_assert(sizeof(store_cache_set_t) == 128u,
+               "store_cache_set_t must be 128 bytes (2 cache lines)");
 
 static uint32_t read_le_u32(const unsigned char *p) {
     return ((uint32_t)p[0]) |
@@ -34,6 +40,29 @@ static uint64_t read_le_u64(const unsigned char *p) {
            ((uint64_t)p[5] << 40u) |
            ((uint64_t)p[6] << 48u) |
            ((uint64_t)p[7] << 56u);
+}
+
+static uint64_t double_to_bits(double v) {
+    uint64_t bits = 0u;
+    (void)memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+static double bits_to_double(uint64_t bits) {
+    double v = 0.0;
+    (void)memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+static double sum_f32_le(const unsigned char *p, size_t count) {
+    double sum = 0.0;
+    for (size_t i = 0u; i < count; i++) {
+        float f = 0.0f;
+        uint32_t bits = read_le_u32(p + (i * (size_t)4u));
+        (void)memcpy(&f, &bits, sizeof(f));
+        sum += (double)f;
+    }
+    return sum;
 }
 
 static int pread_exact(int fd, unsigned char *buf, size_t len, uint64_t offset) {
@@ -59,6 +88,247 @@ static int pread_exact(int fd, unsigned char *buf, size_t len, uint64_t offset) 
         done += (size_t)rc;
     }
     return 0;
+}
+
+static size_t store_cache_set_index(uint64_t key) {
+    uint64_t h = (key * UINT64_C(11400714819323198485)) >> 48u;
+    return (size_t)(h & (uint64_t)(STORE_CACHE_SETS - 1u));
+}
+
+static bool store_cache_probe(const entity_store_t *store, uint64_t key, double *out_score) {
+    if (store->cache == NULL) {
+        return false;
+    }
+    store_cache_set_t *set = &store->cache[store_cache_set_index(key)];
+    uint64_t s1 = __atomic_load_n(&set->seq, __ATOMIC_ACQUIRE);
+    if ((s1 & 1ull) != 0ull || s1 == 0ull) {
+        return false;
+    }
+    uint32_t valid_mask = __atomic_load_n(&set->meta, __ATOMIC_RELAXED) & 0xfu;
+    for (unsigned int w = 0u; w < STORE_CACHE_WAYS; w++) {
+        if ((valid_mask & (1u << w)) == 0u) {
+            continue;
+        }
+        if (__atomic_load_n(&set->keys[w], __ATOMIC_RELAXED) == key) {
+            double c_score = 0.0;
+            __atomic_load(&set->scores[w], &c_score, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            uint64_t s2 = __atomic_load_n(&set->seq, __ATOMIC_RELAXED);
+            if (s1 == s2) {
+                *out_score = c_score;
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+static void store_cache_insert(const entity_store_t *store, uint64_t key, double score) {
+    if (store->cache == NULL) {
+        return;
+    }
+    store_cache_set_t *set = &store->cache[store_cache_set_index(key)];
+    uint64_t s1 = __atomic_load_n(&set->seq, __ATOMIC_RELAXED);
+    if ((s1 & 1ull) != 0ull) {
+        return;
+    }
+    if (!__atomic_compare_exchange_n(&set->seq,
+                                     &s1,
+                                     s1 + 1ull,
+                                     false,
+                                     __ATOMIC_ACQUIRE,
+                                     __ATOMIC_RELAXED)) {
+        return;
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+
+    uint32_t meta = set->meta;
+    uint32_t valid_mask = meta & 0xfu;
+    uint32_t rr = (meta >> 4u) & 3u;
+    unsigned int target = STORE_CACHE_WAYS;
+
+    for (unsigned int w = 0u; w < STORE_CACHE_WAYS; w++) {
+        if ((valid_mask & (1u << w)) != 0u && set->keys[w] == key) {
+            target = w;
+            break;
+        }
+    }
+    if (target == STORE_CACHE_WAYS) {
+        for (unsigned int w = 0u; w < STORE_CACHE_WAYS; w++) {
+            if ((valid_mask & (1u << w)) == 0u) {
+                target = w;
+                break;
+            }
+        }
+    }
+    if (target == STORE_CACHE_WAYS) {
+        target = rr;
+        rr = (rr + 1u) & 3u;
+    }
+
+    __atomic_store_n(&set->keys[target], key, __ATOMIC_RELAXED);
+    __atomic_store(&set->scores[target], &score, __ATOMIC_RELAXED);
+    valid_mask |= (1u << target);
+    __atomic_store_n(&set->meta, valid_mask | (rr << 4u), __ATOMIC_RELAXED);
+    __atomic_store_n(&set->seq, s1 + 2ull, __ATOMIC_RELEASE);
+}
+
+static int store_find_index(const entity_store_t *store,
+                            uint64_t key,
+                            uint64_t *out_idx,
+                            uint64_t *out_offset,
+                            bool *out_found) {
+    uint64_t lo = 0u;
+    uint64_t hi = store->count;
+
+    if (store->index_entries != NULL) {
+        if (store->prefix_hi != NULL) {
+            uint32_t bucket = (uint32_t)(key >> 48u);
+            lo = (uint64_t)store->prefix_hi[bucket];
+            hi = (uint64_t)store->prefix_hi[bucket + 1u];
+        }
+        while (lo < hi) {
+            uint64_t mid = lo + ((hi - lo) >> 1u);
+            uint64_t mid_key = store->index_entries[mid].key;
+            if (mid_key == key) {
+                *out_idx = mid;
+                *out_offset = store->index_entries[mid].record_offset;
+                *out_found = true;
+                return 0;
+            }
+            if (mid_key < key) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        *out_found = false;
+        return 0;
+    }
+
+    unsigned char entry_buf[STORE_INDEX_ENTRY_BYTES];
+    while (lo < hi) {
+        uint64_t mid = lo + ((hi - lo) >> 1u);
+        uint64_t off = store->index_offset + (mid * (uint64_t)STORE_INDEX_ENTRY_BYTES);
+        if (pread_exact(store->fd, entry_buf, STORE_INDEX_ENTRY_BYTES, off) != 0) {
+            return -1;
+        }
+        uint64_t mid_key = read_le_u64(entry_buf);
+        if (mid_key == key) {
+            *out_idx = mid;
+            *out_offset = read_le_u64(entry_buf + 8u);
+            *out_found = true;
+            return 0;
+        }
+        if (mid_key < key) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+
+    *out_found = false;
+    return 0;
+}
+
+static void store_drop_page_cache(int fd, uint64_t off, uint64_t len) {
+#ifdef __linux__
+    if (len > 0u && off <= (uint64_t)INT64_MAX && len <= (uint64_t)INT64_MAX) {
+        (void)posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
+    }
+#else
+    (void)fd;
+    (void)off;
+    (void)len;
+#endif
+}
+
+static void store_pre_reduce_bytes(const entity_store_t *store, uint64_t budget_bytes, bool seed_cache) {
+    if (store == NULL || store->fd < 0 || store->bg == NULL || store->bg->done ||
+        store->index_entries == NULL || store->precomputed_bits == NULL) {
+        return;
+    }
+
+    store_bg_state_t *bg = store->bg;
+    unsigned char buf[STORE_SCAN_BUF_BYTES];
+    uint64_t win_off = 0u;
+    size_t win_len = 0u;
+    uint64_t processed = 0u;
+
+    while (processed < budget_bytes && bg->next_idx < store->count) {
+        uint64_t idx = bg->next_idx;
+        uint64_t key = store->index_entries[idx].key;
+        uint64_t roff = store->index_entries[idx].record_offset;
+        bg->next_idx = idx + 1u;
+
+        if (roff < store->records_offset || roff >= store->file_size ||
+            store->file_size - roff < (uint64_t)STORE_RECORD_HEAD_BYTES) {
+            continue;
+        }
+
+        if (win_len == 0u || roff < win_off ||
+            (roff - win_off) + (uint64_t)STORE_RECORD_HEAD_BYTES > (uint64_t)win_len) {
+            uint64_t remain = store->file_size - roff;
+            size_t chunk_len = (remain > (uint64_t)sizeof(buf)) ? sizeof(buf) : (size_t)remain;
+            if (pread_exact(store->fd, buf, chunk_len, roff) != 0) {
+                bg->done = true;
+                break;
+            }
+            win_off = roff;
+            win_len = chunk_len;
+            processed += (uint64_t)chunk_len;
+
+            if (win_off >= bg->advise_pos + STORE_FADVISE_GRANULARITY) {
+                store_drop_page_cache(store->fd, bg->advise_pos, win_off - bg->advise_pos);
+                bg->advise_pos = win_off;
+            }
+        }
+
+        size_t rel = (size_t)(roff - win_off);
+        uint64_t rkey = read_le_u64(buf + rel);
+        uint32_t n = read_le_u32(buf + rel + 8u);
+        if (rkey != key || n < 1u || n > STORE_MAX_VALUES) {
+            continue;
+        }
+        size_t rec_bytes = (size_t)STORE_RECORD_HEAD_BYTES + ((size_t)n * (size_t)4u);
+        if ((uint64_t)rec_bytes > store->file_size - roff) {
+            continue;
+        }
+
+        if (rel + rec_bytes > win_len) {
+            uint64_t remain = store->file_size - roff;
+            size_t chunk_len = (remain > (uint64_t)sizeof(buf)) ? sizeof(buf) : (size_t)remain;
+            if (chunk_len < rec_bytes || pread_exact(store->fd, buf, chunk_len, roff) != 0) {
+                continue;
+            }
+            win_off = roff;
+            win_len = chunk_len;
+            rel = 0u;
+            processed += (uint64_t)chunk_len;
+        }
+
+        double sum = sum_f32_le(buf + rel + STORE_RECORD_HEAD_BYTES, (size_t)n);
+        uint64_t bits = double_to_bits(sum);
+        if (bits != STORE_SCORE_UNSET) {
+            __atomic_store_n(&store->precomputed_bits[idx], bits, __ATOMIC_RELAXED);
+        }
+        if (seed_cache) {
+            store_cache_insert(store, key, sum);
+        }
+    }
+
+    if (bg->next_idx >= store->count) {
+        bg->done = true;
+        if (store->file_size > bg->advise_pos) {
+            store_drop_page_cache(store->fd, bg->advise_pos, store->file_size - bg->advise_pos);
+            bg->advise_pos = store->file_size;
+        }
+    }
+}
+
+void store_pre_reduce_step(const entity_store_t *store) {
+    store_pre_reduce_bytes(store, (uint64_t)STORE_SCAN_BUF_BYTES, false);
 }
 
 static int store_try_load_index(entity_store_t *store) {
@@ -96,6 +366,7 @@ static int store_try_load_index(entity_store_t *store) {
         }
         done += chunk;
     }
+    store_drop_page_cache(store->fd, store->index_offset, (uint64_t)index_bytes);
 
     for (uint64_t i = 0u; i < store->count; i++) {
         const unsigned char *raw = (const unsigned char *)&entries[i];
@@ -126,6 +397,26 @@ static int store_try_load_index(entity_store_t *store) {
         }
     }
 
+    used = alloc_used_bytes();
+    avail = (cap > used) ? (cap - used) : 0u;
+    if (store->count <= (uint64_t)(SIZE_MAX / sizeof(uint64_t))) {
+        size_t score_bytes = (size_t)store->count * sizeof(uint64_t);
+        if (score_bytes <= avail / 4u) {
+            uint64_t *scores = (uint64_t *)alloc_aligned(score_bytes, (size_t)64u);
+            store_bg_state_t *bg = (store_bg_state_t *)alloc_aligned(sizeof(store_bg_state_t), (size_t)64u);
+            if (scores != NULL && bg != NULL) {
+                for (uint64_t i = 0u; i < store->count; i++) {
+                    scores[i] = STORE_SCORE_UNSET;
+                }
+                bg->next_idx = 0u;
+                bg->advise_pos = store->records_offset;
+                bg->done = false;
+                store->precomputed_bits = scores;
+                store->bg = bg;
+            }
+        }
+    }
+
     return 0;
 }
 
@@ -142,6 +433,8 @@ int store_open(entity_store_t *store, const char *data_dir) {
     store->index_entries = NULL;
     store->prefix_hi = NULL;
     store->cache = NULL;
+    store->precomputed_bits = NULL;
+    store->bg = NULL;
 
     char path[1024];
     int path_len = snprintf(path, sizeof(path), "%s/entities.store", data_dir);
@@ -185,8 +478,8 @@ int store_open(entity_store_t *store, const char *data_dir) {
         return -1;
     }
 
-    size_t cache_bytes = (size_t)STORE_CACHE_SLOTS * sizeof(store_cache_slot_t);
-    store_cache_slot_t *cache = (store_cache_slot_t *)alloc_aligned(cache_bytes, (size_t)64u);
+    size_t cache_bytes = (size_t)STORE_CACHE_SETS * sizeof(store_cache_set_t);
+    store_cache_set_t *cache = (store_cache_set_t *)alloc_aligned(cache_bytes, (size_t)64u);
     if (cache == NULL) {
         (void)close(fd);
         return -1;
@@ -203,6 +496,16 @@ int store_open(entity_store_t *store, const char *data_dir) {
     if (store_try_load_index(store) != 0) {
         store_close(store);
         return -1;
+    }
+
+    if (store->precomputed_bits != NULL && store->bg != NULL &&
+        store->count <= (uint64_t)STORE_SYNC_PREREDUCE_MAX_COUNT &&
+        store->file_size <= STORE_SYNC_PREREDUCE_MAX_BYTES) {
+        store_pre_reduce_bytes(store, UINT64_MAX, true);
+    } else {
+#ifdef __linux__
+        (void)posix_fadvise(store->fd, (off_t)0, (off_t)0, POSIX_FADV_RANDOM);
+#endif
     }
 
     return 0;
@@ -223,61 +526,8 @@ void store_close(entity_store_t *store) {
     store->index_entries = NULL;
     store->prefix_hi = NULL;
     store->cache = NULL;
-}
-
-static int store_find_record_offset(const entity_store_t *store,
-                                    uint64_t key,
-                                    uint64_t *out_offset,
-                                    bool *out_found) {
-    uint64_t lo = 0u;
-    uint64_t hi = store->count;
-
-    if (store->index_entries != NULL) {
-        if (store->prefix_hi != NULL) {
-            uint32_t bucket = (uint32_t)(key >> 48u);
-            lo = (uint64_t)store->prefix_hi[bucket];
-            hi = (uint64_t)store->prefix_hi[bucket + 1u];
-        }
-        while (lo < hi) {
-            uint64_t mid = lo + ((hi - lo) >> 1u);
-            uint64_t mid_key = store->index_entries[mid].key;
-            if (mid_key == key) {
-                *out_offset = store->index_entries[mid].record_offset;
-                *out_found = true;
-                return 0;
-            }
-            if (mid_key < key) {
-                lo = mid + 1u;
-            } else {
-                hi = mid;
-            }
-        }
-        *out_found = false;
-        return 0;
-    }
-
-    unsigned char entry_buf[STORE_INDEX_ENTRY_BYTES];
-    while (lo < hi) {
-        uint64_t mid = lo + ((hi - lo) >> 1u);
-        uint64_t off = store->index_offset + (mid * (uint64_t)STORE_INDEX_ENTRY_BYTES);
-        if (pread_exact(store->fd, entry_buf, STORE_INDEX_ENTRY_BYTES, off) != 0) {
-            return -1;
-        }
-        uint64_t mid_key = read_le_u64(entry_buf);
-        if (mid_key == key) {
-            *out_offset = read_le_u64(entry_buf + 8u);
-            *out_found = true;
-            return 0;
-        }
-        if (mid_key < key) {
-            lo = mid + 1u;
-        } else {
-            hi = mid;
-        }
-    }
-
-    *out_found = false;
-    return 0;
+    store->precomputed_bits = NULL;
+    store->bg = NULL;
 }
 
 int store_lookup_score(const entity_store_t *store,
@@ -298,33 +548,32 @@ int store_lookup_score(const entity_store_t *store,
         return 0;
     }
 
+    /* Fast path: probe 4-way set-associative cache BEFORE touching index. */
+    double cached = 0.0;
+    if (store_cache_probe(store, key, &cached)) {
+        *out_score = cached;
+        *out_found = true;
+        return 0;
+    }
+
+    uint64_t entry_idx = 0u;
     uint64_t record_offset = 0u;
     bool found = false;
-    if (store_find_record_offset(store, key, &record_offset, &found) != 0) {
+    if (store_find_index(store, key, &entry_idx, &record_offset, &found) != 0) {
         return -1;
     }
     if (!found) {
         return 0;
     }
 
-    store_cache_slot_t *slot = NULL;
-    uint64_t s1 = 0u;
-    if (store->cache != NULL) {
-        uint64_t h = (key * 11400714819323198485ull) >> 46u;
-        size_t idx = (size_t)(h & (uint64_t)(STORE_CACHE_SLOTS - 1u));
-        slot = &store->cache[idx];
-        s1 = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
-        if ((s1 & 1ull) == 0ull && s1 != 0ull) {
-            uint64_t c_key = __atomic_load_n(&slot->key, __ATOMIC_RELAXED);
-            double c_score = 0.0;
-            __atomic_load(&slot->score, &c_score, __ATOMIC_RELAXED);
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            uint64_t s2 = __atomic_load_n(&slot->seq, __ATOMIC_RELAXED);
-            if (s1 == s2 && c_key == key) {
-                *out_score = c_score;
-                *out_found = true;
-                return 0;
-            }
+    if (store->precomputed_bits != NULL) {
+        uint64_t bits = __atomic_load_n(&store->precomputed_bits[entry_idx], __ATOMIC_RELAXED);
+        if (bits != STORE_SCORE_UNSET) {
+            double score = bits_to_double(bits);
+            store_cache_insert(store, key, score);
+            *out_score = score;
+            *out_found = true;
+            return 0;
         }
     }
 
@@ -353,17 +602,11 @@ int store_lookup_score(const entity_store_t *store,
         return -1;
     }
 
-    double sum = 0.0;
     size_t first_vals_bytes = first_len - (size_t)STORE_RECORD_HEAD_BYTES;
     size_t in_first_bytes = (total_vals_bytes <= first_vals_bytes) ? total_vals_bytes : first_vals_bytes;
     size_t in_first_count = in_first_bytes / (size_t)4u;
 
-    for (size_t i = 0u; i < in_first_count; i++) {
-        float f = 0.0f;
-        uint32_t bits = read_le_u32(buf + STORE_RECORD_HEAD_BYTES + (i * (size_t)4u));
-        (void)memcpy(&f, &bits, sizeof(f));
-        sum += (double)f;
-    }
+    double sum = sum_f32_le(buf + STORE_RECORD_HEAD_BYTES, in_first_count);
 
     if (total_rec_bytes > first_len) {
         size_t tail_bytes = total_rec_bytes - first_len;
@@ -383,20 +626,13 @@ int store_lookup_score(const entity_store_t *store,
         }
     }
 
-    if (slot != NULL && (s1 & 1ull) == 0ull) {
-        uint64_t expected_even = s1;
-        if (__atomic_compare_exchange_n(&slot->seq,
-                                        &expected_even,
-                                        expected_even + 1ull,
-                                        false,
-                                        __ATOMIC_ACQUIRE,
-                                        __ATOMIC_RELAXED)) {
-            __atomic_thread_fence(__ATOMIC_RELEASE);
-            __atomic_store_n(&slot->key, key, __ATOMIC_RELAXED);
-            __atomic_store(&slot->score, &sum, __ATOMIC_RELAXED);
-            __atomic_store_n(&slot->seq, expected_even + 2ull, __ATOMIC_RELEASE);
+    if (store->precomputed_bits != NULL) {
+        uint64_t bits = double_to_bits(sum);
+        if (bits != STORE_SCORE_UNSET) {
+            __atomic_store_n(&store->precomputed_bits[entry_idx], bits, __ATOMIC_RELAXED);
         }
     }
+    store_cache_insert(store, key, sum);
 
     *out_score = sum;
     *out_found = true;

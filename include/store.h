@@ -10,19 +10,31 @@
 #define STORE_RECORD_HEAD_BYTES 16u
 #define STORE_MAX_VALUES 4096u
 #define STORE_MAGIC_STR "P1STORE1"
-#define STORE_CACHE_SLOTS 262144u
+#define STORE_CACHE_SETS 65536u
+#define STORE_CACHE_WAYS 4u
 #define STORE_PREFIX_BUCKETS 65536u
+#define STORE_SYNC_PREREDUCE_MAX_COUNT 200000u
+#define STORE_SYNC_PREREDUCE_MAX_BYTES ((uint64_t)256u * 1024u * 1024u)
 
 typedef struct store_index_entry {
     uint64_t key;
     uint64_t record_offset;
 } store_index_entry_t;
 
-typedef struct store_cache_slot {
+typedef struct store_cache_set {
     uint64_t seq;
-    uint64_t key;
-    double score;
-} store_cache_slot_t;
+    uint32_t meta;
+    uint32_t pad0;
+    uint64_t keys[STORE_CACHE_WAYS];
+    double scores[STORE_CACHE_WAYS];
+    uint8_t pad_tail[48];
+} store_cache_set_t;
+
+typedef struct store_bg_state {
+    uint64_t next_idx;
+    uint64_t advise_pos;
+    bool done;
+} store_bg_state_t;
 
 typedef struct entity_store {
     int fd;
@@ -32,12 +44,15 @@ typedef struct entity_store {
     uint64_t file_size;
     const store_index_entry_t *index_entries;
     uint32_t *prefix_hi;
-    store_cache_slot_t *cache;
+    store_cache_set_t *cache;
+    uint64_t *precomputed_bits;
+    store_bg_state_t *bg;
 } entity_store_t;
 
 int store_open(entity_store_t *store, const char *data_dir);
 void store_close(entity_store_t *store);
 int store_lookup_score(const entity_store_t *store, uint64_t key,
                        double *out_score, bool *out_found);
+void store_pre_reduce_step(const entity_store_t *store);
 
 #endif /* INFER_STORE_H */
