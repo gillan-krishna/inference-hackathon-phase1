@@ -12,6 +12,7 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 | `S0` | `S0-nginx` | `3ace454` | `fast` | 195.9 | 327.8 | 516.4 | — | — | 147.46 | 1,556.48 | 1.00x | ref |
 | `S1` | `S1-c17-base` | `9cd74cb` | `fast` | 4,507.1 | 7,874.5 | 12,765.0 | 14,936.3 | 33,740.8 | 8.96 | 25.09 | 24.68x | PASS |
 | `S2` | `S2-rng-arena-asm` | `b7b3b74` | `fast` | 4,144.0 | 6,777.1 | 11,213.5 | 14,182.8 | 32,826.4 | 8.58 | 38.91 | 21.71x | PASS |
+| `S3` | `S3-udp-skew-batch` | `8a2f9b2` | `fast` | 7,593.2 | 12,024.2 | 13,759.0 | 21,427.6 | 66,892.8 | 8.96 | 15.36 | 41.59x | PASS |
 
 ---
 
@@ -22,6 +23,7 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 | `S0` | — | — | — | — | — | — | — | —x | — |
 | `S1` | +2371.9% (better) | -98.4% (better) | 0.9847 | 0.4512 | 0.2034 | 0.0537 | 728 | 170.0x | 22.98 |
 | `S2` | -12.2% (worse) | +55.1% (worse) | 0.4007 | 0.0000 | 0.1820 | 0.0521 | 0 | 162.0x | 22.86 |
+| `S3` | +22.7% (better) | -60.5% (better) | 0.3273 | 0.0000 | 0.1235 | 0.0542 | 0 | 1.1x | 49.01 |
 
 ---
 
@@ -31,44 +33,44 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 ```mermaid
 xychart-beta
     title "Fast-Mode Throughput by Stage (RPS)"
-    x-axis ["S0-nginx", "S1-c17-base", "S2-rng-arena-asm"]
-    y-axis "Throughput RPS" 0 --> 15000
-    bar [516.4, 12765.0, 11213.5]
-    line [327.8, 7874.5, 6777.1]
-    line [195.9, 4507.1, 4144.0]
+    x-axis ["S0-nginx", "S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch"]
+    y-axis "Throughput RPS" 0 --> 20000
+    bar [516.4, 12765.0, 11213.5, 13759.0]
+    line [327.8, 7874.5, 6777.1, 12024.2]
+    line [195.9, 4507.1, 4144.0, 7593.2]
 ```
 
 ### Graph 2: Clean Zero-Slow 4-Core RPS vs. 8-Core Projection (C17 Stages)
 ```mermaid
 xychart-beta
     title "Clean 4c RPS vs. 8-Core Projected RPS"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm"]
-    y-axis "Throughput RPS" 0 --> 75000
-    bar [33740.8, 32826.4]
-    line [14936.3, 14182.8]
-    line [8435.2, 7863.3]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch"]
+    y-axis "Throughput RPS" 0 --> 80000
+    bar [33740.8, 32826.4, 66892.8]
+    line [14936.3, 14182.8, 21427.6]
+    line [8435.2, 7863.3, 14703.2]
 ```
 
 ### Graph 3: 4-Core Latency Reduction (`p50` & `p99` ms, C17 Stages)
 ```mermaid
 xychart-beta
     title "4-Core Tail & Median Latency by Stage (ms)"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm"]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch"]
     y-axis "Latency ms" 0 --> 70
-    bar [25.09, 38.91]
-    line [8.96, 8.58]
+    bar [25.09, 38.91, 15.36]
+    line [8.96, 8.58, 8.96]
 ```
 
 ### Graph 4: 4-Core Syscall Efficiency (`total`, `rng`, `write`, `pread64` per req)
 ```mermaid
 xychart-beta
     title "Syscalls per Request by Stage"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm"]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch"]
     y-axis "Syscalls per Request" 0 --> 1.2
-    bar [0.9847, 0.4007]
-    line [0.4512, 0.0]
-    line [0.2034, 0.182]
-    line [0.0537, 0.0521]
+    bar [0.9847, 0.4007, 0.3273]
+    line [0.4512, 0.0, 0.0]
+    line [0.2034, 0.182, 0.1235]
+    line [0.0537, 0.0521, 0.0542]
 ```
 
 ---
@@ -94,3 +96,9 @@ xychart-beta
 - **What Was Modified:** Thread-local ChaCha20 CSPRNG, post-init wc_SetSeed_Cb, -DWOLFSSL_NO_GETPID, --enable-intelasm, lock-free R3 slab allocator wired to wolfSSL/ngtcp2/nghttp3
 - **Files Touched:** `Dockerfile.build,tests/hillclimb/Dockerfile.lab,src/alloc.c,include/alloc.h,src/transport.c,include/quic_sys.h,vendor/quic-headers/include/wolfssl/options.h`
 - **Achieved Snapshot:** 4c fast `11,213.5` RPS (`p50=8.58 ms`, `p99=38.91 ms`), clean 4c `14,182.8` RPS, 8c proj `32,826.4` RPS, skew `162.0x`
+
+### `S3` — cBPF QUIC DCID steering, drop 1-RTT padding, zero-copy TX + GSO, coalesced RX flush
+- **Run ID:** `20261207T173751Z-273-fast` (`mode=fast`, `sha=8a2f9b2`)
+- **What Was Modified:** Kernel SO_ATTACH_REUSEPORT_CBPF QUIC DCID router (SCID[0]%N==worker_id + monotonic scid_seq); removed NGTCP2_WRITE_STREAM_FLAG_PADDING (8x TX bloat); zero-copy TX + guarded UDP_SEGMENT GSO (run>=4, >=1200B); QPACK dtable=0, initial_rtt=15ms, max_ack_delay=5ms; TR_SMALL_REQ_CAP=8192, TR_IO_BATCH=128; coalesced RX drain before sink_flush_all; O(1) closing eviction + 1ms timer hysteresis; removed redundant memset(parsed); gVisor CPU count clamp. (Tmpfs-sink 256-conn sweep: 1c=10341.2, 2c=21566.0, 4c=50653.9 RPS, p50=4.74ms, p99=12.42ms)
+- **Files Touched:** `src/transport.c,src/main.c,tests/hillclimb/run_clean_sweep.sh,docs/deep-research-and-s3-handoff.md,docs/optimization-evaluation-and-roadmap.md`
+- **Achieved Snapshot:** 4c fast `13,759.0` RPS (`p50=8.96 ms`, `p99=15.36 ms`), clean 4c `21,427.6` RPS, 8c proj `66,892.8` RPS, skew `1.1x`

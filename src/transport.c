@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <netinet/udp.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdbool.h>
@@ -24,6 +25,20 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <linux/filter.h>
+#endif
+
+#ifndef SO_ATTACH_REUSEPORT_CBPF
+#define SO_ATTACH_REUSEPORT_CBPF 51
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+
 #ifndef SSL_TLSEXT_ERR_OK
 #define SSL_TLSEXT_ERR_OK 0
 #endif
@@ -33,17 +48,18 @@
 
 #define TR_MAX_WORKERS 1024u
 #define TR_SERVER_SCIDLEN 8u
-#define TR_IO_BATCH 64u
+#define TR_IO_BATCH 128u
 #define TR_RX_PKT_CAP 2048u
 #define TR_TX_PKT_CAP 1536u
-#define TR_SMALL_REQ_CAP 4096u
+#define TR_SMALL_REQ_CAP 8192u
 #define TR_SMALL_RESP_CAP 1024u
 #define TR_LARGE_SLAB_CAP 67584u
 #define TR_CLOSE_BUF_CAP ((size_t)NGTCP2_MAX_UDP_PAYLOAD_SIZE)
-#define TR_PENDING_RESP_CAP 256u
+#define TR_PENDING_RESP_CAP 512u
 #define TR_MAX_TX_PER_CONN 256u
 #define TR_SOCK_BUF_BYTES (4 * 1024 * 1024)
 #define TR_STATIC_SECRET_LEN 32u
+#define TR_TIMER_HYSTERESIS_NS 1000000ULL
 
 enum {
     TR_CONN_FREE = 0,
@@ -126,11 +142,15 @@ struct tr_conn_slot {
     uint32_t gen;
     uint32_t next_free;
     uint32_t heap_idx;
+    uint32_t closing_prev;
+    uint32_t closing_next;
     int32_t close_buf_idx;
 
     uint8_t state;
+    uint8_t scid_seq;
     bool has_odcid;
     bool dirty;
+    bool in_closing_list;
 };
 
 typedef struct tr_odcid_bucket {
@@ -160,8 +180,10 @@ typedef struct tr_pending_resp {
 
 struct tr_worker {
     uint32_t worker_id;
+    uint32_t worker_count;
     uint32_t cpu_id;
     uint16_t scid_xor;
+    bool gso_enabled;
     uint64_t rng_state;
 
     const server_config_t *cfg;
@@ -184,6 +206,8 @@ struct tr_worker {
     uint32_t max_conns;
     uint32_t conn_free_head;
     uint32_t active_conn_count;
+    uint32_t closing_head;
+    uint32_t closing_tail;
 
     tr_odcid_bucket_t *odcid_ht;
     uint32_t odcid_ht_cap;
@@ -227,7 +251,6 @@ struct tr_worker {
     uint32_t tx_count;
 
     uint8_t vn_buf[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
-    uint8_t write_pkt_buf[TR_TX_PKT_CAP];
 };
 
 static uint64_t monotonic_ns(void)
@@ -712,6 +735,10 @@ static void timer_heap_update(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t exp
     }
 
     uint64_t old = w->timer_heap[pos].expiry_ns;
+    if (expiry_ns >= old && (expiry_ns - old) < TR_TIMER_HYSTERESIS_NS) {
+        slot->expiry_ns = old;
+        return;
+    }
     w->timer_heap[pos].expiry_ns = expiry_ns;
     if (expiry_ns < old) {
         heap_sift_up(w, pos);
@@ -869,16 +896,12 @@ static void release_all_conn_streams(tr_worker_t *w, tr_conn_slot_t *slot)
 /* Connection Lifecycle & Packet Sending                                     */
 /* ------------------------------------------------------------------------- */
 
-static void flush_tx_batch(tr_worker_t *w)
+static void send_mmsg_range(tr_worker_t *w, uint32_t start, uint32_t count)
 {
-    if (w->tx_count == 0u) {
-        return;
-    }
-
     uint32_t sent_total = 0u;
-    while (sent_total < w->tx_count) {
-        unsigned int rem = (unsigned int)(w->tx_count - sent_total);
-        int rc = sendmmsg(w->udp_fd, &w->tx_msgs[sent_total], rem, MSG_DONTWAIT);
+    while (sent_total < count) {
+        unsigned int rem = (unsigned int)(count - sent_total);
+        int rc = sendmmsg(w->udp_fd, &w->tx_msgs[start + sent_total], rem, MSG_DONTWAIT);
         if (rc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -891,7 +914,115 @@ static void flush_tx_batch(tr_worker_t *w)
         }
         sent_total += (uint32_t)rc;
     }
+}
+
+static bool tx_same_peer(const tr_worker_t *w, uint32_t a, uint32_t b)
+{
+    socklen_t la = w->tx_msgs[a].msg_hdr.msg_namelen;
+    socklen_t lb = w->tx_msgs[b].msg_hdr.msg_namelen;
+    return (la == lb) && (memcmp(&w->tx_addrs[a], &w->tx_addrs[b], (size_t)la) == 0);
+}
+
+static void flush_tx_batch(tr_worker_t *w)
+{
+    if (w->tx_count == 0u) {
+        return;
+    }
+
+    if (!w->gso_enabled || w->tx_count < 4u) {
+        send_mmsg_range(w, 0u, w->tx_count);
+        w->tx_count = 0u;
+        return;
+    }
+
+    uint32_t i = 0u;
+    uint32_t span_start = 0u;
+    while (i < w->tx_count) {
+        size_t seg_len = w->tx_iovs[i].iov_len;
+        uint32_t run = 1u;
+        if (w->gso_enabled && seg_len >= 1200u && seg_len <= 65507u && (i + 3u) < w->tx_count) {
+            size_t total_bytes = seg_len;
+            while ((i + run) < w->tx_count && run < 48u &&
+                   tx_same_peer(w, i, i + run)) {
+                size_t cur_len = w->tx_iovs[i + run].iov_len;
+                if (cur_len == 0u || cur_len > seg_len || (total_bytes + cur_len) > 60000u) {
+                    break;
+                }
+                total_bytes += cur_len;
+                run++;
+                if (cur_len < seg_len) {
+                    break;
+                }
+            }
+        }
+
+        if (run < 4u) {
+            i++;
+            continue;
+        }
+
+        if (i > span_start) {
+            send_mmsg_range(w, span_start, i - span_start);
+        }
+
+        union {
+            struct cmsghdr align;
+            unsigned char buf[CMSG_SPACE(sizeof(uint16_t))];
+        } ctrl;
+        (void)memset(&ctrl, 0, sizeof(ctrl));
+
+        struct msghdr mh;
+        (void)memset(&mh, 0, sizeof(mh));
+        mh.msg_name = &w->tx_addrs[i];
+        mh.msg_namelen = w->tx_msgs[i].msg_hdr.msg_namelen;
+        mh.msg_iov = &w->tx_iovs[i];
+        mh.msg_iovlen = (size_t)run;
+        mh.msg_control = ctrl.buf;
+        mh.msg_controllen = sizeof(ctrl.buf);
+
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+        if (cm != NULL) {
+            cm->cmsg_level = SOL_UDP;
+            cm->cmsg_type = UDP_SEGMENT;
+            cm->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+            uint16_t gso_sz = (uint16_t)seg_len;
+            (void)memcpy(CMSG_DATA(cm), &gso_sz, sizeof(gso_sz));
+        }
+
+        ssize_t sr;
+        do {
+            sr = sendmsg(w->udp_fd, &mh, MSG_DONTWAIT);
+        } while (sr < 0 && errno == EINTR);
+
+        if (sr < 0) {
+            int err = errno;
+            if (err == EINVAL || err == ENOPROTOOPT || err == EIO) {
+                w->gso_enabled = false;
+                send_mmsg_range(w, i, w->tx_count - i);
+                w->tx_count = 0u;
+                return;
+            }
+        }
+
+        i += run;
+        span_start = i;
+    }
+
+    if (w->tx_count > span_start) {
+        send_mmsg_range(w, span_start, w->tx_count - span_start);
+    }
     w->tx_count = 0u;
+}
+
+static void commit_tx_slot(tr_worker_t *w, const struct sockaddr *dst,
+                           socklen_t dstlen, size_t len)
+{
+    uint32_t idx = w->tx_count;
+    (void)memcpy(&w->tx_addrs[idx], dst, (size_t)dstlen);
+    w->tx_iovs[idx].iov_len = len;
+    w->tx_msgs[idx].msg_hdr.msg_namelen = dstlen;
+    w->tx_msgs[idx].msg_len = 0u;
+    w->tx_count++;
 }
 
 static void queue_tx_packet(tr_worker_t *w, const struct sockaddr *dst,
@@ -908,18 +1039,7 @@ static void queue_tx_packet(tr_worker_t *w, const struct sockaddr *dst,
     uint32_t idx = w->tx_count;
     uint8_t *buf = w->tx_bufs + ((size_t)idx * TR_TX_PKT_CAP);
     (void)memcpy(buf, data, len);
-    (void)memcpy(&w->tx_addrs[idx], dst, (size_t)dstlen);
-
-    w->tx_iovs[idx].iov_base = buf;
-    w->tx_iovs[idx].iov_len = len;
-
-    (void)memset(&w->tx_msgs[idx], 0, sizeof(w->tx_msgs[idx]));
-    w->tx_msgs[idx].msg_hdr.msg_name = &w->tx_addrs[idx];
-    w->tx_msgs[idx].msg_hdr.msg_namelen = dstlen;
-    w->tx_msgs[idx].msg_hdr.msg_iov = &w->tx_iovs[idx];
-    w->tx_msgs[idx].msg_hdr.msg_iovlen = 1u;
-
-    w->tx_count++;
+    commit_tx_slot(w, dst, dstlen, len);
 }
 
 static void mark_conn_dirty(tr_worker_t *w, tr_conn_slot_t *slot)
@@ -933,12 +1053,50 @@ static void mark_conn_dirty(tr_worker_t *w, tr_conn_slot_t *slot)
     }
 }
 
+static void closing_list_add(tr_worker_t *w, tr_conn_slot_t *slot)
+{
+    if (slot->in_closing_list) {
+        return;
+    }
+    uint32_t idx = slot->slot_idx;
+    slot->closing_prev = w->closing_tail;
+    slot->closing_next = UINT32_MAX;
+    if (w->closing_tail != UINT32_MAX) {
+        w->conns[w->closing_tail].closing_next = idx;
+    } else {
+        w->closing_head = idx;
+    }
+    w->closing_tail = idx;
+    slot->in_closing_list = true;
+}
+
+static void closing_list_remove(tr_worker_t *w, tr_conn_slot_t *slot)
+{
+    if (!slot->in_closing_list) {
+        return;
+    }
+    if (slot->closing_prev != UINT32_MAX) {
+        w->conns[slot->closing_prev].closing_next = slot->closing_next;
+    } else {
+        w->closing_head = slot->closing_next;
+    }
+    if (slot->closing_next != UINT32_MAX) {
+        w->conns[slot->closing_next].closing_prev = slot->closing_prev;
+    } else {
+        w->closing_tail = slot->closing_prev;
+    }
+    slot->closing_prev = UINT32_MAX;
+    slot->closing_next = UINT32_MAX;
+    slot->in_closing_list = false;
+}
+
 static void destroy_conn_slot(tr_worker_t *w, tr_conn_slot_t *slot)
 {
     if (slot->state == TR_CONN_FREE) {
         return;
     }
 
+    closing_list_remove(w, slot);
     timer_heap_remove(w, slot);
     if (slot->has_odcid) {
         odcid_remove(w, &slot->odcid);
@@ -978,12 +1136,8 @@ static void destroy_conn_slot(tr_worker_t *w, tr_conn_slot_t *slot)
 
 static void evict_one_closing_slot(tr_worker_t *w)
 {
-    for (uint32_t i = 0u; i < w->max_conns; i++) {
-        tr_conn_slot_t *s = &w->conns[i];
-        if (s->state == TR_CONN_DRAINING || s->state == TR_CONN_CLOSING) {
-            destroy_conn_slot(w, s);
-            return;
-        }
+    if (w->closing_head != UINT32_MAX) {
+        destroy_conn_slot(w, &w->conns[w->closing_head]);
     }
 }
 
@@ -1011,10 +1165,14 @@ static tr_conn_slot_t *acquire_conn_slot(tr_worker_t *w)
     slot->close_bytes_recv = 0u;
     slot->close_bytes_sent = 0u;
     slot->heap_idx = UINT32_MAX;
+    slot->closing_prev = UINT32_MAX;
+    slot->closing_next = UINT32_MAX;
     slot->close_buf_idx = -1;
     slot->state = TR_CONN_ACTIVE;
+    slot->scid_seq = 0u;
     slot->has_odcid = false;
     slot->dirty = false;
+    slot->in_closing_list = false;
     w->active_conn_count++;
     return slot;
 }
@@ -1040,6 +1198,7 @@ static void enter_draining_period(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t
     }
     slot->state = TR_CONN_DRAINING;
     slot->dirty = false;
+    closing_list_add(w, slot);
     timer_heap_update(w, slot, now + dur);
 }
 
@@ -1104,6 +1263,7 @@ static void enter_closing_period(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t 
     }
     slot->state = TR_CONN_CLOSING;
     slot->dirty = false;
+    closing_list_add(w, slot);
     timer_heap_update(w, slot, now + dur);
 }
 
@@ -1126,25 +1286,36 @@ static void handle_closing_rx(tr_worker_t *w, tr_conn_slot_t *slot,
     slot->close_next_pkts *= 2u;
 }
 
-static void encode_scid(tr_worker_t *w, const tr_conn_slot_t *slot,
+static void encode_scid(tr_worker_t *w, tr_conn_slot_t *slot,
                         uint8_t *out, size_t len)
 {
-    uint32_t obf = (slot->slot_idx & 0xffffu) ^ (uint32_t)w->scid_xor;
-    out[0] = (uint8_t)(obf & 0xffu);
-    out[1] = (uint8_t)((obf >> 8) & 0xffu);
-    if (len >= 6u) {
+    if (len == 0u) {
+        return;
+    }
+    if (w->worker_count > 1u && w->worker_count <= 256u) {
+        uint32_t n = w->worker_count;
+        uint32_t max_q = 256u / n;
+        uint32_t q = (uint32_t)(worker_rand64(w) % (uint64_t)max_q);
+        out[0] = (uint8_t)((q * n) + w->worker_id);
+    } else {
+        out[0] = (uint8_t)(worker_rand64(w) & 0xffu);
+    }
+
+    if (len >= 7u) {
+        uint32_t obf = (slot->slot_idx & 0xffffu) ^ (uint32_t)w->scid_xor;
+        out[1] = (uint8_t)(obf & 0xffu);
+        out[2] = (uint8_t)((obf >> 8) & 0xffu);
         uint32_t g = slot->gen;
-        out[2] = (uint8_t)(g & 0xffu);
-        out[3] = (uint8_t)((g >> 8) & 0xffu);
-        out[4] = (uint8_t)((g >> 16) & 0xffu);
-        out[5] = (uint8_t)((g >> 24) & 0xffu);
-        uint64_t r = worker_rand64(w);
-        for (size_t i = 6u; i < len; i++) {
-            out[i] = (uint8_t)(r & 0xffu);
-            r >>= 8;
+        out[3] = (uint8_t)(g & 0xffu);
+        out[4] = (uint8_t)((g >> 8) & 0xffu);
+        out[5] = (uint8_t)((g >> 16) & 0xffu);
+        out[6] = (uint8_t)((g >> 24) & 0xffu);
+        uint8_t seq = slot->scid_seq++;
+        for (size_t i = 7u; i < len; i++) {
+            out[i] = (i == 7u) ? seq : (uint8_t)(worker_rand64(w) & 0xffu);
         }
     } else {
-        for (size_t i = 2u; i < len; i++) {
+        for (size_t i = 1u; i < len; i++) {
             out[i] = (uint8_t)(worker_rand64(w) & 0xffu);
         }
     }
@@ -1155,7 +1326,11 @@ static tr_conn_slot_t *lookup_slot_by_scid(tr_worker_t *w, const uint8_t *dcid, 
     if (dcidlen != TR_SERVER_SCIDLEN) {
         return NULL;
     }
-    uint32_t obf = (uint32_t)dcid[0] | ((uint32_t)dcid[1] << 8);
+    if (w->worker_count > 1u && w->worker_count <= 256u &&
+        ((uint32_t)dcid[0] % w->worker_count) != w->worker_id) {
+        return NULL;
+    }
+    uint32_t obf = (uint32_t)dcid[1] | ((uint32_t)dcid[2] << 8);
     uint32_t slot_idx = obf ^ (uint32_t)w->scid_xor;
     if (slot_idx >= w->max_conns) {
         return NULL;
@@ -1164,8 +1339,8 @@ static tr_conn_slot_t *lookup_slot_by_scid(tr_worker_t *w, const uint8_t *dcid, 
     if (slot->state == TR_CONN_FREE) {
         return NULL;
     }
-    uint32_t gen = (uint32_t)dcid[2] | ((uint32_t)dcid[3] << 8) |
-                   ((uint32_t)dcid[4] << 16) | ((uint32_t)dcid[5] << 24);
+    uint32_t gen = (uint32_t)dcid[3] | ((uint32_t)dcid[4] << 8) |
+                   ((uint32_t)dcid[5] << 16) | ((uint32_t)dcid[6] << 24);
     if (gen != slot->gen) {
         return NULL;
     }
@@ -1372,7 +1547,6 @@ static int send_early_413(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t 
 static int handle_infer_request(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t *st)
 {
     parsed_request_t *parsed = &w->scratch_parsed;
-    (void)memset(parsed, 0, sizeof(*parsed));
 
     const char *ct = st->has_content_type ? st->content_type : NULL;
     size_t ct_len = st->has_content_type ? st->content_type_len : 0u;
@@ -1732,8 +1906,8 @@ static int setup_httpconn(tr_conn_slot_t *slot)
 
     nghttp3_settings settings;
     nghttp3_settings_default(&settings);
-    settings.qpack_max_dtable_capacity = 4096u;
-    settings.qpack_blocked_streams = 100u;
+    settings.qpack_max_dtable_capacity = 0u;
+    settings.qpack_blocked_streams = 0u;
 
     if (nghttp3_conn_server_new(&slot->httpconn, &g_h3_callbacks, &settings,
                                 &g_nghttp3_mem, slot) != 0) {
@@ -2117,7 +2291,7 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
     settings.initial_ts = now;
-    settings.initial_rtt = 50u * NGTCP2_MILLISECONDS;
+    settings.initial_rtt = 15u * NGTCP2_MILLISECONDS;
     settings.cc_algo = NGTCP2_CC_ALGO_CUBIC;
     settings.no_pmtud = 1u;
     settings.max_tx_udp_payload_size = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
@@ -2133,6 +2307,7 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
     params.initial_max_streams_bidi = 256u;
     params.initial_max_streams_uni = 16u;
     params.max_idle_timeout = 60u * NGTCP2_SECONDS;
+    params.max_ack_delay = 5u * NGTCP2_MILLISECONDS;
     params.active_connection_id_limit = 4u;
     params.grease_quic_bit = 1u;
     params.original_dcid = hd->dcid;
@@ -2315,7 +2490,7 @@ static void flush_dirty_conn(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t now)
         }
 
         ngtcp2_ssize ndatalen = -1;
-        uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE | NGTCP2_WRITE_STREAM_FLAG_PADDING;
+        uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
         if (fin != 0) {
             flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
         }
@@ -2335,8 +2510,13 @@ static void flush_dirty_conn(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t now)
         }
         const ngtcp2_vec *qv = (qvcnt > 0u) ? qvec : NULL;
 
+        if (w->tx_count >= TR_IO_BATCH) {
+            flush_tx_batch(w);
+        }
+        uint8_t *dst_pkt = w->tx_bufs + ((size_t)w->tx_count * TR_TX_PKT_CAP);
+
         ngtcp2_ssize nwrite = ngtcp2_conn_writev_stream(
-            slot->conn, &ps.path, &pi, w->write_pkt_buf, sizeof(w->write_pkt_buf),
+            slot->conn, &ps.path, &pi, dst_pkt, TR_TX_PKT_CAP,
             &ndatalen, flags, stream_id, qv, qvcnt, now);
         if (nwrite < 0) {
             if (nwrite == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
@@ -2376,8 +2556,10 @@ static void flush_dirty_conn(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t now)
             break;
         }
 
-        queue_tx_packet(w, ps.path.remote.addr, ps.path.remote.addrlen,
-                        w->write_pkt_buf, (size_t)nwrite);
+        if (ps.path.remote.addrlen > 0u &&
+            (size_t)ps.path.remote.addrlen <= sizeof(struct sockaddr_storage)) {
+            commit_tx_slot(w, ps.path.remote.addr, ps.path.remote.addrlen, (size_t)nwrite);
+        }
     }
 
     ngtcp2_conn_update_pkt_tx_time(slot->conn, now);
@@ -2454,7 +2636,7 @@ static void update_kernel_timer(tr_worker_t *w, uint64_t now)
 
 static void drain_rx_socket(tr_worker_t *w, uint64_t now)
 {
-    for (int round = 0; round < 16; round++) {
+    for (int round = 0; round < 8; round++) {
         for (uint32_t i = 0u; i < TR_IO_BATCH; i++) {
             w->rx_iovs[i].iov_len = TR_RX_PKT_CAP;
             w->rx_msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(w->rx_addrs[i]);
@@ -2481,13 +2663,18 @@ static void drain_rx_socket(tr_worker_t *w, uint64_t now)
             process_rx_packet(w, ra, rlen, pkt, pktlen, now);
         }
 
-        flush_pending_responses(w);
-        flush_all_dirty(w, now);
+        if (w->pending_resp_count >= (TR_PENDING_RESP_CAP / 2u)) {
+            flush_pending_responses(w);
+            flush_all_dirty(w, now);
+        }
 
         if (nmsgs < (int)TR_IO_BATCH) {
             break;
         }
     }
+
+    flush_pending_responses(w);
+    flush_all_dirty(w, now);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2678,10 +2865,14 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
         w->conns[i].slot_idx = i;
         w->conns[i].gen = 1u;
         w->conns[i].heap_idx = UINT32_MAX;
+        w->conns[i].closing_prev = UINT32_MAX;
+        w->conns[i].closing_next = UINT32_MAX;
         w->conns[i].close_buf_idx = -1;
         w->conns[i].next_free = (i + 1u < w->max_conns) ? (i + 1u) : UINT32_MAX;
     }
     w->conn_free_head = 0u;
+    w->closing_head = UINT32_MAX;
+    w->closing_tail = UINT32_MAX;
 
     for (uint32_t i = 0u; i < w->max_streams; i++) {
         w->streams[i].stream_idx = i;
@@ -2709,6 +2900,14 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
         w->rx_msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(w->rx_addrs[i]);
         w->rx_msgs[i].msg_hdr.msg_iov = &w->rx_iovs[i];
         w->rx_msgs[i].msg_hdr.msg_iovlen = 1u;
+
+        w->tx_iovs[i].iov_base = w->tx_bufs + ((size_t)i * TR_TX_PKT_CAP);
+        w->tx_iovs[i].iov_len = 0u;
+        (void)memset(&w->tx_msgs[i], 0, sizeof(w->tx_msgs[i]));
+        w->tx_msgs[i].msg_hdr.msg_name = &w->tx_addrs[i];
+        w->tx_msgs[i].msg_hdr.msg_namelen = 0u;
+        w->tx_msgs[i].msg_hdr.msg_iov = &w->tx_iovs[i];
+        w->tx_msgs[i].msg_hdr.msg_iovlen = 1u;
     }
 
     return 0;
@@ -2811,6 +3010,10 @@ static uint32_t collect_affinity_cpus(uint32_t *cpu_ids, uint32_t max_cpus)
             }
         }
     }
+    long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
+    if (nprocs > 0L && count > (uint32_t)nprocs) {
+        count = (uint32_t)nprocs;
+    }
 #else
     (void)max_cpus;
 #endif
@@ -2819,6 +3022,56 @@ static uint32_t collect_affinity_cpus(uint32_t *cpu_ids, uint32_t max_cpus)
         count = 1u;
     }
     return count;
+}
+
+static bool probe_udp_gso(int fd)
+{
+#ifdef __linux__
+    int val = 0;
+    socklen_t len = (socklen_t)sizeof(val);
+    return getsockopt(fd, SOL_UDP, UDP_SEGMENT, &val, &len) == 0;
+#else
+    (void)fd;
+    return false;
+#endif
+}
+
+static bool attach_reuseport_cbpf(int fd, uint32_t worker_count)
+{
+#ifdef __linux__
+    if (worker_count <= 1u || worker_count > 256u) {
+        return false;
+    }
+    /*
+     * Classic BPF QUIC DCID router (base offset 0 = UDP payload):
+     * - Long Header (pkt[0] & 0x80): if dcid_len (pkt[5]) > 0, route pkt[6] % N
+     * - Short Header (!(pkt[0] & 0x80)): route pkt[1] % N (server SCID[0])
+     * - Short/malformed (< 7 bytes) or zero-len DCID: route worker 0
+     */
+    struct sock_filter code[] = {
+        BPF_STMT((uint16_t)(BPF_LD | BPF_W | BPF_LEN), 0u),
+        BPF_JUMP((uint16_t)(BPF_JMP | BPF_JGE | BPF_K), 7u, 0u, 9u),
+        BPF_STMT((uint16_t)(BPF_LD | BPF_B | BPF_ABS), 0u),
+        BPF_JUMP((uint16_t)(BPF_JMP | BPF_JSET | BPF_K), 0x80u, 0u, 4u),
+        BPF_STMT((uint16_t)(BPF_LD | BPF_B | BPF_ABS), 5u),
+        BPF_JUMP((uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 0u, 5u, 0u),
+        BPF_STMT((uint16_t)(BPF_LD | BPF_B | BPF_ABS), 6u),
+        BPF_STMT((uint16_t)(BPF_JMP | BPF_JA), 1u),
+        BPF_STMT((uint16_t)(BPF_LD | BPF_B | BPF_ABS), 1u),
+        BPF_STMT((uint16_t)(BPF_ALU | BPF_MOD | BPF_K), worker_count),
+        BPF_STMT((uint16_t)(BPF_RET | BPF_A), 0u),
+        BPF_STMT((uint16_t)(BPF_RET | BPF_K), 0u),
+    };
+    struct sock_fprog prog;
+    prog.len = (unsigned short)(sizeof(code) / sizeof(code[0]));
+    prog.filter = code;
+    return setsockopt(fd, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF,
+                      &prog, (socklen_t)sizeof(prog)) == 0;
+#else
+    (void)fd;
+    (void)worker_count;
+    return false;
+#endif
 }
 
 static void cleanup_workers_before_run(tr_worker_t *workers, uint32_t count)
@@ -2892,6 +3145,7 @@ int transport_run(const transport_deps_t *deps)
     for (uint32_t i = 0u; i < worker_count; i++) {
         tr_worker_t *w = &workers[i];
         w->worker_id = i;
+        w->worker_count = worker_count;
         w->cpu_id = cpu_ids[i % cpu_count];
         w->cfg = cfg;
         w->manifest = deps->manifest;
@@ -2930,6 +3184,7 @@ int transport_run(const transport_deps_t *deps)
             (void)wolfSSL_Cleanup();
             return -1;
         }
+        w->gso_enabled = probe_udp_gso(w->udp_fd);
 
         struct epoll_event ev;
         (void)memset(&ev, 0, sizeof(ev));
@@ -2958,10 +3213,14 @@ int transport_run(const transport_deps_t *deps)
         }
     }
 
+    bool cbpf_ok = attach_reuseport_cbpf(workers[0].udp_fd, worker_count);
+
     (void)fprintf(stderr,
-                  "transport: listening udp 0.0.0.0:%u workers=%u arena_used_mib=%zu/%zu\n",
+                  "transport: listening udp 0.0.0.0:%u workers=%u cbpf=%s gso=%s arena_used_mib=%zu/%zu\n",
                   (unsigned int)cfg->port,
                   (unsigned int)worker_count,
+                  cbpf_ok ? "on" : "off",
+                  workers[0].gso_enabled ? "on" : "off",
                   alloc_used_bytes() / (1024u * 1024u),
                   alloc_capacity_bytes() / (1024u * 1024u));
 

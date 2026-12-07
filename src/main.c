@@ -46,6 +46,10 @@ static uint32_t detect_cpus(uint32_t *cpu_ids, uint32_t max_cpus)
             }
         }
     }
+    long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
+    if (nprocs > 0L && count > (uint32_t)nprocs) {
+        count = (uint32_t)nprocs;
+    }
 #else
     (void)cpu_ids;
     (void)max_cpus;
