@@ -10,6 +10,11 @@ cd "$ROOT_DIR"
 MODE="fast"
 REFRESH_BASELINE=0
 SKIP_PROFILE=0
+STAGE_ID=""
+STAGE_SLUG=""
+STAGE_TITLE=""
+STAGE_MODIFIED=""
+STAGE_FILES=""
 
 LAB_IMAGE="hillclimb-lab:local"
 BASE_IMAGE="starter-baseline-nginx:h3"
@@ -29,9 +34,14 @@ Modes (default: fast):
   profile-only   Build server-prof + run multi-profiler telemetry at 4 cores only
 
 Options:
-  --refresh-baseline   Re-run stock nginx baseline instead of using mode cache
-  --skip-profile       Skip Stage 3 (server-prof + collect_telemetry.sh)
-  -h, --help           Show this help message
+  --refresh-baseline       Re-run stock nginx baseline instead of using mode cache
+  --skip-profile           Skip Stage 3 (server-prof + collect_telemetry.sh)
+  --stage-id ID            Log run into results/stages/ and docs/optimization-stages-log.md
+  --stage-slug SLUG        Short stage slug for charts (defaults to --stage-id)
+  --stage-title TITLE      Human-readable stage title
+  --stage-modified TEXT    Summary of modifications made in this stage
+  --stage-files FILES      Comma-separated list of modified files
+  -h, --help               Show this help message
 EOF
 }
 
@@ -48,6 +58,31 @@ while [ $# -gt 0 ]; do
         --skip-profile)
             SKIP_PROFILE=1
             shift
+            ;;
+        --stage-id)
+            [ $# -ge 2 ] || { echo "ERROR: --stage-id requires a value" >&2; exit 2; }
+            STAGE_ID="$2"
+            shift 2
+            ;;
+        --stage-slug)
+            [ $# -ge 2 ] || { echo "ERROR: --stage-slug requires a value" >&2; exit 2; }
+            STAGE_SLUG="$2"
+            shift 2
+            ;;
+        --stage-title)
+            [ $# -ge 2 ] || { echo "ERROR: --stage-title requires a value" >&2; exit 2; }
+            STAGE_TITLE="$2"
+            shift 2
+            ;;
+        --stage-modified)
+            [ $# -ge 2 ] || { echo "ERROR: --stage-modified requires a value" >&2; exit 2; }
+            STAGE_MODIFIED="$2"
+            shift 2
+            ;;
+        --stage-files)
+            [ $# -ge 2 ] || { echo "ERROR: --stage-files requires a value" >&2; exit 2; }
+            STAGE_FILES="$2"
+            shift 2
             ;;
         -h|--help)
             usage
@@ -698,6 +733,24 @@ run_analyzer() {
         --best-dir /work/results/hillclimb || rc=$?
     echo ""
     cat "$OUT_DIR/report.md"
+    if [ -n "$STAGE_ID" ] && [ -f "$OUT_DIR/report.json" ]; then
+        local slug="${STAGE_SLUG:-$STAGE_ID}"
+        local bin_arg=()
+        if [ -f "$ROOT_DIR/build/server" ]; then
+            bin_arg=(--binary /work/build/server)
+        fi
+        echo "== Logging stage $STAGE_ID ($slug) metrics & charts =="
+        docker run --rm --name "hc-lab-stage-$RUN_ID" --cpus=2 --memory=1g \
+            -v "$HOST_ROOT:/work" \
+            "$LAB_IMAGE" python3 /work/tests/hillclimb/log_stage.py \
+            --run-dir "/work/$OUT_REL" \
+            --stage-id "$STAGE_ID" \
+            --stage-slug "$slug" \
+            --stage-title "$STAGE_TITLE" \
+            --stage-modified "$STAGE_MODIFIED" \
+            --stage-files "$STAGE_FILES" \
+            "${bin_arg[@]}"
+    fi
     return "$rc"
 }
 

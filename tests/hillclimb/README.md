@@ -27,7 +27,34 @@ tests/hillclimb/run_hillclimb.sh profile-only
 |---|---|
 | `--refresh-baseline` | Re-run stock `starter-baseline-nginx:h3` instead of reusing `results/hillclimb/baseline_cache/<mode>/` |
 | `--skip-profile` | Skip Stage 3 (`build/server-prof` + `collect_telemetry.sh`) |
+| `--stage-id ID` | Auto-log run telemetry into `results/stages/` and regenerate `docs/optimization-stages-log.md` |
+| `--stage-slug SLUG` | Short chart label for `--stage-id` (defaults to `--stage-id`) |
+| `--stage-title TITLE` | Human-readable stage heading for `docs/optimization-stages-log.md` |
+| `--stage-modified TEXT` | Concise summary of changes tested in this stage |
+| `--stage-files FILES` | Comma-separated list of modified files |
 | `-h`, `--help` | Print CLI usage |
+
+### Stage Metrics & Graph Logging
+
+Pass `--stage-*` flags to `run_hillclimb.sh` to automatically log a completed run into `results/stages/stage_metrics.jsonl`, `results/stages/stage_metrics.csv`, and `docs/optimization-stages-log.md`:
+
+```bash
+tests/hillclimb/run_hillclimb.sh fast \
+  --stage-id S2 \
+  --stage-slug S2-rng-arena-asm \
+  --stage-title "RNG syscall elimination + wolfSSL intelasm + slab arena" \
+  --stage-modified "Per-worker PRNG, --enable-intelasm, R3 arena allocator for ngtcp2/nghttp3/wolfSSL" \
+  --stage-files "Dockerfile.build,src/alloc.c,src/transport.c"
+```
+
+You can also backfill or re-render charts from an existing run directory using `tests/hillclimb/log_stage.py`:
+
+```bash
+docker run --rm -v "$(pwd):/work" hillclimb-lab:local \
+  python3 /work/tests/hillclimb/log_stage.py \
+  --run-dir /work/results/hillclimb/runs/<run-id> \
+  --stage-id S1 --stage-slug S1-c17-base --seed-baseline --binary /work/build/server
+```
 
 ## Pipeline Stages
 
