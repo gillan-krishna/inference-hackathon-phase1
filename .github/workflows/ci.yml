@@ -1,0 +1,54 @@
+# Runs on every push. Must be green on the commit you tag for submission.
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Repository size limit (1 GiB)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          kb=$(gh api "repos/${GITHUB_REPOSITORY}" --jq .size)
+          mib=$((kb / 1024))
+          echo "Git repository size: ${mib} MiB (limit 1024 MiB)"
+          if [ "$kb" -gt 1048576 ]; then
+            echo "::error::Repository is ${mib} MiB. The limit is 1 GiB (1024 MiB). See RULES.md."
+            exit 1
+          fi
+
+      - name: Build (offline, from Dockerfile.build)
+        run: |
+          set -o pipefail
+          docker build --network=none --progress=plain -f Dockerfile.build \
+            --output type=local,dest=build . 2>&1 | tee build.log
+          test -x build/server
+
+      - name: Build rulecheck
+        run: docker build -t rulecheck tools/rulecheck
+
+      - name: Rules R3 and R9
+        run: |
+          docker run --rm -e GITHUB_ACTIONS -v "$PWD:/work:ro" rulecheck . \
+            --binary build/server --build-log build.log
+
+      - name: Conformance against the public sample (HTTP/3)
+        run: |
+          pip install -r kit/requirements.txt
+          kit/make_certs.sh certs
+          PORT=8443 MODELS_DIR="$PWD/kit/sample/models" \
+            TLS_CERT_FILE=certs/server.crt TLS_KEY_FILE=certs/server.key ./build/server &
+          sleep 2
+          python3 kit/conformance.py --port 8443 --ca certs/ca.pem \
+            --manifest kit/sample/models/manifest.json --corpus kit/sample/corpus.jsonl
+
+      - name: Unit tests
+        run: ./run_tests.sh

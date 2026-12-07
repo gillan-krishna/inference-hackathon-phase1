@@ -1,0 +1,62 @@
+# Publishes a binary for the organisers' benchmark host.
+#   git tag p1-practice-3 && git push origin p1-practice-3     (practice run)
+#   git tag phase1-submission && git push origin phase1-submission (final)
+name: release
+on:
+  push:
+    tags: ["p1-practice-*", "phase1-submission"]
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Repository size limit (1 GiB)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          kb=$(gh api "repos/${GITHUB_REPOSITORY}" --jq .size)
+          mib=$((kb / 1024))
+          echo "Git repository size: ${mib} MiB (limit 1024 MiB)"
+          if [ "$kb" -gt 1048576 ]; then
+            echo "::error::Repository is ${mib} MiB. The limit is 1 GiB (1024 MiB). See RULES.md."
+            exit 1
+          fi
+
+      - name: Build (offline)
+        run: |
+          set -o pipefail
+          docker build --network=none --progress=plain -f Dockerfile.build \
+            --output type=local,dest=build . 2>&1 | tee build.log
+
+      - name: Rules
+        run: |
+          docker build -t rulecheck tools/rulecheck
+          docker run --rm -v "$PWD:/work:ro" rulecheck . --binary build/server --build-log build.log
+
+      - name: Package
+        run: |
+          cp build/server server-linux-amd64
+          sha256sum server-linux-amd64 > server-linux-amd64.sha256
+
+      # Attestations work on public repos and on Enterprise Cloud. On a private
+      # repo without Enterprise Cloud this step is skipped; the organisers then
+      # check that the asset was uploaded by this workflow and rebuild it.
+      - name: Attest build provenance
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: server-linux-amd64
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" server-linux-amd64 server-linux-amd64.sha256 \
+            --title "$GITHUB_REF_NAME" --notes "Built from $GITHUB_SHA"

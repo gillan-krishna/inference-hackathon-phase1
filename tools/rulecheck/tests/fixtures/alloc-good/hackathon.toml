@@ -1,0 +1,3 @@
+language = "c"
+source_dirs = ["src"]
+binary = "build/server"

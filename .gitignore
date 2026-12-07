@@ -1,0 +1,7 @@
+build/
+target/
+__pycache__/
+certs/
+*.pyc
+.local/
+kit/sample/corpus-large.*

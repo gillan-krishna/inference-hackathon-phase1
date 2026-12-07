@@ -1,0 +1,132 @@
+{
+  "models": [
+    {
+      "model_family": "churn",
+      "model_version": "v1",
+      "library": "xgboost",
+      "path": "churn-v1/model.json"
+    },
+    {
+      "model_family": "default",
+      "model_version": "v1",
+      "library": "lightgbm",
+      "path": "default-v1/model.txt"
+    },
+    {
+      "model_family": "credit",
+      "model_version": "v9",
+      "library": "xgboost",
+      "path": "credit-v9/model.json"
+    },
+    {
+      "model_family": "credit",
+      "model_version": "v1",
+      "library": "lightgbm",
+      "path": "credit-v1/model.txt"
+    },
+    {
+      "model_family": "fraud",
+      "model_version": "v9",
+      "library": "xgboost",
+      "path": "fraud-v9/model.json"
+    },
+    {
+      "model_family": "spend",
+      "model_version": "v5",
+      "library": "xgboost",
+      "path": "spend-v5/model.json"
+    },
+    {
+      "model_family": "upsell",
+      "model_version": "v8",
+      "library": "xgboost",
+      "path": "upsell-v8/model.json"
+    },
+    {
+      "model_family": "limit",
+      "model_version": "v5",
+      "library": "lightgbm",
+      "path": "limit-v5/model.txt"
+    }
+  ],
+  "sinks": [
+    {
+      "feature": "bureau_balance_280",
+      "min": -49589.764325,
+      "max": 955705.0,
+      "sink": 3
+    },
+    {
+      "feature": "merchant_balance_limit_527",
+      "min": -857752.5,
+      "max": -447442.94964999997,
+      "sink": 0
+    },
+    {
+      "feature": "velocity_557",
+      "min": -787181.173,
+      "max": -703868.0,
+      "sink": 3
+    },
+    {
+      "feature": "count_region_223",
+      "min": -862139.5,
+      "max": -270827.59705,
+      "sink": 1
+    },
+    {
+      "feature": "tenure_318",
+      "min": -88725.2,
+      "max": 741016.0,
+      "sink": 3
+    },
+    {
+      "feature": "max_min_770",
+      "min": -898542.904196,
+      "max": 61.620000000000005,
+      "sink": 3
+    },
+    {
+      "feature": "count_segment_type_842",
+      "min": -749065.155,
+      "max": -5828.035065,
+      "sink": 2
+    },
+    {
+      "feature": "limit_device_854",
+      "min": 145008.33315000002,
+      "max": 870340.5260000001,
+      "sink": 0
+    },
+    {
+      "feature": "income_std_mean_723",
+      "min": -520478.5,
+      "max": 184406.2491505,
+      "sink": 3
+    },
+    {
+      "feature": "hour_min_score_584",
+      "min": -201224.388985,
+      "max": 471269.82585,
+      "sink": 1
+    },
+    {
+      "feature": "segment_score_734",
+      "min": 209417.963,
+      "max": 502630.0,
+      "sink": 3
+    },
+    {
+      "feature": "txn_637",
+      "min": -942798.2175,
+      "max": -194314.0,
+      "sink": 1
+    },
+    {
+      "feature": "flag_19",
+      "min": 467402.5,
+      "max": 695273.843328,
+      "sink": 1
+    }
+  ]
+}

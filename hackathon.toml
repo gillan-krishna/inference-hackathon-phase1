@@ -1,0 +1,13 @@
+# Read by rulecheck and by the organisers' harness. Keep it accurate.
+
+# One of: c, cpp, zig, rust, haskell, cython, go, java, csharp, kotlin
+language = "c"
+
+# Where your own source lives. Vendored code goes in vendor/ and is not checked.
+source_dirs = ["src", "include"]
+
+# Path of the binary that Dockerfile.build produces, relative to build/.
+binary = "build/server"
+
+# Optional for C and C++: preprocessor defines the checker's compile needs.
+defines = []
