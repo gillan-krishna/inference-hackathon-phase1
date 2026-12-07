@@ -1,0 +1,7 @@
+rulecheck: language=c files=13 functions=212
+
+  R3   PASS   All memory allocation in one file; at most 4 GiB
+  R9   PASS   Static binary, vendored dependencies, all warnings as errors
+  R10  MANUAL Every line of submitted code is understood by its author (checked in the code walkthrough)
+
+rulecheck: PASSED

@@ -13,6 +13,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #define JSTACK_CAP_REQUEST 32776u
 #define JSTACK_CAP_MANIFEST 4096u
 #define NUMBUF_CAP 2048u
@@ -143,6 +147,26 @@ static bool scan_json_string(const char *buf,
         if (c >= 0x20u && c < 0x80u && c != (unsigned char)'"' && c != (unsigned char)'\\') {
             size_t run_start = i;
             i++;
+#if defined(__SSE2__)
+            const __m128i v_ctrl = _mm_set1_epi8(0x20);
+            const __m128i v_quote = _mm_set1_epi8('"');
+            const __m128i v_bs = _mm_set1_epi8('\\');
+            while (i + 16u <= len) {
+                __m128i chunk;
+                (void)memcpy(&chunk, buf + i, 16u);
+                /* Signed < 0x20 catches both [0x00..0x1F] and [0x80..0xFF] in one op. */
+                __m128i bad = _mm_or_si128(
+                    _mm_cmplt_epi8(chunk, v_ctrl),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote),
+                                 _mm_cmpeq_epi8(chunk, v_bs)));
+                unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
+                if (mask != 0u) {
+                    i += (size_t)__builtin_ctz(mask);
+                    break;
+                }
+                i += 16u;
+            }
+#endif
             while (i < len) {
                 unsigned char nc = (unsigned char)buf[i];
                 if (nc < 0x20u || nc >= 0x80u || nc == (unsigned char)'"' || nc == (unsigned char)'\\') {
@@ -576,6 +600,138 @@ static double eval_json_number(const char *s, size_t n)
     return eval_long_json_number(s, n);
 }
 
+static const double k_exact_pow10[23] = {
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+    1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+};
+
+static bool scan_and_eval_json_number(const char *buf,
+                                      size_t len,
+                                      size_t *pos,
+                                      bytes_view_t *raw_out,
+                                      double *val_out)
+{
+    size_t start = *pos;
+    size_t i = start;
+    bool neg = false;
+
+    if (i < len && buf[i] == '-') {
+        neg = true;
+        i++;
+    }
+    if (i >= len) {
+        return false;
+    }
+
+    uint64_t sig = 0u;
+    int sig_digits = 0;
+    bool overflow_sig = false;
+
+    if (buf[i] == '0') {
+        i++;
+        if (i < len && buf[i] >= '0' && buf[i] <= '9') {
+            return false;
+        }
+    } else if (buf[i] >= '1' && buf[i] <= '9') {
+        sig = (uint64_t)(unsigned char)(buf[i] - '0');
+        sig_digits = 1;
+        i++;
+        while (i < len && buf[i] >= '0' && buf[i] <= '9') {
+            if (sig_digits < 15) {
+                sig = sig * 10u + (uint64_t)(unsigned char)(buf[i] - '0');
+                sig_digits++;
+            } else {
+                overflow_sig = true;
+            }
+            i++;
+        }
+    } else {
+        return false;
+    }
+
+    int frac_digits = 0;
+    if (i < len && buf[i] == '.') {
+        i++;
+        if (i >= len || buf[i] < '0' || buf[i] > '9') {
+            return false;
+        }
+        while (i < len && buf[i] >= '0' && buf[i] <= '9') {
+            unsigned char d = (unsigned char)(buf[i] - '0');
+            if (sig_digits == 0) {
+                if (d != 0u) {
+                    sig = (uint64_t)d;
+                    sig_digits = 1;
+                }
+            } else if (sig_digits < 15) {
+                sig = sig * 10u + (uint64_t)d;
+                sig_digits++;
+            } else {
+                overflow_sig = true;
+            }
+            if (frac_digits < 1000000) {
+                frac_digits++;
+            } else {
+                overflow_sig = true;
+            }
+            i++;
+        }
+    }
+
+    int exp10 = 0;
+    if (i < len && (buf[i] == 'e' || buf[i] == 'E')) {
+        i++;
+        bool exp_neg = false;
+        if (i < len && (buf[i] == '+' || buf[i] == '-')) {
+            exp_neg = (buf[i] == '-');
+            i++;
+        }
+        if (i >= len || buf[i] < '0' || buf[i] > '9') {
+            return false;
+        }
+        while (i < len && buf[i] >= '0' && buf[i] <= '9') {
+            if (exp10 < 1000000) {
+                exp10 = exp10 * 10 + (int)(unsigned char)(buf[i] - '0');
+            }
+            i++;
+        }
+        if (exp_neg) {
+            exp10 = -exp10;
+        }
+    }
+
+    raw_out->data = buf + start;
+    raw_out->len = i - start;
+    *pos = i;
+
+    /* Clinger exact IEEE-754 fast path: sig < 10^15 < 2^53 and |e| <= 22. */
+    if (!overflow_sig) {
+        if (sig == 0u) {
+            *val_out = neg ? -0.0 : 0.0;
+            return true;
+        }
+        int e = exp10 - frac_digits;
+        if (e == 0) {
+            double v = (double)sig;
+            *val_out = neg ? -v : v;
+            return true;
+        }
+        if (e > 0 && e <= 22) {
+            double v = (double)sig * k_exact_pow10[e];
+            *val_out = neg ? -v : v;
+            return true;
+        }
+        if (e < 0 && e >= -22) {
+            double v = (double)sig / k_exact_pow10[-e];
+            *val_out = neg ? -v : v;
+            return true;
+        }
+    }
+
+    *val_out = eval_json_number(raw_out->data, raw_out->len);
+    return true;
+}
+
 static bool scan_json_primitive(const char *buf, size_t len, size_t *pos)
 {
     size_t i = *pos;
@@ -783,6 +939,10 @@ static void manifest_reset_sinks(manifest_t *m)
 {
     m->sink_count = 0u;
     m->has_sinks = 0u;
+    m->sink_len_mask = 0u;
+    m->sink_has_empty = 0u;
+    (void)memset(m->sink_first_byte, 0, sizeof(m->sink_first_byte));
+    (void)memset(m->sink_last_byte, 0, sizeof(m->sink_last_byte));
     for (size_t i = 0u; i < MANIFEST_HASH_BUCKETS; i++) {
         m->sink_buckets[i] = -1;
     }
@@ -1118,6 +1278,15 @@ static bool parse_manifest_sinks(const char *buf,
         size_t bucket = (size_t)(h & (MANIFEST_HASH_BUCKETS - 1u));
         out->sink_next[idx] = out->sink_buckets[bucket];
         out->sink_buckets[bucket] = (int16_t)idx;
+        if (feat_v.len == 0u) {
+            out->sink_has_empty = 1u;
+        } else {
+            unsigned char b0 = (unsigned char)feat_v.data[0];
+            unsigned char bl = (unsigned char)feat_v.data[feat_v.len - 1u];
+            out->sink_len_mask |= (UINT64_C(1) << (feat_v.len & 63u));
+            out->sink_first_byte[b0 >> 3u] |= (uint8_t)(1u << (b0 & 7u));
+            out->sink_last_byte[bl >> 3u] |= (uint8_t)(1u << (bl & 7u));
+        }
         out->has_sinks = 1u;
 
         skip_json_ws(buf, len, pos);
@@ -1419,7 +1588,8 @@ static void match_sink_rules(const manifest_t *manifest,
                              double val,
                              bytes_view_t num_raw,
                              parsed_request_t *out,
-                             int16_t *rule_slot)
+                             int16_t *rule_slot,
+                             uint64_t matched_mask[2])
 {
     char dec_buf[DECODE_STACK_CAP];
     const char *fname = fkey_raw.data;
@@ -1435,6 +1605,19 @@ static void match_sink_rules(const manifest_t *manifest,
         }
         fname = dec_buf;
         flen = out_len;
+        if (flen == 0u) {
+            if (manifest->sink_has_empty == 0u) {
+                return;
+            }
+        } else {
+            unsigned char b0 = (unsigned char)fname[0];
+            unsigned char bl = (unsigned char)fname[flen - 1u];
+            if ((manifest->sink_len_mask & (UINT64_C(1) << (flen & 63u))) == 0u ||
+                (manifest->sink_first_byte[b0 >> 3u] & (uint8_t)(1u << (b0 & 7u))) == 0u ||
+                (manifest->sink_last_byte[bl >> 3u] & (uint8_t)(1u << (bl & 7u))) == 0u) {
+                return;
+            }
+        }
     }
 
     uint64_t h = fnv1a_update(fnv1a_init(), fname, flen);
@@ -1447,8 +1630,11 @@ static void match_sink_rules(const manifest_t *manifest,
             rule->feature.len == flen &&
             (flen == 0u || memcmp(rule->feature.data, fname, flen) == 0) &&
             rule->min_val <= val && val < rule->max_val) {
-            int16_t existing = rule_slot[idx];
-            if (existing >= 0) {
+            unsigned int uidx = (unsigned int)idx;
+            uint64_t bit = UINT64_C(1) << (uidx & 63u);
+            size_t word = (size_t)(uidx >> 6u);
+            if ((matched_mask[word] & bit) != 0u) {
+                int16_t existing = rule_slot[idx];
                 out->matches[existing].raw_value = num_raw;
             } else if (out->match_count < REQUEST_MAX_SINK_MATCHES) {
                 size_t m_idx = out->match_count++;
@@ -1456,18 +1642,37 @@ static void match_sink_rules(const manifest_t *manifest,
                 out->matches[m_idx].rule_idx = rule->rule_idx;
                 out->matches[m_idx].raw_value = num_raw;
                 rule_slot[idx] = (int16_t)m_idx;
+                matched_mask[word] |= bit;
             }
         }
         idx = manifest->sink_next[idx];
     }
 }
 
+static __attribute__((noinline)) bool json_skip_nested_request(const char *buf,
+                                                               size_t len,
+                                                               size_t *pos)
+{
+    uint8_t jstack[JSTACK_CAP_REQUEST];
+    return json_skip_value_iter(buf, len, pos, jstack, sizeof(jstack));
+}
+
+static inline bool json_skip_value_request(const char *buf, size_t len, size_t *pos)
+{
+    if (*pos >= len) {
+        return false;
+    }
+    char c = buf[*pos];
+    if (c != '{' && c != '[') {
+        return scan_json_primitive(buf, len, pos);
+    }
+    return json_skip_nested_request(buf, len, pos);
+}
+
 static bool parse_infer_features(const char *buf,
                                  size_t len,
                                  size_t *pos,
                                  const manifest_t *manifest,
-                                 uint8_t *jstack,
-                                 size_t jstack_cap,
                                  parsed_request_t *out,
                                  bool *features_is_obj,
                                  bool *features_val_err)
@@ -1481,7 +1686,7 @@ static bool parse_infer_features(const char *buf,
     }
     if (buf[*pos] != '{') {
         *features_is_obj = false;
-        return json_skip_value_iter(buf, len, pos, jstack, jstack_cap);
+        return json_skip_value_request(buf, len, pos);
     }
 
     *features_is_obj = true;
@@ -1493,12 +1698,9 @@ static bool parse_infer_features(const char *buf,
     }
 
     int16_t rule_slot[MANIFEST_MAX_SINKS];
+    uint64_t matched_mask[2] = {0u, 0u};
     bool check_sinks = (manifest != NULL && manifest->has_sinks != 0u);
-    if (check_sinks) {
-        for (size_t i = 0u; i < MANIFEST_MAX_SINKS; i++) {
-            rule_slot[i] = -1;
-        }
-    }
+    double stub_sum = 0.0;
 
     for (;;) {
         skip_json_ws(buf, len, pos);
@@ -1527,20 +1729,35 @@ static bool parse_infer_features(const char *buf,
             if (!scan_json_string(buf, len, pos, &fval_raw, &fval_dec_len, &fval_has_esc)) {
                 return false;
             }
-            out->stub_output += (double)fval_dec_len;
+            stub_sum += (double)fval_dec_len;
         } else if (vc == '-' || (vc >= '0' && vc <= '9')) {
             bytes_view_t num_raw;
-            if (!scan_json_number(buf, len, pos, &num_raw)) {
+            double val = 0.0;
+            if (!scan_and_eval_json_number(buf, len, pos, &num_raw, &val)) {
                 return false;
             }
-            double val = eval_json_number(num_raw.data, num_raw.len);
             if (!isfinite(val)) {
                 *features_val_err = true;
             } else {
-                out->stub_output += val;
+                stub_sum += val;
                 if (check_sinks) {
-                    match_sink_rules(manifest, fkey_raw, fkey_dec_len, fkey_has_esc,
-                                     val, num_raw, out, rule_slot);
+                    bool maybe_match = fkey_has_esc;
+                    if (!maybe_match) {
+                        if (fkey_raw.len == 0u) {
+                            maybe_match = (manifest->sink_has_empty != 0u);
+                        } else {
+                            unsigned char b0 = (unsigned char)fkey_raw.data[0];
+                            unsigned char bl = (unsigned char)fkey_raw.data[fkey_raw.len - 1u];
+                            maybe_match =
+                                ((manifest->sink_len_mask & (UINT64_C(1) << (fkey_raw.len & 63u))) != 0u) &&
+                                ((manifest->sink_first_byte[b0 >> 3u] & (uint8_t)(1u << (b0 & 7u))) != 0u) &&
+                                ((manifest->sink_last_byte[bl >> 3u] & (uint8_t)(1u << (bl & 7u))) != 0u);
+                        }
+                    }
+                    if (maybe_match) {
+                        match_sink_rules(manifest, fkey_raw, fkey_dec_len, fkey_has_esc,
+                                         val, num_raw, out, rule_slot, matched_mask);
+                    }
                 }
             }
         } else if (vc == 'n') {
@@ -1554,7 +1771,7 @@ static bool parse_infer_features(const char *buf,
             }
             *features_val_err = true;
         } else if (vc == '{' || vc == '[') {
-            if (!json_skip_value_iter(buf, len, pos, jstack, jstack_cap)) {
+            if (!json_skip_nested_request(buf, len, pos)) {
                 return false;
             }
             *features_val_err = true;
@@ -1577,6 +1794,7 @@ static bool parse_infer_features(const char *buf,
         return false;
     }
 
+    out->stub_output = stub_sum;
     return true;
 }
 
@@ -1648,7 +1866,6 @@ infer_err_t parse_infer_request(const char *body,
         return INFER_ERR_MALFORMED;
     }
 
-    uint8_t jstack[JSTACK_CAP_REQUEST];
     size_t pos = 0u;
     skip_json_ws(body, body_len, &pos);
     if (pos >= body_len || body[pos] != '{') {
@@ -1707,7 +1924,7 @@ infer_err_t parse_infer_request(const char *body,
                         rid_is_str = true;
                         out->request_id_raw = vraw;
                     } else {
-                        if (!json_skip_value_iter(body, body_len, &pos, jstack, sizeof(jstack))) {
+                        if (!json_skip_value_request(body, body_len, &pos)) {
                             out->has_request_id = false;
                             return INFER_ERR_MALFORMED;
                         }
@@ -1730,7 +1947,7 @@ infer_err_t parse_infer_request(const char *body,
                         fam_has_esc = vesc;
                         fam_raw = vraw;
                     } else {
-                        if (!json_skip_value_iter(body, body_len, &pos, jstack, sizeof(jstack))) {
+                        if (!json_skip_value_request(body, body_len, &pos)) {
                             out->has_request_id = false;
                             return INFER_ERR_MALFORMED;
                         }
@@ -1754,7 +1971,7 @@ infer_err_t parse_infer_request(const char *body,
                         ver_has_esc = vesc;
                         ver_raw = vraw;
                     } else {
-                        if (!json_skip_value_iter(body, body_len, &pos, jstack, sizeof(jstack))) {
+                        if (!json_skip_value_request(body, body_len, &pos)) {
                             out->has_request_id = false;
                             return INFER_ERR_MALFORMED;
                         }
@@ -1777,7 +1994,7 @@ infer_err_t parse_infer_request(const char *body,
                         eid_is_str = true;
                         eid_valid_hex = parse_entity_hex(vraw, vdec, vesc, &eid_key);
                     } else {
-                        if (!json_skip_value_iter(body, body_len, &pos, jstack, sizeof(jstack))) {
+                        if (!json_skip_value_request(body, body_len, &pos)) {
                             out->has_request_id = false;
                             return INFER_ERR_MALFORMED;
                         }
@@ -1788,8 +2005,7 @@ infer_err_t parse_infer_request(const char *body,
                     break;
 
                 case TOP_KEY_FEATURES:
-                    if (!parse_infer_features(body, body_len, &pos, manifest,
-                                              jstack, sizeof(jstack), out,
+                    if (!parse_infer_features(body, body_len, &pos, manifest, out,
                                               &features_is_obj, &features_val_err)) {
                         out->has_request_id = false;
                         return INFER_ERR_MALFORMED;
@@ -1798,7 +2014,7 @@ infer_err_t parse_infer_request(const char *body,
 
                 case TOP_KEY_OTHER:
                 default:
-                    if (!json_skip_value_iter(body, body_len, &pos, jstack, sizeof(jstack))) {
+                    if (!json_skip_value_request(body, body_len, &pos)) {
                         out->has_request_id = false;
                         return INFER_ERR_MALFORMED;
                     }
@@ -1918,6 +2134,308 @@ uint16_t infer_err_status(infer_err_t err)
     }
 }
 
+/* ------------------------------------------------------------------------- */
+/* Fast IEEE-754 Exact Round-Trip Double Formatter (Grisu2 + snprintf fallb) */
+/* ------------------------------------------------------------------------- */
+
+typedef struct grisu_fp {
+    uint64_t f;
+    int e;
+} grisu_fp_t;
+
+static inline grisu_fp_t grisu_fp_sub(grisu_fp_t a, grisu_fp_t b)
+{
+    grisu_fp_t r;
+    r.f = a.f - b.f;
+    r.e = a.e;
+    return r;
+}
+
+static inline grisu_fp_t grisu_fp_mul(grisu_fp_t a, grisu_fp_t b)
+{
+    uint64_t x0 = a.f & UINT64_C(0xffffffff);
+    uint64_t x1 = a.f >> 32u;
+    uint64_t y0 = b.f & UINT64_C(0xffffffff);
+    uint64_t y1 = b.f >> 32u;
+    uint64_t p00 = x0 * y0;
+    uint64_t p01 = x0 * y1;
+    uint64_t p10 = x1 * y0;
+    uint64_t p11 = x1 * y1;
+    uint64_t mid = (p00 >> 32u) + (p01 & UINT64_C(0xffffffff)) + (p10 & UINT64_C(0xffffffff));
+    grisu_fp_t r;
+    r.f = p11 + (p01 >> 32u) + (p10 >> 32u) + (mid >> 32u) + ((mid >> 31u) & 1u);
+    r.e = a.e + b.e + 64;
+    return r;
+}
+
+static void grisu_cached_pow(int e, grisu_fp_t *out_pow, int *out_k)
+{
+    static const uint64_t k_f[87] = {
+        UINT64_C(0xfa8fd5a0081c0288), UINT64_C(0xbaaee17fa23ebf76), UINT64_C(0x8b16fb203055ac76),
+        UINT64_C(0xcf42894a5dce35ea), UINT64_C(0x9a6bb0aa55653b2d), UINT64_C(0xe61acf033d1a45df),
+        UINT64_C(0xab70fe17c79ac6ca), UINT64_C(0xff77b1fcbebcdc4f), UINT64_C(0xbe5691ef416bd60c),
+        UINT64_C(0x8dd01fad907ffc3c), UINT64_C(0xd3515c2831559a83), UINT64_C(0x9d71ac8fada6c9b5),
+        UINT64_C(0xea9c227723ee8bcb), UINT64_C(0xaecc49914078536d), UINT64_C(0x823c12795db6ce57),
+        UINT64_C(0xc21094364dfb5637), UINT64_C(0x9096ea6f3848984f), UINT64_C(0xd77485cb25823ac7),
+        UINT64_C(0xa086cfcd97bf97f4), UINT64_C(0xef340a98172aace5), UINT64_C(0xb23867fb2a35b28e),
+        UINT64_C(0x84c8d4dfd2c63f3b), UINT64_C(0xc5dd44271ad3cdba), UINT64_C(0x936b9fcebb25c996),
+        UINT64_C(0xdbac6c247d62a584), UINT64_C(0xa3ab66580d5fdaf6), UINT64_C(0xf3e2f893dec3f126),
+        UINT64_C(0xb5b5ada8aaff80b8), UINT64_C(0x87625f056c7c4a8b), UINT64_C(0xc9bcff6034c13053),
+        UINT64_C(0x964e858c91ba2655), UINT64_C(0xdff9772470297ebd), UINT64_C(0xa6dfbd9fb8e5b88f),
+        UINT64_C(0xf8a95fcf88747d94), UINT64_C(0xb94470938fa89bcf), UINT64_C(0x8a08f0f8bf0f156b),
+        UINT64_C(0xcdb02555653131b6), UINT64_C(0x993fe2c6d07b7fac), UINT64_C(0xe45c10c42a2b3b06),
+        UINT64_C(0xaa242499697392d3), UINT64_C(0xfd87b5f28300ca0e), UINT64_C(0xbce5086492111aeb),
+        UINT64_C(0x8cbccc096f5088cc), UINT64_C(0xd1b71758e219652c), UINT64_C(0x9c40000000000000),
+        UINT64_C(0xe8d4a51000000000), UINT64_C(0xad78ebc5ac620000), UINT64_C(0x813f3978f8940984),
+        UINT64_C(0xc097ce7bc90715b3), UINT64_C(0x8f7e32ce7bea5c70), UINT64_C(0xd5d238a4abe98068),
+        UINT64_C(0x9f4f2726179a2245), UINT64_C(0xed63a231d4c4fb27), UINT64_C(0xb0de65388cc8ada8),
+        UINT64_C(0x83c7088e1aab65db), UINT64_C(0xc45d1df942711d9a), UINT64_C(0x924d692ca61be758),
+        UINT64_C(0xda01ee641a708dea), UINT64_C(0xa26da3999aef774a), UINT64_C(0xf209787bb47d6b85),
+        UINT64_C(0xb454e4a179dd1877), UINT64_C(0x865b86925b9bc5c2), UINT64_C(0xc83553c5c8965d3d),
+        UINT64_C(0x952ab45cfa97a0b3), UINT64_C(0xde469fbd99a05fe3), UINT64_C(0xa59bc234db398c25),
+        UINT64_C(0xf6c69a72a3989f5c), UINT64_C(0xb7dcbf5354e9bece), UINT64_C(0x88fcf317f22241e2),
+        UINT64_C(0xcc20ce9bd35c78a5), UINT64_C(0x98165af37b2153df), UINT64_C(0xe2a0b5dc971f303a),
+        UINT64_C(0xa8d9d1535ce3b396), UINT64_C(0xfb9b7cd9a4a7443c), UINT64_C(0xbb764c4ca7a44410),
+        UINT64_C(0x8bab8eefb6409c1a), UINT64_C(0xd01fef10a657842c), UINT64_C(0x9b10a4e5e9913129),
+        UINT64_C(0xe7109bfba19c0c9d), UINT64_C(0xac2820d9623bf429), UINT64_C(0x80444b5e7aa7cf85),
+        UINT64_C(0xbf21e44003acdd2d), UINT64_C(0x8e679c2f5e44ff8f), UINT64_C(0xd433179d9c8cb841),
+        UINT64_C(0x9e19db92b4e31ba9), UINT64_C(0xeb96bf6ebadf77d9), UINT64_C(0xaf87023b9bf0ee6b)
+    };
+    static const int16_t k_e[87] = {
+        -1220, -1193, -1166, -1140, -1113, -1087, -1060, -1034, -1007,  -980,
+         -954,  -927,  -901,  -874,  -847,  -821,  -794,  -768,  -741,  -715,
+         -688,  -661,  -635,  -608,  -582,  -555,  -529,  -502,  -475,  -449,
+         -422,  -396,  -369,  -343,  -316,  -289,  -263,  -236,  -210,  -183,
+         -157,  -130,  -103,   -77,   -50,   -24,     3,    30,    56,    83,
+          109,   136,   162,   189,   216,   242,   269,   295,   322,   348,
+          375,   402,   428,   455,   481,   508,   534,   561,   588,   614,
+          641,   667,   694,   720,   747,   774,   800,   827,   853,   880,
+          907,   933,   960,   986,  1013,  1039,  1066
+    };
+    /* index = ceil(((-61 - e) * log10(2) + 347) / 8) */
+    int dk = (int)ceil((-61.0 - (double)e) * 0.30102999566398114) + 347;
+    int idx = (dk + 7) / 8;
+    if (idx < 0) {
+        idx = 0;
+    } else if (idx > 86) {
+        idx = 86;
+    }
+    while (idx < 86 && (e + (int)k_e[idx] + 64) < -60) {
+        idx++;
+    }
+    while (idx > 0 && (e + (int)k_e[idx] + 64) > -32) {
+        idx--;
+    }
+    *out_k = -(idx * 8 - 348);
+    out_pow->f = k_f[idx];
+    out_pow->e = (int)k_e[idx];
+}
+
+static bool grisu2_round(char *buf, int len, uint64_t delta, uint64_t rest,
+                         uint64_t ten_kappa, uint64_t wp_w)
+{
+    while (rest < wp_w && delta - rest >= ten_kappa &&
+           (rest + ten_kappa < wp_w || wp_w - rest > rest + ten_kappa - wp_w)) {
+        buf[len - 1]--;
+        rest += ten_kappa;
+    }
+    /* Succeed only when strictly outside the rounding ambiguity window. */
+    if (rest < wp_w && delta - rest >= ten_kappa &&
+        (rest + ten_kappa < wp_w || wp_w - rest >= rest + ten_kappa - wp_w)) {
+        return false;
+    }
+    return (rest >= 2u && (delta - rest) >= 2u);
+}
+
+static bool grisu2_digit_gen(grisu_fp_t W, grisu_fp_t Mp, uint64_t delta,
+                             char *buf, int *out_len, int *out_K)
+{
+    static const uint32_t k_p10_32[10] = {
+        1u, 10u, 100u, 1000u, 10000u, 100000u, 1000000u, 10000000u, 100000000u, 1000000000u
+    };
+    grisu_fp_t one;
+    one.f = UINT64_C(1) << (unsigned int)(-Mp.e);
+    one.e = Mp.e;
+    grisu_fp_t wp_w = grisu_fp_sub(Mp, W);
+    uint32_t p1 = (uint32_t)(Mp.f >> (unsigned int)(-one.e));
+    uint64_t p2 = Mp.f & (one.f - 1u);
+    int len = 0;
+    int kappa = 10;
+
+    while (kappa > 0) {
+        uint32_t div = k_p10_32[kappa - 1];
+        uint32_t d = p1 / div;
+        if (d != 0u || len != 0) {
+            buf[len++] = (char)('0' + (int)d);
+        }
+        p1 %= div;
+        kappa--;
+        uint64_t tmp = ((uint64_t)p1 << (unsigned int)(-one.e)) + p2;
+        if (tmp <= delta) {
+            *out_K += kappa;
+            *out_len = len;
+            return grisu2_round(buf, len, delta, tmp,
+                                (uint64_t)div << (unsigned int)(-one.e), wp_w.f);
+        }
+    }
+
+    for (;;) {
+        p2 *= 10u;
+        delta *= 10u;
+        wp_w.f *= 10u;
+        uint32_t d = (uint32_t)(p2 >> (unsigned int)(-one.e));
+        if (d != 0u || len != 0) {
+            buf[len++] = (char)('0' + (int)d);
+        }
+        p2 &= one.f - 1u;
+        kappa--;
+        if (p2 < delta) {
+            *out_K += kappa;
+            *out_len = len;
+            return grisu2_round(buf, len, delta, p2, one.f, wp_w.f);
+        }
+    }
+}
+
+static size_t format_u64_fast(char *dst, uint64_t v)
+{
+    char tmp[24];
+    size_t n = 0u;
+    do {
+        tmp[n++] = (char)('0' + (int)(v % 10u));
+        v /= 10u;
+    } while (v != 0u);
+    for (size_t i = 0u; i < n; i++) {
+        dst[i] = tmp[n - 1u - i];
+    }
+    return n;
+}
+
+static size_t format_double_fast(char *dst, size_t cap, double val)
+{
+    if (val == 0.0) {
+        dst[0] = '0';
+        return 1u;
+    }
+
+    uint64_t bits = 0u;
+    (void)memcpy(&bits, &val, sizeof(bits));
+    bool neg = (bits >> 63u) != 0u;
+    uint64_t abs_bits = bits & UINT64_C(0x7fffffffffffffff);
+    uint32_t raw_exp = (uint32_t)(abs_bits >> 52u);
+    uint64_t raw_sig = abs_bits & UINT64_C(0x000fffffffffffff);
+
+    /* Fast path for exact integers in [-9e15, +9e15]. */
+    double abs_v = neg ? -val : val;
+    if (abs_v < 9007199254740992.0) {
+        uint64_t iv = (uint64_t)abs_v;
+        if ((double)iv == abs_v) {
+            size_t p = 0u;
+            if (neg) {
+                dst[p++] = '-';
+            }
+            p += format_u64_fast(dst + p, iv);
+            return p;
+        }
+    }
+
+    /* Grisu2 exact shortest round-trip for normal finite doubles. */
+    if (raw_exp != 0u && raw_exp != 0x7ffu) {
+        grisu_fp_t w;
+        w.f = raw_sig | UINT64_C(0x0010000000000000);
+        w.e = (int)raw_exp - 1075;
+
+        grisu_fp_t mp;
+        mp.f = (w.f << 1u) + 1u;
+        mp.e = w.e - 1;
+        unsigned int norm_shift = (unsigned int)__builtin_clzll(mp.f);
+        mp.f <<= norm_shift;
+        mp.e -= (int)norm_shift;
+
+        grisu_fp_t mm;
+        if (raw_sig == 0u && raw_exp > 1u) {
+            mm.f = (w.f << 2u) - 1u;
+            mm.e = w.e - 2;
+        } else {
+            mm.f = (w.f << 1u) - 1u;
+            mm.e = w.e - 1;
+        }
+        mm.f <<= (unsigned int)(mm.e - mp.e);
+        mm.e = mp.e;
+
+        grisu_fp_t wn;
+        wn.f = w.f << (unsigned int)(w.e - mp.e);
+        wn.e = mp.e;
+        grisu_fp_t c_mk;
+        int K = 0;
+        grisu_cached_pow(mp.e, &c_mk, &K);
+
+        grisu_fp_t W = grisu_fp_mul(wn, c_mk);
+        grisu_fp_t Mp = grisu_fp_mul(mp, c_mk);
+        grisu_fp_t Mm = grisu_fp_mul(mm, c_mk);
+        Mp.f -= 1u;
+        Mm.f += 1u;
+
+        char digits[32];
+        int dlen = 0;
+        if (Mp.e >= -60 && Mp.e <= -32 && Mp.f > Mm.f &&
+            grisu2_digit_gen(W, Mp, Mp.f - Mm.f, digits, &dlen, &K) &&
+            dlen > 0 && dlen <= 20) {
+            int kk = dlen + K; /* decimal point position relative to digits[0] */
+            size_t p = 0u;
+            if (neg) {
+                dst[p++] = '-';
+            }
+            if (dlen <= kk && kk <= 16) {
+                (void)memcpy(dst + p, digits, (size_t)dlen);
+                p += (size_t)dlen;
+                for (int z = dlen; z < kk; z++) {
+                    dst[p++] = '0';
+                }
+                return p;
+            }
+            if (kk > 0 && kk < dlen) {
+                (void)memcpy(dst + p, digits, (size_t)kk);
+                p += (size_t)kk;
+                dst[p++] = '.';
+                (void)memcpy(dst + p, digits + kk, (size_t)(dlen - kk));
+                p += (size_t)(dlen - kk);
+                return p;
+            }
+            if (kk > -4 && kk <= 0) {
+                dst[p++] = '0';
+                dst[p++] = '.';
+                for (int z = 0; z < -kk; z++) {
+                    dst[p++] = '0';
+                }
+                (void)memcpy(dst + p, digits, (size_t)dlen);
+                p += (size_t)dlen;
+                return p;
+            }
+            /* Scientific notation: d[0](.d[1..])e[+-]exp */
+            dst[p++] = digits[0];
+            if (dlen > 1) {
+                dst[p++] = '.';
+                (void)memcpy(dst + p, digits + 1, (size_t)(dlen - 1));
+                p += (size_t)(dlen - 1);
+            }
+            dst[p++] = 'e';
+            int exp_val = kk - 1;
+            if (exp_val < 0) {
+                dst[p++] = '-';
+                exp_val = -exp_val;
+            } else {
+                dst[p++] = '+';
+            }
+            p += format_u64_fast(dst + p, (uint64_t)(unsigned int)exp_val);
+            return p;
+        }
+    }
+
+    int n = snprintf(dst, cap, "%.17g", val);
+    return (n > 0 && (size_t)n < cap) ? (size_t)n : 0u;
+}
+
 size_t format_infer_ok_json(char *dst, size_t cap, const parsed_request_t *req, double entity_score)
 {
     if (dst == NULL || cap == 0u || req == NULL) {
@@ -1929,10 +2447,9 @@ size_t format_infer_ok_json(char *dst, size_t cap, const parsed_request_t *req, 
 
     char out_buf[64];
     char ent_buf[64];
-    int out_n = snprintf(out_buf, sizeof(out_buf), "%.17g", out_val);
-    int ent_n = snprintf(ent_buf, sizeof(ent_buf), "%.17g", ent_val);
-    if (out_n <= 0 || (size_t)out_n >= sizeof(out_buf) ||
-        ent_n <= 0 || (size_t)ent_n >= sizeof(ent_buf)) {
+    size_t out_len = format_double_fast(out_buf, sizeof(out_buf), out_val);
+    size_t ent_len = format_double_fast(ent_buf, sizeof(ent_buf), ent_val);
+    if (out_len == 0u || ent_len == 0u) {
         return 0u;
     }
 
@@ -1946,8 +2463,6 @@ size_t format_infer_ok_json(char *dst, size_t cap, const parsed_request_t *req, 
     size_t rid_len = (req->request_id_raw.data != NULL) ? req->request_id_raw.len : 0u;
     size_t fam_len = (req->model_family_raw.data != NULL) ? req->model_family_raw.len : 0u;
     size_t ver_len = (req->model_version_raw.data != NULL) ? req->model_version_raw.len : 0u;
-    size_t out_len = (size_t)out_n;
-    size_t ent_len = (size_t)ent_n;
 
     size_t total = (sizeof(k_p1) - 1u) + rid_len +
                    (sizeof(k_p2) - 1u) + fam_len +

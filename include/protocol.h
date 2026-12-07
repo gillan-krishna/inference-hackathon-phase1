@@ -54,6 +54,10 @@ typedef struct manifest {
     int16_t sink_buckets[MANIFEST_HASH_BUCKETS];
     int16_t sink_next[MANIFEST_MAX_SINKS];
     uint64_t sink_hashes[MANIFEST_MAX_SINKS];
+    uint64_t sink_len_mask;
+    uint8_t sink_first_byte[32];
+    uint8_t sink_last_byte[32];
+    uint8_t sink_has_empty;
     uint8_t has_sinks;
 } manifest_t;
 

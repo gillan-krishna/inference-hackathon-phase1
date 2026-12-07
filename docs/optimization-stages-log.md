@@ -14,6 +14,7 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 | `S2` | `S2-rng-arena-asm` | `b7b3b74` | `fast` | 4,144.0 | 6,777.1 | 11,213.5 | 14,182.8 | 32,826.4 | 8.58 | 38.91 | 21.71x | PASS |
 | `S3` | `S3-udp-skew-batch` | `8a2f9b2` | `fast` | 7,593.2 | 12,024.2 | 13,759.0 | 21,427.6 | 66,892.8 | 8.96 | 15.36 | 41.59x | PASS |
 | `S4` | `S4-sink-store-io` | `a348377` | `fast` | 14,408.8 | 19,015.7 | 20,116.9 | 34,955.7 | 156,625.6 | 6.27 | 9.09 | 76.47x | PASS |
+| `S5` | `S5-proto-infer-simd` | `f607078` | `fast` | 17,871.9 | 22,467.3 | 21,397.3 | 38,055.3 | 203,780.8 | 5.89 | 8.83 | 89.26x | PASS |
 
 ---
 
@@ -26,6 +27,7 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 | `S2` | -12.2% (worse) | +55.1% (worse) | 0.4007 | 0.0000 | 0.1820 | 0.0521 | 0 | 162.0x | 22.86 |
 | `S3` | +22.7% (better) | -60.5% (better) | 0.3273 | 0.0000 | 0.1235 | 0.0542 | 0 | 1.1x | 49.01 |
 | `S4` | +46.2% (better) | -40.8% (better) | 0.2810 | 0.0000 | 0.1271 | 0.0000 | 0 | 1.0x | 22.89 |
+| `S5` | +6.4% (better) | -2.9% (better) | 0.2801 | 0.0000 | 0.1273 | 0.0000 | 0 | 1.1x | 23.41 |
 
 ---
 
@@ -35,44 +37,44 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 ```mermaid
 xychart-beta
     title "Fast-Mode Throughput by Stage (RPS)"
-    x-axis ["S0-nginx", "S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io"]
-    y-axis "Throughput RPS" 0 --> 25000
-    bar [516.4, 12765.0, 11213.5, 13759.0, 20116.9]
-    line [327.8, 7874.5, 6777.1, 12024.2, 19015.7]
-    line [195.9, 4507.1, 4144.0, 7593.2, 14408.8]
+    x-axis ["S0-nginx", "S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd"]
+    y-axis "Throughput RPS" 0 --> 30000
+    bar [516.4, 12765.0, 11213.5, 13759.0, 20116.9, 21397.3]
+    line [327.8, 7874.5, 6777.1, 12024.2, 19015.7, 22467.3]
+    line [195.9, 4507.1, 4144.0, 7593.2, 14408.8, 17871.9]
 ```
 
 ### Graph 2: Clean Zero-Slow 4-Core RPS vs. 8-Core Projection (C17 Stages)
 ```mermaid
 xychart-beta
     title "Clean 4c RPS vs. 8-Core Projected RPS"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io"]
-    y-axis "Throughput RPS" 0 --> 185000
-    bar [33740.8, 32826.4, 66892.8, 156625.6]
-    line [14936.3, 14182.8, 21427.6, 34955.7]
-    line [8435.2, 7863.3, 14703.2, 27270.3]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd"]
+    y-axis "Throughput RPS" 0 --> 235000
+    bar [33740.8, 32826.4, 66892.8, 156625.6, 203780.8]
+    line [14936.3, 14182.8, 21427.6, 34955.7, 38055.3]
+    line [8435.2, 7863.3, 14703.2, 27270.3, 32463.5]
 ```
 
 ### Graph 3: 4-Core Latency Reduction (`p50` & `p99` ms, C17 Stages)
 ```mermaid
 xychart-beta
     title "4-Core Tail & Median Latency by Stage (ms)"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io"]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd"]
     y-axis "Latency ms" 0 --> 70
-    bar [25.09, 38.91, 15.36, 9.09]
-    line [8.96, 8.58, 8.96, 6.27]
+    bar [25.09, 38.91, 15.36, 9.09, 8.83]
+    line [8.96, 8.58, 8.96, 6.27, 5.89]
 ```
 
 ### Graph 4: 4-Core Syscall Efficiency (`total`, `rng`, `write`, `pread64` per req)
 ```mermaid
 xychart-beta
     title "Syscalls per Request by Stage"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io"]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd"]
     y-axis "Syscalls per Request" 0 --> 1.2
-    bar [0.9847, 0.4007, 0.3273, 0.281]
-    line [0.4512, 0.0, 0.0, 0.0]
-    line [0.2034, 0.182, 0.1235, 0.1271]
-    line [0.0537, 0.0521, 0.0542, 0.0]
+    bar [0.9847, 0.4007, 0.3273, 0.281, 0.2801]
+    line [0.4512, 0.0, 0.0, 0.0, 0.0]
+    line [0.2034, 0.182, 0.1235, 0.1271, 0.1273]
+    line [0.0537, 0.0521, 0.0542, 0.0, 0.0]
 ```
 
 ---
@@ -110,3 +112,9 @@ xychart-beta
 - **What Was Modified:** Cache-first 4-way set-associative entity cache (65536x4 128B sets) + index-offset sliding-window pre-reducer with POSIX_FADV_DONTNEED (sync <=200k / idle-step >200k, pread64 0.0542 -> 0.0000/req, phys_read 2075 -> 0.0 B/req); lazy mmap(MAP_ANONYMOUS)+MADV_HUGEPAGE+cgroup cap + O(1) clzll size_to_class in src/alloc.c; sink dirty_mask + fast rule_idx decimal in src/sink.c. (Tmpfs-sink 256-conn sweep: 1c=27895.8 RPS p50=9.09ms p99=11.14ms, 2c=57608.6 RPS p50=4.74ms p99=7.10ms [~230.4k proj @ 8c], 4c=66571.8 RPS loadgen-capped)
 - **Files Touched:** `src/store.c,include/store.h,src/alloc.c,src/sink.c,include/sink.h,src/transport.c`
 - **Achieved Snapshot:** 4c fast `20,116.9` RPS (`p50=6.27 ms`, `p99=9.09 ms`), clean 4c `34,955.7` RPS, 8c proj `156,625.6` RPS, skew `1.0x`
+
+### `S5` — SSE2 JSON scan, fused Clinger float parser, sink bitmask filter, Grisu2 formatter
+- **Run ID:** `20261207T182038Z-235-fast` (`mode=fast`, `sha=f607078`)
+- **What Was Modified:** SSE2 16-byte scan_json_string; single-pass fused scan_and_eval_json_number with Clinger exact IEEE-754 fast path; 2-cycle (len, first_byte, last_byte) sink-rule quick-reject filter + 128-bit matched_mask; moved jstack[32776] to noinline slow path; portable -Wpedantic-clean Grisu2 exact round-trip double formatter + snprintf fallback (1M-double fuzz verified 0 mismatches). (Tmpfs-sink 256-conn sweep: 1c=39199.3 RPS p50=6.46ms p99=8.45ms, 2c=83168.2 RPS p50=3.30ms p99=5.06ms [~332.7k proj @ 8c])
+- **Files Touched:** `src/protocol.c,include/protocol.h`
+- **Achieved Snapshot:** 4c fast `21,397.3` RPS (`p50=5.89 ms`, `p99=8.83 ms`), clean 4c `38,055.3` RPS, 8c proj `203,780.8` RPS, skew `1.1x`
