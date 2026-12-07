@@ -1,0 +1,8 @@
+.git
+.local
+build
+results
+transcripts
+kit/loadgen/target
+kit/sample/corpus-large.*
+*.log

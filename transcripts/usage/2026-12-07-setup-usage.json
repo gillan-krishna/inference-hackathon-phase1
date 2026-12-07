@@ -1,41 +1,74 @@
 {
-  "transcript": "transcripts/2026-12-07-antigravity-main-setup.jsonl",
-  "lines": 206,
+  "transcripts_dir": "/work/transcripts",
+  "file_count": 1,
   "totals": {
-    "records": 57,
-    "input_tokens": 2385124,
-    "cache_read_tokens": 6747281,
-    "cache_write_tokens": 0,
-    "output_tokens": 102714
+    "records": 244,
+    "input_tokens": 6951037,
+    "output_tokens": 288530,
+    "cache_read_tokens": 53660548,
+    "cache_write_tokens": 0
   },
   "by_model": {
-    "gemini-4-neon-high": {
-      "records": 6,
-      "input_tokens": 71730,
-      "cache_read_tokens": 182816,
-      "cache_write_tokens": 0,
-      "output_tokens": 6401
+    "gemini-4-carbon-high": {
+      "files": 1,
+      "file_list": [
+        "/work/transcripts/2026-12-07-antigravity-main-setup.jsonl"
+      ],
+      "records": 68,
+      "input_tokens": 2607002,
+      "output_tokens": 140759,
+      "cache_read_tokens": 10699475,
+      "cache_write_tokens": 0
     },
     "gemini-4-hydrogen-high": {
-      "records": 30,
-      "input_tokens": 1176814,
-      "cache_read_tokens": 4495992,
-      "cache_write_tokens": 0,
-      "output_tokens": 33336
+      "files": 1,
+      "file_list": [
+        "/work/transcripts/2026-12-07-antigravity-main-setup.jsonl"
+      ],
+      "records": 168,
+      "input_tokens": 4035950,
+      "output_tokens": 135995,
+      "cache_read_tokens": 42544581,
+      "cache_write_tokens": 0
     },
-    "gemini-4-carbon-high": {
-      "records": 19,
-      "input_tokens": 900225,
-      "cache_read_tokens": 1834797,
-      "cache_write_tokens": 0,
-      "output_tokens": 57602
+    "gemini-4-neon-high": {
+      "files": 1,
+      "file_list": [
+        "/work/transcripts/2026-12-07-antigravity-main-setup.jsonl"
+      ],
+      "records": 6,
+      "input_tokens": 71730,
+      "output_tokens": 6401,
+      "cache_read_tokens": 182816,
+      "cache_write_tokens": 0
     },
     "gemini-4-neon-medium": {
+      "files": 1,
+      "file_list": [
+        "/work/transcripts/2026-12-07-antigravity-main-setup.jsonl"
+      ],
       "records": 2,
       "input_tokens": 236355,
+      "output_tokens": 5375,
       "cache_read_tokens": 233676,
-      "cache_write_tokens": 0,
-      "output_tokens": 5375
+      "cache_write_tokens": 0
     }
-  }
+  },
+  "by_file": [
+    {
+      "file": "/work/transcripts/2026-12-07-antigravity-main-setup.jsonl",
+      "lines": 744,
+      "models": [
+        "gemini-4-carbon-high",
+        "gemini-4-hydrogen-high",
+        "gemini-4-neon-high",
+        "gemini-4-neon-medium"
+      ],
+      "records": 244,
+      "input_tokens": 6951037,
+      "output_tokens": 288530,
+      "cache_read_tokens": 53660548,
+      "cache_write_tokens": 0
+    }
+  ]
 }

@@ -75,6 +75,50 @@ if ! docker info >/dev/null 2>&1; then
     exit 1
 fi
 
+ENGINE_CPUS=$(docker info --format '{{.NCPU}}' 2>/dev/null || echo 4)
+[ "$ENGINE_CPUS" -ge 1 ] 2>/dev/null || ENGINE_CPUS=4
+
+OUT_SRV_CPUS="0"
+OUT_LG_CPUS="0"
+OUT_LG_THREADS=1
+
+cpuset_layout_for_cores() {
+    local req_cores="$1"
+    local srv_end lg_start lg_end lg_cnt
+    if [ "$req_cores" -lt "$ENGINE_CPUS" ]; then
+        srv_end=$((req_cores - 1))
+        if [ "$srv_end" -eq 0 ]; then
+            OUT_SRV_CPUS="0"
+        else
+            OUT_SRV_CPUS="0-${srv_end}"
+        fi
+        lg_start="$req_cores"
+        lg_end=$((ENGINE_CPUS - 1))
+        if [ "$lg_start" -eq "$lg_end" ]; then
+            OUT_LG_CPUS="${lg_start}"
+        else
+            OUT_LG_CPUS="${lg_start}-${lg_end}"
+        fi
+        lg_cnt=$((lg_end - lg_start + 1))
+    else
+        srv_end=$((ENGINE_CPUS - 1))
+        if [ "$srv_end" -eq 0 ]; then
+            OUT_SRV_CPUS="0"
+        else
+            OUT_SRV_CPUS="0-${srv_end}"
+        fi
+        OUT_LG_CPUS="$OUT_SRV_CPUS"
+        lg_cnt="$ENGINE_CPUS"
+    fi
+    if [ "$lg_cnt" -gt 4 ]; then
+        OUT_LG_THREADS=4
+    elif [ "$lg_cnt" -lt 1 ]; then
+        OUT_LG_THREADS=1
+    else
+        OUT_LG_THREADS="$lg_cnt"
+    fi
+}
+
 TMP_CTX=""
 cleanup() {
     local ids=""
@@ -252,7 +296,7 @@ COPY tmp /tmp
 USER 10001:10001
 ENTRYPOINT ["/server"]
 EOF
-    docker build -q --platform linux/amd64 --cpu-quota=400000 -t "$CAND_IMAGE" "$TMP_CTX" >/dev/null
+    docker build -q --platform linux/amd64 --cpu-quota=400000 -t "$CAND_IMAGE" "$(host_path "$TMP_CTX")" >/dev/null
     rm -rf "$TMP_CTX"
     TMP_CTX=""
 }
@@ -310,8 +354,9 @@ fi
 
 wait_ready_container() {
     local srv_cname="$1"
+    cpuset_layout_for_cores 4
     docker run --rm --name "hc-lab-probe-$RUN_ID" \
-        --network "container:$srv_cname" --cpuset-cpus 4-7 --memory 512m \
+        --network "container:$srv_cname" --cpuset-cpus "$OUT_LG_CPUS" --memory 512m \
         -v "$HOST_CERTS:/certs:ro" \
         "$LAB_IMAGE" bash -c '
 for _ in $(seq 1 150); do
@@ -357,9 +402,9 @@ start_scratch_server() {
 
 run_conformance_stage() {
     local asan_bin=""
-    if [ -x "$ROOT_DIR/build/server-asan" ]; then
+    if [ -f "$ROOT_DIR/build/server-asan" ]; then
         asan_bin="/work/build/server-asan"
-    elif [ -x "$ROOT_DIR/build/server-sanitize" ]; then
+    elif [ -f "$ROOT_DIR/build/server-sanitize" ]; then
         asan_bin="/work/build/server-sanitize"
     fi
 
@@ -371,9 +416,10 @@ run_conformance_stage() {
     local host_sinks
     host_sinks=$(host_path "$sinks_dir")
 
+    cpuset_layout_for_cores 4
     if [ -n "$asan_bin" ] && grep -q "PASS" "$OUT_DIR/asan_status.txt"; then
         echo "== Running kit/conformance.py against ASan/UBSan server =="
-        docker run -d --name "$srv_cname" --cpuset-cpus 0-3 --memory "$SRV_MEM" --memory-swap "$SRV_MEM" \
+        docker run -d --name "$srv_cname" --cpuset-cpus "$OUT_SRV_CPUS" --memory "$SRV_MEM" --memory-swap "$SRV_MEM" \
             --pids-limit 4096 --ulimit nofile=1048576:1048576 --user 10001:10001 \
             -e PORT=8443 -e MODELS_DIR=/models \
             -e TLS_CERT_FILE=/certs/server.crt -e TLS_KEY_FILE=/certs/server.key \
@@ -387,7 +433,7 @@ run_conformance_stage() {
             --entrypoint "$asan_bin" "$LAB_IMAGE" >/dev/null
     else
         echo "== Running kit/conformance.py against candidate server =="
-        start_scratch_server "$CAND_IMAGE" "$srv_cname" "0-3" "$SRV_MEM" "$sinks_dir" 4
+        start_scratch_server "$CAND_IMAGE" "$srv_cname" "$OUT_SRV_CPUS" "$SRV_MEM" "$sinks_dir" 4
     fi
 
     if ! wait_ready_container "$srv_cname"; then
@@ -398,7 +444,7 @@ run_conformance_stage() {
     fi
 
     docker run --rm --name "hc-lab-conf-$RUN_ID" \
-        --network "container:$srv_cname" --cpuset-cpus 4-7 --memory 2g \
+        --network "container:$srv_cname" --cpuset-cpus "$OUT_LG_CPUS" --memory 2g \
         -v "$HOST_ROOT:/work:ro" -v "$HOST_CERTS:/certs:ro" \
         -v "$HOST_DATA:/data:ro" -v "$host_sinks:/sinks" -v "$HOST_OUT:/out" \
         "$LAB_IMAGE" python3 /work/kit/conformance.py \
@@ -429,33 +475,38 @@ cpuset_for_cores() {
 run_loadgen_against_container() {
     local srv_cname="$1"
     local out_json_name="$2"
-    shift 2
+    local lg_cpus="$3"
+    local lg_threads="$4"
+    shift 4
     docker run --rm --name "hc-lab-lg-$RUN_ID" \
-        --network "container:$srv_cname" --cpuset-cpus 4-7 --memory 2g \
+        --network "container:$srv_cname" --cpuset-cpus "$lg_cpus" --memory 2g \
         -v "$HOST_CERTS:/certs:ro" -v "$HOST_DATA:/data:ro" \
         -v "$HOST_SAMPLE:/sample:ro" -v "$HOST_OUT:/out" \
         "$LAB_IMAGE" loadgen \
         --ca /certs/ca.pem --target 127.0.0.1:8443 \
-        --threads 4 --entities /data/entities.keys \
+        --threads "$lg_threads" --entities /data/entities.keys \
         --entity-mix 0.7,20000,0.01 --entity-seed 1 \
         "$@" > "$OUT_DIR/$out_json_name"
 }
 
 run_ab_timing() {
-    local c cset role img cname sinks_dir cached
+    local c cset lg_cset lg_threads cname sinks_dir cached
     for c in 1 2 4; do
-        cset=$(cpuset_for_cores "$c")
+        cpuset_layout_for_cores "$c"
+        cset="$OUT_SRV_CPUS"
+        lg_cset="$OUT_LG_CPUS"
+        lg_threads="$OUT_LG_THREADS"
         cached="$CACHE_DIR/baseline-${c}c.json"
         if [ "$REFRESH_BASELINE" -eq 0 ] && [ -s "$cached" ]; then
             echo "== Reusing cached baseline-${c}c.json for mode=$MODE =="
             cp "$cached" "$OUT_DIR/baseline-${c}c.json"
         else
-            echo "== Benchmarking baseline nginx @ ${c} core(s) ($cset, mem=$SRV_MEM) =="
+            echo "== Benchmarking baseline nginx @ ${c} core(s) (srv=$cset lg=$lg_cset threads=$lg_threads mem=$SRV_MEM) =="
             cname="hc-srv-base-${c}c-$RUN_ID"
             sinks_dir="$SINKS_ROOT/base-${c}c"
             start_scratch_server "$BASE_IMAGE" "$cname" "$cset" "$SRV_MEM" "$sinks_dir" "$c"
             if wait_ready_container "$cname"; then
-                run_loadgen_against_container "$cname" "baseline-${c}c.json" \
+                run_loadgen_against_container "$cname" "baseline-${c}c.json" "$lg_cset" "$lg_threads" \
                     --corpus /sample/corpus.bin --connections "$CONNECTIONS" --slow "$SLOW" \
                     --legacy-per-sec "$LEGACY_PER_SEC" --warmup "$WARMUP" --duration "$DURATION"
                 cp "$OUT_DIR/baseline-${c}c.json" "$cached"
@@ -467,12 +518,12 @@ run_ab_timing() {
             docker rm -f "$cname" >/dev/null 2>&1 || true
         fi
 
-        echo "== Benchmarking candidate @ ${c} core(s) ($cset, mem=$SRV_MEM) =="
+        echo "== Benchmarking candidate @ ${c} core(s) (srv=$cset lg=$lg_cset threads=$lg_threads mem=$SRV_MEM) =="
         cname="hc-srv-cand-${c}c-$RUN_ID"
         sinks_dir="$SINKS_ROOT/cand-${c}c"
         start_scratch_server "$CAND_IMAGE" "$cname" "$cset" "$SRV_MEM" "$sinks_dir" "$c"
         if wait_ready_container "$cname"; then
-            run_loadgen_against_container "$cname" "candidate-${c}c.json" \
+            run_loadgen_against_container "$cname" "candidate-${c}c.json" "$lg_cset" "$lg_threads" \
                 --corpus /sample/corpus.bin --connections "$CONNECTIONS" --slow "$SLOW" \
                 --legacy-per-sec "$LEGACY_PER_SEC" --warmup "$WARMUP" --duration "$DURATION"
         else
@@ -508,8 +559,9 @@ fi
     local host_sinks
     host_sinks=$(host_path "$sinks_dir")
 
-    echo "== Starting server-prof @ 4 cores (mem=$SRV_MEM) for multi-profiler collection =="
-    docker run -d --name "$srv_cname" --cpuset-cpus 0-3 --memory "$SRV_MEM" --memory-swap "$SRV_MEM" \
+    cpuset_layout_for_cores 4
+    echo "== Starting server-prof @ 4 cores (srv=$OUT_SRV_CPUS lg=$OUT_LG_CPUS mem=$SRV_MEM) for multi-profiler collection =="
+    docker run -d --name "$srv_cname" --cpuset-cpus "$OUT_SRV_CPUS" --memory "$SRV_MEM" --memory-swap "$SRV_MEM" \
         --pids-limit 4096 --ulimit nofile=1048576:1048576 --user 10001:10001 \
         --cap-add SYS_PTRACE --cap-add PERFMON --security-opt seccomp=unconfined \
         -e PORT=8443 -e MODELS_DIR=/models \
@@ -530,14 +582,14 @@ fi
 
     docker run --rm --name "hc-lab-prof-$RUN_ID" \
         --pid="container:$srv_cname" --network="container:$srv_cname" \
-        --cpuset-cpus 4-7 --memory 2g \
+        --cpuset-cpus "$OUT_LG_CPUS" --memory 2g \
         --cap-add SYS_PTRACE --cap-add PERFMON --security-opt seccomp=unconfined \
         -v "$HOST_ROOT:/work:ro" -v "$HOST_CERTS:/certs:ro" \
         -v "$HOST_DATA:/data:ro" -v "$HOST_SAMPLE:/sample:ro" -v "$HOST_OUT:/out" \
         "$LAB_IMAGE" bash /work/tests/hillclimb/collect_telemetry.sh \
         --out-dir /out --ca /certs/ca.pem --target 127.0.0.1:8443 \
         --corpus /sample/corpus.bin --entities /data/entities.keys \
-        --duration 5 --connections "$CONNECTIONS" --threads 4 \
+        --duration 5 --connections "$CONNECTIONS" --threads "$OUT_LG_THREADS" \
         --gprof-bin /work/build/server-prof
 
     docker stop -t 5 "$srv_cname" >/dev/null 2>&1 || true
@@ -547,15 +599,16 @@ fi
 
 run_full_gate_extras() {
     echo "== Stage 4 (full-gate): slow-client C12, large-body 60 KiB, SIGKILL C18 =="
+    cpuset_layout_for_cores 4
 
     # 1. Slow-client 64-conn comparison (C12)
     local srv_slow="hc-srv-slow-$RUN_ID"
-    start_scratch_server "$CAND_IMAGE" "$srv_slow" "0-3" "$SRV_MEM" "$SINKS_ROOT/slow" 4
+    start_scratch_server "$CAND_IMAGE" "$srv_slow" "$OUT_SRV_CPUS" "$SRV_MEM" "$SINKS_ROOT/slow" 4
     if wait_ready_container "$srv_slow"; then
-        run_loadgen_against_container "$srv_slow" "slow_base.json" \
+        run_loadgen_against_container "$srv_slow" "slow_base.json" "$OUT_LG_CPUS" "$OUT_LG_THREADS" \
             --corpus /sample/corpus.bin --connections "$CONNECTIONS" --slow 0 \
             --warmup 3 --duration 10
-        run_loadgen_against_container "$srv_slow" "slow_with.json" \
+        run_loadgen_against_container "$srv_slow" "slow_with.json" "$OUT_LG_CPUS" "$OUT_LG_THREADS" \
             --corpus /sample/corpus.bin --connections "$CONNECTIONS" --slow 64 \
             --warmup 3 --duration 10
         docker run --rm --name "hc-lab-slowcalc-$RUN_ID" -v "$HOST_OUT:/out" "$LAB_IMAGE" python3 -c '
@@ -579,12 +632,12 @@ Path("/out/slow_compare.json").write_text(json.dumps({"no_slow": b, "with_slow":
     fi
     local srv_large="hc-srv-large-$RUN_ID"
     local sinks_large="$SINKS_ROOT/large"
-    start_scratch_server "$CAND_IMAGE" "$srv_large" "0-3" "$SRV_MEM" "$sinks_large" 4
+    start_scratch_server "$CAND_IMAGE" "$srv_large" "$OUT_SRV_CPUS" "$SRV_MEM" "$sinks_large" 4
     if wait_ready_container "$srv_large"; then
         local host_sinks_large
         host_sinks_large=$(host_path "$sinks_large")
         docker run --rm --name "hc-lab-conflarge-$RUN_ID" \
-            --network "container:$srv_large" --cpuset-cpus 4-7 --memory 2g \
+            --network "container:$srv_large" --cpuset-cpus "$OUT_LG_CPUS" --memory 2g \
             -v "$HOST_ROOT:/work:ro" -v "$HOST_CERTS:/certs:ro" \
             -v "$HOST_DATA:/data:ro" -v "$host_sinks_large:/sinks" -v "$HOST_OUT:/out" \
             "$LAB_IMAGE" python3 /work/kit/conformance.py \
@@ -593,7 +646,7 @@ Path("/out/slow_compare.json").write_text(json.dumps({"no_slow": b, "with_slow":
             --corpus /work/kit/sample/corpus-large.jsonl \
             --store /data/entities.store --sinks /sinks \
             --json /out/conformance_large.json > "$OUT_DIR/conformance_large.txt" 2>&1 || true
-        run_loadgen_against_container "$srv_large" "large_body.json" \
+        run_loadgen_against_container "$srv_large" "large_body.json" "$OUT_LG_CPUS" "$OUT_LG_THREADS" \
             --corpus /sample/corpus-large.bin --connections "$CONNECTIONS" --slow "$SLOW" \
             --legacy-per-sec "$LEGACY_PER_SEC" --warmup 3 --duration 10 || true
     fi
@@ -603,17 +656,17 @@ Path("/out/slow_compare.json").write_text(json.dumps({"no_slow": b, "with_slow":
     # 3. Mid-load SIGKILL + kit/sinkcheck.py (C18)
     local srv_kill="hc-srv-sigkill-$RUN_ID"
     local sinks_kill="$SINKS_ROOT/sigkill"
-    start_scratch_server "$CAND_IMAGE" "$srv_kill" "0-3" "$SRV_MEM" "$sinks_kill" 4
+    start_scratch_server "$CAND_IMAGE" "$srv_kill" "$OUT_SRV_CPUS" "$SRV_MEM" "$sinks_kill" 4
     if wait_ready_container "$srv_kill"; then
         local host_sinks_kill
         host_sinks_kill=$(host_path "$sinks_kill")
         docker run --rm --name "hc-lab-sigkill-lg-$RUN_ID" \
-            --network "container:$srv_kill" --cpuset-cpus 4-7 --memory 2g \
+            --network "container:$srv_kill" --cpuset-cpus "$OUT_LG_CPUS" --memory 2g \
             -v "$HOST_CERTS:/certs:ro" -v "$HOST_DATA:/data:ro" \
             -v "$HOST_SAMPLE:/sample:ro" -v "$HOST_OUT:/out" \
             "$LAB_IMAGE" loadgen \
             --ca /certs/ca.pem --target 127.0.0.1:8443 \
-            --corpus /sample/corpus.bin --connections 128 --threads 4 \
+            --corpus /sample/corpus.bin --connections 128 --threads "$OUT_LG_THREADS" \
             --warmup 2 --duration 8 --entities /data/entities.keys \
             --entity-mix 0.7,20000,0.01 --entity-seed 1 \
             --dump-counts /out/sigkill_counts.tsv \

@@ -4,14 +4,30 @@ set -euo pipefail
 ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT_DIR"
 
-# Hard PC-protection defaults (20-CPU / 31.7 GiB host safety envelope)
-SAFE_CPUS="${SAFE_CPUS:-0-3}"
-SAFE_LOADGEN_CPUS="${SAFE_LOADGEN_CPUS:-4-7}"
+# Hard PC-protection defaults (adapted dynamically to Docker Engine NCPU)
+SAFE_ENGINE_CPUS=$(docker info --format '{{.NCPU}}' 2>/dev/null || echo 4)
+[ "$SAFE_ENGINE_CPUS" -ge 1 ] 2>/dev/null || SAFE_ENGINE_CPUS=4
+if [ "$SAFE_ENGINE_CPUS" -ge 8 ]; then
+    DEFAULT_SRV_CPUS="0-3"
+    DEFAULT_LG_CPUS="4-7"
+    DEFAULT_THREADS="4"
+elif [ "$SAFE_ENGINE_CPUS" -ge 5 ]; then
+    DEFAULT_SRV_CPUS="0-3"
+    DEFAULT_LG_CPUS="4-$((SAFE_ENGINE_CPUS - 1))"
+    DEFAULT_THREADS="$((SAFE_ENGINE_CPUS - 4))"
+else
+    DEFAULT_SRV_CPUS="0-$((SAFE_ENGINE_CPUS - 1))"
+    DEFAULT_LG_CPUS="$DEFAULT_SRV_CPUS"
+    DEFAULT_THREADS="$SAFE_ENGINE_CPUS"
+fi
+
+SAFE_CPUS="${SAFE_CPUS:-$DEFAULT_SRV_CPUS}"
+SAFE_LOADGEN_CPUS="${SAFE_LOADGEN_CPUS:-$DEFAULT_LG_CPUS}"
 SAFE_MEM="${SAFE_MEM:-2g}"
 SAFE_ENTITIES="${SAFE_ENTITIES:-50000}"
 SAFE_DURATION="${SAFE_DURATION:-10}"
 SAFE_WARMUP="${SAFE_WARMUP:-2}"
-SAFE_THREADS="${SAFE_THREADS:-4}"
+SAFE_THREADS="${SAFE_THREADS:-$DEFAULT_THREADS}"
 SAFE_MAX_WORKERS="${SAFE_MAX_WORKERS:-4}"
 SAFE_PORT="${SAFE_PORT:-18443}"
 SAFE_CONNECTIONS="${SAFE_CONNECTIONS:-128}"
@@ -214,12 +230,15 @@ cmd_conformance() {
 
 cpuset_for_cores() {
     local cores="$1"
-    case "$cores" in
-        1) printf '0\n' ;;
-        2) printf '0-1\n' ;;
-        4) printf '0-3\n' ;;
-        *) printf '%s\n' "$SAFE_CPUS" ;;
-    esac
+    local end=$((cores - 1))
+    if [ "$cores" -gt "$SAFE_ENGINE_CPUS" ]; then
+        end=$((SAFE_ENGINE_CPUS - 1))
+    fi
+    if [ "$end" -le 0 ]; then
+        printf '0\n'
+    else
+        printf '0-%d\n' "$end"
+    fi
 }
 
 run_loadgen_pinned() {

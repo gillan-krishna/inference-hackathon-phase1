@@ -17,6 +17,9 @@ typedef struct sink_writer {
 
 int sink_writer_init(sink_writer_t *w, const char *sink_dir, size_t batch_cap);
 void sink_writer_close(sink_writer_t *w);
+int sink_stage_matches(sink_writer_t *w, bytes_view_t request_id_raw,
+                       const sink_match_t *matches, size_t match_count);
+int sink_flush_all(sink_writer_t *w);
 int sink_append_and_flush(sink_writer_t *w, bytes_view_t request_id_raw,
                           const sink_match_t *matches, size_t match_count);
 

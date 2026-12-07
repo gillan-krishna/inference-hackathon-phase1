@@ -2,10 +2,58 @@
 #   docker build --network=none -f Dockerfile.build --output type=local,dest=build .
 # so every dependency must be vendored and every base image pinned by digest.
 # The final stage must contain exactly one file: /server, a static linux/amd64 ELF.
-FROM gcc:14.2.0@sha256:b99b86a28812b1e6453a231a947dc43d76fe192788a12f344a9b568bf9f5d24c AS build
+FROM gcc:14.2.0@sha256:b99b86a28812b1e6453a231a947dc43d76fe192788a12f344a9b568bf9f5d24c AS deps
+
 WORKDIR /src
-COPY . .
-RUN make -j4 release
+COPY dependencies /src/dependencies
+
+RUN set -eu; \
+    find /src/dependencies -type f \( -name '*.ac' -o -name '*.am' -o -name '*.m4' -o -name '*.sh' -o -name '*.in' -o -name 'autogen.sh' \) -exec sed -i 's/\r$//' {} +; \
+    mkdir -p /opt/deps; \
+    cd /src/dependencies/wolfssl; \
+    autoreconf -fi; \
+    ./configure --disable-dependency-tracking --prefix=/opt/deps \
+        --enable-static --disable-shared --enable-quic --enable-tls13 \
+        --enable-all-crypto --enable-opensslextra --enable-opensslall \
+        --enable-session-ticket --enable-earlydata --enable-alpn --enable-sni \
+        --enable-savesession --enable-savecert --enable-harden \
+        --enable-aesni --enable-sp --enable-sp-asm --disable-ech \
+        --disable-jobserver --disable-rng-autofork --disable-webclient \
+        --disable-ocsp --disable-ocspstapling --disable-ocspstapling2 \
+        --disable-ocsp-responder --disable-crl --disable-crl-monitor \
+        --disable-examples --disable-crypttests --disable-benchmark \
+        CFLAGS="-O3 -fPIC -ffunction-sections -fdata-sections"; \
+    make -j4; \
+    make install
+
+RUN set -eu; \
+    cd /src/dependencies/nghttp3; \
+    autoreconf -fi; \
+    ./configure --disable-dependency-tracking --prefix=/opt/deps \
+        --enable-lib-only --enable-static --disable-shared \
+        CFLAGS="-O3 -ffunction-sections -fdata-sections"; \
+    make -j4; \
+    make install
+
+RUN set -eu; \
+    cd /src/dependencies/ngtcp2; \
+    autoreconf -fi; \
+    PKG_CONFIG_PATH=/opt/deps/lib/pkgconfig \
+    LIBS="-lm -pthread" \
+    ./configure \
+        --disable-dependency-tracking --prefix=/opt/deps \
+        --enable-lib-only --enable-static --disable-shared \
+        --with-wolfssl --without-openssl \
+        CFLAGS="-O3 -ffunction-sections -fdata-sections"; \
+    make -j4; \
+    make install
+
+FROM deps AS build
+COPY Makefile hackathon.toml ./
+COPY vendor ./vendor
+COPY include ./include
+COPY src ./src
+RUN make -j4 DEPS_PREFIX=/opt/deps release
 
 FROM scratch
 COPY --from=build /src/build/server /server

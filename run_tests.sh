@@ -35,7 +35,7 @@ while IFS= read -r f; do
         crlf_fail=1
     fi
 done <<EOF
-$(find . \( -path './.git' -o -path './.local' -o -path './build' -o -path './target' -o -path './kit/loadgen/target' \) -prune -o \
+$(find . \( -path './.git' -o -path './.local' -o -path './build' -o -path './target' -o -path './kit/loadgen/target' -o -path './dependencies' -o -path './vendor' -o -path './results' -o -path './transcripts' \) -prune -o \
     \( -name '*.c' -o -name '*.h' -o -name '*.sh' -o -name '*.py' -o -name 'Dockerfile.build' -o -name 'Dockerfile.lab' \) -type f -print)
 EOF
 for f in tests/hillclimb/Dockerfile.lab tests/hillclimb/run_hillclimb.sh \

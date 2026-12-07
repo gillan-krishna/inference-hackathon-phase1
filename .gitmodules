@@ -1,0 +1,9 @@
+[submodule "dependencies/ngtcp2"]
+	path = dependencies/ngtcp2
+	url = https://github.com/ngtcp2/ngtcp2.git
+[submodule "dependencies/nghttp3"]
+	path = dependencies/nghttp3
+	url = https://github.com/ngtcp2/nghttp3.git
+[submodule "dependencies/wolfssl"]
+	path = dependencies/wolfssl
+	url = https://github.com/wolfSSL/wolfssl.git

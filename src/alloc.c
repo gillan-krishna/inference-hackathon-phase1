@@ -1,12 +1,13 @@
 #include "alloc.h"
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define ALLOC_DEFAULT_MEM_MB 128u
+#define ALLOC_DEFAULT_MEM_MB 512u
 #define ALLOC_MIN_MEM_MB 16u
 #define ALLOC_MAX_MEM_MB 2048u
 #define ALLOC_BYTES_PER_MIB ((size_t)1024u * (size_t)1024u)
@@ -93,20 +94,34 @@ void *alloc_aligned(size_t size, size_t align) {
     }
 
     uintptr_t base_addr = (uintptr_t)g_arena_base;
-    uintptr_t cur_addr = base_addr + (uintptr_t)g_arena_used;
     uintptr_t mask = (uintptr_t)align - (uintptr_t)1u;
-    if (cur_addr > UINTPTR_MAX - mask) {
-        return NULL;
-    }
+    size_t cur_used = __atomic_load_n(&g_arena_used, __ATOMIC_RELAXED);
 
-    uintptr_t aligned_addr = (cur_addr + mask) & ~mask;
-    size_t aligned_off = (size_t)(aligned_addr - base_addr);
-    if (aligned_off > g_arena_cap || size > g_arena_cap - aligned_off) {
-        return NULL;
-    }
+    for (;;) {
+        if (cur_used > g_arena_cap) {
+            return NULL;
+        }
+        uintptr_t cur_addr = base_addr + (uintptr_t)cur_used;
+        if (cur_addr > UINTPTR_MAX - mask) {
+            return NULL;
+        }
 
-    g_arena_used = aligned_off + size;
-    return g_arena_base + aligned_off;
+        uintptr_t aligned_addr = (cur_addr + mask) & ~mask;
+        size_t aligned_off = (size_t)(aligned_addr - base_addr);
+        if (aligned_off > g_arena_cap || size > g_arena_cap - aligned_off) {
+            return NULL;
+        }
+
+        size_t next_used = aligned_off + size;
+        if (__atomic_compare_exchange_n(&g_arena_used,
+                                        &cur_used,
+                                        next_used,
+                                        false,
+                                        __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED)) {
+            return g_arena_base + aligned_off;
+        }
+    }
 }
 
 size_t alloc_capacity_bytes(void) {
@@ -114,5 +129,5 @@ size_t alloc_capacity_bytes(void) {
 }
 
 size_t alloc_used_bytes(void) {
-    return g_arena_used;
+    return __atomic_load_n(&g_arena_used, __ATOMIC_ACQUIRE);
 }

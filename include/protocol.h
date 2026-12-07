@@ -6,9 +6,10 @@
 #include <stdint.h>
 
 #define INFER_BODY_MAX_BYTES 65536u
-#define MANIFEST_MAX_MODELS 64u
-#define MANIFEST_MAX_SINKS 64u
-#define REQUEST_MAX_SINK_MATCHES 64u
+#define MANIFEST_MAX_MODELS 128u
+#define MANIFEST_MAX_SINKS 128u
+#define REQUEST_MAX_SINK_MATCHES 128u
+#define MANIFEST_HASH_BUCKETS 256u
 
 typedef struct bytes_view {
     const char *data;
@@ -47,6 +48,13 @@ typedef struct manifest {
     size_t model_count;
     sink_rule_t sinks[MANIFEST_MAX_SINKS];
     size_t sink_count;
+    int16_t route_buckets[MANIFEST_HASH_BUCKETS];
+    int16_t route_next[MANIFEST_MAX_MODELS];
+    uint64_t route_hashes[MANIFEST_MAX_MODELS];
+    int16_t sink_buckets[MANIFEST_HASH_BUCKETS];
+    int16_t sink_next[MANIFEST_MAX_SINKS];
+    uint64_t sink_hashes[MANIFEST_MAX_SINKS];
+    uint8_t has_sinks;
 } manifest_t;
 
 typedef struct sink_match {
@@ -78,5 +86,13 @@ infer_err_t parse_infer_request(const char *body,
 const char *infer_err_message(infer_err_t err);
 
 uint16_t infer_err_status(infer_err_t err);
+
+size_t format_infer_ok_json(char *dst, size_t cap, const parsed_request_t *req, double entity_score);
+
+size_t format_infer_err_json(char *dst,
+                             size_t cap,
+                             bool has_request_id,
+                             bytes_view_t request_id_raw,
+                             infer_err_t err);
 
 #endif /* INFER_PROTOCOL_H */

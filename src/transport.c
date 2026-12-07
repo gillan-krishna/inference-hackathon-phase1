@@ -3,37 +3,2792 @@
 #endif
 
 #include "transport.h"
+
 #include "alloc.h"
+#include "quic_sys.h"
+#include "sink.h"
 
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <time.h>
+#include <unistd.h>
 
-int transport_run(const server_config_t *cfg, volatile sig_atomic_t *stop_flag)
+#ifndef SSL_TLSEXT_ERR_OK
+#define SSL_TLSEXT_ERR_OK 0
+#endif
+#ifndef SSL_TLSEXT_ERR_ALERT_FATAL
+#define SSL_TLSEXT_ERR_ALERT_FATAL 2
+#endif
+
+#define TR_MAX_WORKERS 1024u
+#define TR_SERVER_SCIDLEN 8u
+#define TR_IO_BATCH 64u
+#define TR_RX_PKT_CAP 2048u
+#define TR_TX_PKT_CAP 1536u
+#define TR_SMALL_REQ_CAP 4096u
+#define TR_SMALL_RESP_CAP 1024u
+#define TR_LARGE_SLAB_CAP 67584u
+#define TR_CLOSE_BUF_CAP ((size_t)NGTCP2_MAX_UDP_PAYLOAD_SIZE)
+#define TR_PENDING_RESP_CAP 256u
+#define TR_MAX_TX_PER_CONN 256u
+#define TR_SOCK_BUF_BYTES (4 * 1024 * 1024)
+#define TR_STATIC_SECRET_LEN 32u
+
+enum {
+    TR_CONN_FREE = 0,
+    TR_CONN_ACTIVE = 1,
+    TR_CONN_CLOSING = 2,
+    TR_CONN_DRAINING = 3
+};
+
+enum {
+    TR_METHOD_OTHER = 0,
+    TR_METHOD_GET = 1,
+    TR_METHOD_POST = 2
+};
+
+enum {
+    TR_PATH_OTHER = 0,
+    TR_PATH_HEALTHZ = 1,
+    TR_PATH_INFER = 2
+};
+
+typedef struct tr_worker tr_worker_t;
+typedef struct tr_conn_slot tr_conn_slot_t;
+
+typedef struct tr_stream_ctx {
+    int64_t stream_id;
+    tr_conn_slot_t *owner;
+    struct tr_stream_ctx *conn_next;
+    struct tr_stream_ctx *conn_prev;
+    uint32_t stream_idx;
+    uint32_t next_free;
+
+    uint8_t *req_buf;
+    size_t req_len;
+    size_t req_cap;
+    int32_t req_large_slab_idx;
+
+    uint8_t *resp_buf;
+    size_t resp_len;
+    int32_t resp_large_slab_idx;
+
+    uint64_t content_length;
+    uint16_t resp_status;
+    uint8_t method;
+    uint8_t path_kind;
+    bool has_cl;
+    bool body_too_large;
+    bool has_content_type;
+    bool resp_submitted;
+    bool in_use;
+
+    size_t content_type_len;
+    char content_type[128];
+    char status_str[8];
+    char cl_str[24];
+
+    uint8_t small_req_buf[TR_SMALL_REQ_CAP];
+    uint8_t small_resp_buf[TR_SMALL_RESP_CAP];
+} tr_stream_ctx_t;
+
+struct tr_conn_slot {
+    tr_worker_t *worker;
+    ngtcp2_conn *conn;
+    nghttp3_conn *httpconn;
+    WOLFSSL *ssl;
+    ngtcp2_crypto_conn_ref conn_ref;
+    ngtcp2_ccerr last_error;
+    ngtcp2_cid odcid;
+    struct sockaddr_storage peer_addr;
+    socklen_t peer_addrlen;
+
+    tr_stream_ctx_t *streams_head;
+
+    uint64_t expiry_ns;
+    uint64_t close_pkts_recv;
+    uint64_t close_next_pkts;
+    uint64_t close_bytes_recv;
+    uint64_t close_bytes_sent;
+
+    uint32_t slot_idx;
+    uint32_t gen;
+    uint32_t next_free;
+    uint32_t heap_idx;
+    int32_t close_buf_idx;
+
+    uint8_t state;
+    bool has_odcid;
+    bool dirty;
+};
+
+typedef struct tr_odcid_bucket {
+    uint8_t cid[NGTCP2_MAX_CIDLEN];
+    uint8_t cidlen;
+    uint8_t used;
+    uint32_t slot_idx;
+} tr_odcid_bucket_t;
+
+typedef struct tr_stream_bucket {
+    uint32_t slot_idx;
+    int64_t stream_id;
+    uint32_t stream_idx;
+    uint8_t used;
+} tr_stream_bucket_t;
+
+typedef struct tr_heap_node {
+    uint64_t expiry_ns;
+    uint32_t slot_idx;
+} tr_heap_node_t;
+
+typedef struct tr_pending_resp {
+    uint32_t slot_idx;
+    uint32_t gen;
+    int64_t stream_id;
+} tr_pending_resp_t;
+
+struct tr_worker {
+    uint32_t worker_id;
+    uint32_t cpu_id;
+    uint16_t scid_xor;
+    uint64_t rng_state;
+
+    const server_config_t *cfg;
+    const manifest_t *manifest;
+    const entity_store_t *store;
+    volatile sig_atomic_t *stop_flag;
+
+    WOLFSSL_CTX *ssl_ctx;
+    int udp_fd;
+    int epoll_fd;
+    int timer_fd;
+    struct sockaddr_in local_addr;
+    uint64_t armed_expiry_ns;
+
+    uint8_t static_secret[TR_STATIC_SECRET_LEN];
+    sink_writer_t sinks;
+    parsed_request_t scratch_parsed;
+
+    tr_conn_slot_t *conns;
+    uint32_t max_conns;
+    uint32_t conn_free_head;
+    uint32_t active_conn_count;
+
+    tr_odcid_bucket_t *odcid_ht;
+    uint32_t odcid_ht_cap;
+
+    tr_stream_ctx_t *streams;
+    uint32_t max_streams;
+    uint32_t stream_free_head;
+
+    tr_stream_bucket_t *stream_ht;
+    uint32_t stream_ht_cap;
+
+    uint8_t *large_slabs;
+    int32_t *large_slab_next;
+    uint32_t max_large_slabs;
+    int32_t large_slab_free_head;
+
+    uint8_t *close_bufs;
+    int32_t *close_buf_next;
+    uint32_t max_close_bufs;
+    int32_t close_buf_free_head;
+    uint8_t scratch_close_buf[TR_CLOSE_BUF_CAP];
+
+    tr_heap_node_t *timer_heap;
+    uint32_t timer_heap_len;
+
+    uint32_t *dirty_conns;
+    uint32_t dirty_count;
+
+    tr_pending_resp_t pending_resps[TR_PENDING_RESP_CAP];
+    uint32_t pending_resp_count;
+
+    struct mmsghdr rx_msgs[TR_IO_BATCH];
+    struct iovec rx_iovs[TR_IO_BATCH];
+    struct sockaddr_in rx_addrs[TR_IO_BATCH];
+    uint8_t *rx_bufs;
+
+    struct mmsghdr tx_msgs[TR_IO_BATCH];
+    struct iovec tx_iovs[TR_IO_BATCH];
+    struct sockaddr_storage tx_addrs[TR_IO_BATCH];
+    uint8_t *tx_bufs;
+    uint32_t tx_count;
+
+    uint8_t vn_buf[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
+    uint8_t write_pkt_buf[TR_TX_PKT_CAP];
+};
+
+static uint64_t monotonic_ns(void)
 {
-    if (cfg == NULL || stop_flag == NULL) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 1u;
+    }
+    return (uint64_t)ts.tv_sec * NGTCP2_SECONDS + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t worker_rand64(tr_worker_t *w)
+{
+    uint64_t x = w->rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    w->rng_state = x;
+    return x * 0x2545F4914F6CDD1DULL;
+}
+
+static uint32_t next_pow2_u32(uint32_t v)
+{
+    uint32_t p = 1u;
+    while (p < v && p < (1u << 30)) {
+        p <<= 1;
+    }
+    return p;
+}
+
+static uint64_t fnv1a_bytes(const uint8_t *data, size_t len)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t hash_stream_key(uint32_t slot_idx, int64_t stream_id)
+{
+    uint64_t x = ((uint64_t)slot_idx << 32) ^ (uint64_t)stream_id;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static int fill_secure_random(uint8_t *dest, size_t len)
+{
+    size_t off = 0u;
+    while (off < len) {
+        size_t rem = len - off;
+        int chunk = (rem > 65536u) ? 65536 : (int)rem;
+        if (wolfSSL_RAND_bytes(dest + off, chunk) != 1) {
+            return -1;
+        }
+        off += (size_t)chunk;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* ODCID open-addressed hash table (backward-shift deletion)                 */
+/* ------------------------------------------------------------------------- */
+
+static uint32_t odcid_find(const tr_worker_t *w, const uint8_t *cid, size_t cidlen)
+{
+    if (cidlen == 0u || cidlen > NGTCP2_MAX_CIDLEN) {
+        return UINT32_MAX;
+    }
+    uint32_t mask = w->odcid_ht_cap - 1u;
+    uint32_t idx = (uint32_t)fnv1a_bytes(cid, cidlen) & mask;
+    for (uint32_t step = 0u; step < w->odcid_ht_cap; step++) {
+        const tr_odcid_bucket_t *b = &w->odcid_ht[idx];
+        if (b->used == 0u) {
+            return UINT32_MAX;
+        }
+        if ((size_t)b->cidlen == cidlen && memcmp(b->cid, cid, cidlen) == 0) {
+            return b->slot_idx;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return UINT32_MAX;
+}
+
+static int odcid_insert(tr_worker_t *w, const ngtcp2_cid *cid, uint32_t slot_idx)
+{
+    if (cid->datalen == 0u || cid->datalen > NGTCP2_MAX_CIDLEN) {
+        return -1;
+    }
+    uint32_t mask = w->odcid_ht_cap - 1u;
+    uint32_t idx = (uint32_t)fnv1a_bytes(cid->data, cid->datalen) & mask;
+    for (uint32_t step = 0u; step < w->odcid_ht_cap; step++) {
+        tr_odcid_bucket_t *b = &w->odcid_ht[idx];
+        if (b->used == 0u) {
+            (void)memcpy(b->cid, cid->data, cid->datalen);
+            b->cidlen = (uint8_t)cid->datalen;
+            b->used = 1u;
+            b->slot_idx = slot_idx;
+            return 0;
+        }
+        if ((size_t)b->cidlen == cid->datalen && memcmp(b->cid, cid->data, cid->datalen) == 0) {
+            b->slot_idx = slot_idx;
+            return 0;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return -1;
+}
+
+static void odcid_remove(tr_worker_t *w, const ngtcp2_cid *cid)
+{
+    if (cid->datalen == 0u || cid->datalen > NGTCP2_MAX_CIDLEN) {
+        return;
+    }
+    uint32_t mask = w->odcid_ht_cap - 1u;
+    uint32_t idx = (uint32_t)fnv1a_bytes(cid->data, cid->datalen) & mask;
+    uint32_t found = UINT32_MAX;
+    for (uint32_t step = 0u; step < w->odcid_ht_cap; step++) {
+        tr_odcid_bucket_t *b = &w->odcid_ht[idx];
+        if (b->used == 0u) {
+            return;
+        }
+        if ((size_t)b->cidlen == cid->datalen && memcmp(b->cid, cid->data, cid->datalen) == 0) {
+            found = idx;
+            break;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    if (found == UINT32_MAX) {
+        return;
+    }
+
+    uint32_t hole = found;
+    uint32_t cur = (hole + 1u) & mask;
+    for (uint32_t step = 0u; step < w->odcid_ht_cap; step++) {
+        tr_odcid_bucket_t *b = &w->odcid_ht[cur];
+        if (b->used == 0u) {
+            break;
+        }
+        uint32_t home = (uint32_t)fnv1a_bytes(b->cid, b->cidlen) & mask;
+        if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+            w->odcid_ht[hole] = *b;
+            hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+    }
+    w->odcid_ht[hole].used = 0u;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Stream open-addressed hash table (backward-shift deletion)                */
+/* ------------------------------------------------------------------------- */
+
+static tr_stream_ctx_t *stream_ht_find(const tr_worker_t *w, uint32_t slot_idx, int64_t stream_id)
+{
+    uint32_t mask = w->stream_ht_cap - 1u;
+    uint32_t idx = (uint32_t)hash_stream_key(slot_idx, stream_id) & mask;
+    for (uint32_t step = 0u; step < w->stream_ht_cap; step++) {
+        const tr_stream_bucket_t *b = &w->stream_ht[idx];
+        if (b->used == 0u) {
+            return NULL;
+        }
+        if (b->slot_idx == slot_idx && b->stream_id == stream_id) {
+            return &w->streams[b->stream_idx];
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return NULL;
+}
+
+static int stream_ht_insert(tr_worker_t *w, uint32_t slot_idx, int64_t stream_id, uint32_t stream_idx)
+{
+    uint32_t mask = w->stream_ht_cap - 1u;
+    uint32_t idx = (uint32_t)hash_stream_key(slot_idx, stream_id) & mask;
+    for (uint32_t step = 0u; step < w->stream_ht_cap; step++) {
+        tr_stream_bucket_t *b = &w->stream_ht[idx];
+        if (b->used == 0u) {
+            b->slot_idx = slot_idx;
+            b->stream_id = stream_id;
+            b->stream_idx = stream_idx;
+            b->used = 1u;
+            return 0;
+        }
+        if (b->slot_idx == slot_idx && b->stream_id == stream_id) {
+            b->stream_idx = stream_idx;
+            return 0;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return -1;
+}
+
+static void stream_ht_remove(tr_worker_t *w, uint32_t slot_idx, int64_t stream_id)
+{
+    uint32_t mask = w->stream_ht_cap - 1u;
+    uint32_t idx = (uint32_t)hash_stream_key(slot_idx, stream_id) & mask;
+    uint32_t found = UINT32_MAX;
+    for (uint32_t step = 0u; step < w->stream_ht_cap; step++) {
+        const tr_stream_bucket_t *b = &w->stream_ht[idx];
+        if (b->used == 0u) {
+            return;
+        }
+        if (b->slot_idx == slot_idx && b->stream_id == stream_id) {
+            found = idx;
+            break;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    if (found == UINT32_MAX) {
+        return;
+    }
+
+    uint32_t hole = found;
+    uint32_t cur = (hole + 1u) & mask;
+    for (uint32_t step = 0u; step < w->stream_ht_cap; step++) {
+        tr_stream_bucket_t *b = &w->stream_ht[cur];
+        if (b->used == 0u) {
+            break;
+        }
+        uint32_t home = (uint32_t)hash_stream_key(b->slot_idx, b->stream_id) & mask;
+        if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+            w->stream_ht[hole] = *b;
+            hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+    }
+    w->stream_ht[hole].used = 0u;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Indexed binary min-heap for per-connection QUIC timers                    */
+/* ------------------------------------------------------------------------- */
+
+static void heap_swap(tr_worker_t *w, uint32_t a, uint32_t b)
+{
+    tr_heap_node_t tmp = w->timer_heap[a];
+    w->timer_heap[a] = w->timer_heap[b];
+    w->timer_heap[b] = tmp;
+    w->conns[w->timer_heap[a].slot_idx].heap_idx = a;
+    w->conns[w->timer_heap[b].slot_idx].heap_idx = b;
+}
+
+static void heap_sift_up(tr_worker_t *w, uint32_t idx)
+{
+    while (idx > 0u) {
+        uint32_t parent = (idx - 1u) / 2u;
+        if (w->timer_heap[parent].expiry_ns <= w->timer_heap[idx].expiry_ns) {
+            break;
+        }
+        heap_swap(w, parent, idx);
+        idx = parent;
+    }
+}
+
+static void heap_sift_down(tr_worker_t *w, uint32_t idx)
+{
+    for (;;) {
+        uint32_t left = idx * 2u + 1u;
+        uint32_t right = left + 1u;
+        uint32_t smallest = idx;
+        if (left < w->timer_heap_len &&
+            w->timer_heap[left].expiry_ns < w->timer_heap[smallest].expiry_ns) {
+            smallest = left;
+        }
+        if (right < w->timer_heap_len &&
+            w->timer_heap[right].expiry_ns < w->timer_heap[smallest].expiry_ns) {
+            smallest = right;
+        }
+        if (smallest == idx) {
+            break;
+        }
+        heap_swap(w, idx, smallest);
+        idx = smallest;
+    }
+}
+
+static void timer_heap_update(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t expiry_ns)
+{
+    slot->expiry_ns = expiry_ns;
+    if (slot->heap_idx == UINT32_MAX) {
+        if (expiry_ns == UINT64_MAX) {
+            return;
+        }
+        uint32_t pos = w->timer_heap_len;
+        w->timer_heap_len++;
+        w->timer_heap[pos].expiry_ns = expiry_ns;
+        w->timer_heap[pos].slot_idx = slot->slot_idx;
+        slot->heap_idx = pos;
+        heap_sift_up(w, pos);
+        return;
+    }
+
+    uint32_t pos = slot->heap_idx;
+    if (expiry_ns == UINT64_MAX) {
+        uint32_t last = w->timer_heap_len - 1u;
+        w->timer_heap_len = last;
+        slot->heap_idx = UINT32_MAX;
+        if (pos < last) {
+            w->timer_heap[pos] = w->timer_heap[last];
+            w->conns[w->timer_heap[pos].slot_idx].heap_idx = pos;
+            heap_sift_up(w, pos);
+            heap_sift_down(w, pos);
+        }
+        return;
+    }
+
+    uint64_t old = w->timer_heap[pos].expiry_ns;
+    w->timer_heap[pos].expiry_ns = expiry_ns;
+    if (expiry_ns < old) {
+        heap_sift_up(w, pos);
+    } else if (expiry_ns > old) {
+        heap_sift_down(w, pos);
+    }
+}
+
+static void timer_heap_remove(tr_worker_t *w, tr_conn_slot_t *slot)
+{
+    timer_heap_update(w, slot, UINT64_MAX);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Slab & Stream Pool Management                                             */
+/* ------------------------------------------------------------------------- */
+
+static int32_t acquire_large_slab(tr_worker_t *w)
+{
+    int32_t idx = w->large_slab_free_head;
+    if (idx < 0) {
+        return -1;
+    }
+    w->large_slab_free_head = w->large_slab_next[idx];
+    w->large_slab_next[idx] = -1;
+    return idx;
+}
+
+static void release_large_slab(tr_worker_t *w, int32_t idx)
+{
+    if (idx < 0 || (uint32_t)idx >= w->max_large_slabs) {
+        return;
+    }
+    w->large_slab_next[idx] = w->large_slab_free_head;
+    w->large_slab_free_head = idx;
+}
+
+static uint8_t *large_slab_ptr(tr_worker_t *w, int32_t idx)
+{
+    return w->large_slabs + ((size_t)(uint32_t)idx * TR_LARGE_SLAB_CAP);
+}
+
+static int32_t acquire_close_buf(tr_worker_t *w)
+{
+    int32_t idx = w->close_buf_free_head;
+    if (idx < 0) {
+        return -1;
+    }
+    w->close_buf_free_head = w->close_buf_next[idx];
+    w->close_buf_next[idx] = -1;
+    return idx;
+}
+
+static void release_close_buf(tr_worker_t *w, int32_t idx)
+{
+    if (idx < 0 || (uint32_t)idx >= w->max_close_bufs) {
+        return;
+    }
+    w->close_buf_next[idx] = w->close_buf_free_head;
+    w->close_buf_free_head = idx;
+}
+
+static uint8_t *close_buf_ptr(tr_worker_t *w, int32_t idx)
+{
+    return w->close_bufs + ((size_t)(uint32_t)idx * TR_CLOSE_BUF_CAP);
+}
+
+static tr_stream_ctx_t *acquire_stream(tr_worker_t *w, tr_conn_slot_t *slot, int64_t stream_id)
+{
+    if (w->stream_free_head == UINT32_MAX) {
+        return NULL;
+    }
+    uint32_t idx = w->stream_free_head;
+    tr_stream_ctx_t *st = &w->streams[idx];
+    w->stream_free_head = st->next_free;
+
+    st->stream_id = stream_id;
+    st->owner = slot;
+    st->next_free = UINT32_MAX;
+    st->req_buf = st->small_req_buf;
+    st->req_len = 0u;
+    st->req_cap = TR_SMALL_REQ_CAP;
+    st->req_large_slab_idx = -1;
+    st->resp_buf = st->small_resp_buf;
+    st->resp_len = 0u;
+    st->resp_large_slab_idx = -1;
+    st->content_length = 0u;
+    st->resp_status = 0u;
+    st->method = TR_METHOD_OTHER;
+    st->path_kind = TR_PATH_OTHER;
+    st->has_cl = false;
+    st->body_too_large = false;
+    st->has_content_type = false;
+    st->resp_submitted = false;
+    st->in_use = true;
+    st->content_type_len = 0u;
+
+    if (stream_ht_insert(w, slot->slot_idx, stream_id, idx) != 0) {
+        st->in_use = false;
+        st->next_free = w->stream_free_head;
+        w->stream_free_head = idx;
+        return NULL;
+    }
+
+    st->conn_prev = NULL;
+    st->conn_next = slot->streams_head;
+    if (slot->streams_head != NULL) {
+        slot->streams_head->conn_prev = st;
+    }
+    slot->streams_head = st;
+    return st;
+}
+
+static void release_stream(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t *st)
+{
+    if (st == NULL || !st->in_use) {
+        return;
+    }
+    stream_ht_remove(w, slot->slot_idx, st->stream_id);
+
+    if (st->conn_prev != NULL) {
+        st->conn_prev->conn_next = st->conn_next;
+    } else if (slot->streams_head == st) {
+        slot->streams_head = st->conn_next;
+    }
+    if (st->conn_next != NULL) {
+        st->conn_next->conn_prev = st->conn_prev;
+    }
+    st->conn_next = NULL;
+    st->conn_prev = NULL;
+
+    if (st->req_large_slab_idx >= 0) {
+        release_large_slab(w, st->req_large_slab_idx);
+        st->req_large_slab_idx = -1;
+    }
+    if (st->resp_large_slab_idx >= 0) {
+        release_large_slab(w, st->resp_large_slab_idx);
+        st->resp_large_slab_idx = -1;
+    }
+
+    st->in_use = false;
+    st->owner = NULL;
+    st->next_free = w->stream_free_head;
+    w->stream_free_head = st->stream_idx;
+}
+
+static void release_all_conn_streams(tr_worker_t *w, tr_conn_slot_t *slot)
+{
+    while (slot->streams_head != NULL) {
+        release_stream(w, slot, slot->streams_head);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Connection Lifecycle & Packet Sending                                     */
+/* ------------------------------------------------------------------------- */
+
+static void flush_tx_batch(tr_worker_t *w)
+{
+    if (w->tx_count == 0u) {
+        return;
+    }
+
+    uint32_t sent_total = 0u;
+    while (sent_total < w->tx_count) {
+        unsigned int rem = (unsigned int)(w->tx_count - sent_total);
+        int rc = sendmmsg(w->udp_fd, &w->tx_msgs[sent_total], rem, MSG_DONTWAIT);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            /* EAGAIN or transient socket error: drop unsent UDP batch; QUIC retransmits. */
+            break;
+        }
+        if (rc == 0) {
+            break;
+        }
+        sent_total += (uint32_t)rc;
+    }
+    w->tx_count = 0u;
+}
+
+static void queue_tx_packet(tr_worker_t *w, const struct sockaddr *dst,
+                            socklen_t dstlen, const uint8_t *data, size_t len)
+{
+    if (len == 0u || len > TR_TX_PKT_CAP || dstlen == 0u ||
+        (size_t)dstlen > sizeof(struct sockaddr_storage)) {
+        return;
+    }
+    if (w->tx_count >= TR_IO_BATCH) {
+        flush_tx_batch(w);
+    }
+
+    uint32_t idx = w->tx_count;
+    uint8_t *buf = w->tx_bufs + ((size_t)idx * TR_TX_PKT_CAP);
+    (void)memcpy(buf, data, len);
+    (void)memcpy(&w->tx_addrs[idx], dst, (size_t)dstlen);
+
+    w->tx_iovs[idx].iov_base = buf;
+    w->tx_iovs[idx].iov_len = len;
+
+    (void)memset(&w->tx_msgs[idx], 0, sizeof(w->tx_msgs[idx]));
+    w->tx_msgs[idx].msg_hdr.msg_name = &w->tx_addrs[idx];
+    w->tx_msgs[idx].msg_hdr.msg_namelen = dstlen;
+    w->tx_msgs[idx].msg_hdr.msg_iov = &w->tx_iovs[idx];
+    w->tx_msgs[idx].msg_hdr.msg_iovlen = 1u;
+
+    w->tx_count++;
+}
+
+static void mark_conn_dirty(tr_worker_t *w, tr_conn_slot_t *slot)
+{
+    if (!slot->dirty && slot->state == TR_CONN_ACTIVE) {
+        slot->dirty = true;
+        if (w->dirty_count < w->max_conns) {
+            w->dirty_conns[w->dirty_count] = slot->slot_idx;
+            w->dirty_count++;
+        }
+    }
+}
+
+static void destroy_conn_slot(tr_worker_t *w, tr_conn_slot_t *slot)
+{
+    if (slot->state == TR_CONN_FREE) {
+        return;
+    }
+
+    timer_heap_remove(w, slot);
+    if (slot->has_odcid) {
+        odcid_remove(w, &slot->odcid);
+        slot->has_odcid = false;
+    }
+    release_all_conn_streams(w, slot);
+
+    if (slot->close_buf_idx >= 0) {
+        release_close_buf(w, slot->close_buf_idx);
+        slot->close_buf_idx = -1;
+    }
+    if (slot->httpconn != NULL) {
+        nghttp3_conn_del(slot->httpconn);
+        slot->httpconn = NULL;
+    }
+    if (slot->conn != NULL) {
+        ngtcp2_conn_del(slot->conn);
+        slot->conn = NULL;
+    }
+    if (slot->ssl != NULL) {
+        wolfSSL_free(slot->ssl);
+        slot->ssl = NULL;
+    }
+
+    slot->state = TR_CONN_FREE;
+    slot->dirty = false;
+    slot->gen++;
+    if (slot->gen == 0u) {
+        slot->gen = 1u;
+    }
+    slot->next_free = w->conn_free_head;
+    w->conn_free_head = slot->slot_idx;
+    if (w->active_conn_count > 0u) {
+        w->active_conn_count--;
+    }
+}
+
+static void evict_one_closing_slot(tr_worker_t *w)
+{
+    for (uint32_t i = 0u; i < w->max_conns; i++) {
+        tr_conn_slot_t *s = &w->conns[i];
+        if (s->state == TR_CONN_DRAINING || s->state == TR_CONN_CLOSING) {
+            destroy_conn_slot(w, s);
+            return;
+        }
+    }
+}
+
+static tr_conn_slot_t *acquire_conn_slot(tr_worker_t *w)
+{
+    if (w->conn_free_head == UINT32_MAX) {
+        evict_one_closing_slot(w);
+        if (w->conn_free_head == UINT32_MAX) {
+            return NULL;
+        }
+    }
+
+    uint32_t idx = w->conn_free_head;
+    tr_conn_slot_t *slot = &w->conns[idx];
+    w->conn_free_head = slot->next_free;
+
+    slot->conn = NULL;
+    slot->httpconn = NULL;
+    slot->ssl = NULL;
+    ngtcp2_ccerr_default(&slot->last_error);
+    slot->streams_head = NULL;
+    slot->expiry_ns = UINT64_MAX;
+    slot->close_pkts_recv = 0u;
+    slot->close_next_pkts = 1u;
+    slot->close_bytes_recv = 0u;
+    slot->close_bytes_sent = 0u;
+    slot->heap_idx = UINT32_MAX;
+    slot->close_buf_idx = -1;
+    slot->state = TR_CONN_ACTIVE;
+    slot->has_odcid = false;
+    slot->dirty = false;
+    w->active_conn_count++;
+    return slot;
+}
+
+static void enter_draining_period(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t now)
+{
+    if (slot->state == TR_CONN_FREE || slot->state == TR_CONN_DRAINING) {
+        return;
+    }
+    if (slot->has_odcid) {
+        odcid_remove(w, &slot->odcid);
+        slot->has_odcid = false;
+    }
+    release_all_conn_streams(w, slot);
+    if (slot->httpconn != NULL) {
+        nghttp3_conn_del(slot->httpconn);
+        slot->httpconn = NULL;
+    }
+
+    uint64_t dur = ngtcp2_conn_get_pto2(slot->conn) * 3u;
+    if (dur > NGTCP2_SECONDS) {
+        dur = NGTCP2_SECONDS;
+    }
+    slot->state = TR_CONN_DRAINING;
+    slot->dirty = false;
+    timer_heap_update(w, slot, now + dur);
+}
+
+static void enter_closing_period(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t now)
+{
+    if (slot->state == TR_CONN_FREE || slot->state == TR_CONN_CLOSING ||
+        slot->state == TR_CONN_DRAINING) {
+        return;
+    }
+    if (ngtcp2_conn_in_draining_period2(slot->conn) != 0) {
+        enter_draining_period(w, slot, now);
+        return;
+    }
+
+    if (slot->has_odcid) {
+        odcid_remove(w, &slot->odcid);
+        slot->has_odcid = false;
+    }
+    release_all_conn_streams(w, slot);
+    if (slot->httpconn != NULL) {
+        nghttp3_conn_del(slot->httpconn);
+        slot->httpconn = NULL;
+    }
+
+    if (slot->last_error.type == NGTCP2_CCERR_TYPE_IDLE_CLOSE) {
+        destroy_conn_slot(w, slot);
+        return;
+    }
+
+    int32_t cbuf_idx = acquire_close_buf(w);
+    uint8_t *cbuf = (cbuf_idx >= 0) ? close_buf_ptr(w, cbuf_idx) : w->scratch_close_buf;
+
+    ngtcp2_path_storage ps;
+    ngtcp2_path_storage_zero(&ps);
+    ngtcp2_pkt_info pi;
+    ngtcp2_ssize n = ngtcp2_conn_write_connection_close(
+        slot->conn, &ps.path, &pi, cbuf, TR_CLOSE_BUF_CAP, &slot->last_error, now);
+    if (n <= 0) {
+        if (cbuf_idx >= 0) {
+            release_close_buf(w, cbuf_idx);
+        }
+        destroy_conn_slot(w, slot);
+        return;
+    }
+
+    queue_tx_packet(w, ps.path.remote.addr, ps.path.remote.addrlen, cbuf, (size_t)n);
+
+    if (cbuf_idx < 0) {
+        destroy_conn_slot(w, slot);
+        return;
+    }
+
+    slot->close_buf_idx = cbuf_idx;
+    slot->close_bytes_sent = (uint64_t)n;
+    slot->close_bytes_recv = 0u;
+    slot->close_pkts_recv = 0u;
+    slot->close_next_pkts = 1u;
+
+    uint64_t dur = ngtcp2_conn_get_pto2(slot->conn) * 3u;
+    if (dur > NGTCP2_SECONDS) {
+        dur = NGTCP2_SECONDS;
+    }
+    slot->state = TR_CONN_CLOSING;
+    slot->dirty = false;
+    timer_heap_update(w, slot, now + dur);
+}
+
+static void handle_closing_rx(tr_worker_t *w, tr_conn_slot_t *slot,
+                              const struct sockaddr *remote_addr,
+                              socklen_t remote_addrlen, size_t pktlen)
+{
+    if (slot->close_buf_idx < 0) {
+        return;
+    }
+    slot->close_bytes_recv += pktlen;
+    slot->close_pkts_recv++;
+    if (slot->close_pkts_recv < slot->close_next_pkts ||
+        slot->close_bytes_recv * 3u < slot->close_bytes_sent + TR_CLOSE_BUF_CAP) {
+        return;
+    }
+    const uint8_t *cbuf = close_buf_ptr(w, slot->close_buf_idx);
+    queue_tx_packet(w, remote_addr, remote_addrlen, cbuf, slot->close_bytes_sent);
+    slot->close_bytes_sent += slot->close_bytes_sent;
+    slot->close_next_pkts *= 2u;
+}
+
+static void encode_scid(tr_worker_t *w, const tr_conn_slot_t *slot,
+                        uint8_t *out, size_t len)
+{
+    uint32_t obf = (slot->slot_idx & 0xffffu) ^ (uint32_t)w->scid_xor;
+    out[0] = (uint8_t)(obf & 0xffu);
+    out[1] = (uint8_t)((obf >> 8) & 0xffu);
+    if (len >= 6u) {
+        uint32_t g = slot->gen;
+        out[2] = (uint8_t)(g & 0xffu);
+        out[3] = (uint8_t)((g >> 8) & 0xffu);
+        out[4] = (uint8_t)((g >> 16) & 0xffu);
+        out[5] = (uint8_t)((g >> 24) & 0xffu);
+        uint64_t r = worker_rand64(w);
+        for (size_t i = 6u; i < len; i++) {
+            out[i] = (uint8_t)(r & 0xffu);
+            r >>= 8;
+        }
+    } else {
+        for (size_t i = 2u; i < len; i++) {
+            out[i] = (uint8_t)(worker_rand64(w) & 0xffu);
+        }
+    }
+}
+
+static tr_conn_slot_t *lookup_slot_by_scid(tr_worker_t *w, const uint8_t *dcid, size_t dcidlen)
+{
+    if (dcidlen != TR_SERVER_SCIDLEN) {
+        return NULL;
+    }
+    uint32_t obf = (uint32_t)dcid[0] | ((uint32_t)dcid[1] << 8);
+    uint32_t slot_idx = obf ^ (uint32_t)w->scid_xor;
+    if (slot_idx >= w->max_conns) {
+        return NULL;
+    }
+    tr_conn_slot_t *slot = &w->conns[slot_idx];
+    if (slot->state == TR_CONN_FREE) {
+        return NULL;
+    }
+    uint32_t gen = (uint32_t)dcid[2] | ((uint32_t)dcid[3] << 8) |
+                   ((uint32_t)dcid[4] << 16) | ((uint32_t)dcid[5] << 24);
+    if (gen != slot->gen) {
+        return NULL;
+    }
+    return slot;
+}
+
+/* ------------------------------------------------------------------------- */
+/* HTTP/3 Request Processing & Response Submission                           */
+/* ------------------------------------------------------------------------- */
+
+static nghttp3_nv make_nv(const char *name, size_t namelen,
+                          const char *val, size_t vallen, uint8_t flags)
+{
+    nghttp3_nv nv;
+    nv.name = (const uint8_t *)name;
+    nv.value = (const uint8_t *)val;
+    nv.namelen = namelen;
+    nv.valuelen = vallen;
+    nv.flags = flags;
+    return nv;
+}
+
+static size_t format_u16_dec(char *dst, uint16_t v)
+{
+    char tmp[8];
+    size_t n = 0u;
+    unsigned int cur = (unsigned int)v;
+    do {
+        tmp[n++] = (char)('0' + (int)(cur % 10u));
+        cur /= 10u;
+    } while (cur > 0u);
+    for (size_t i = 0u; i < n; i++) {
+        dst[i] = tmp[n - 1u - i];
+    }
+    dst[n] = '\0';
+    return n;
+}
+
+static size_t format_size_dec(char *dst, size_t v)
+{
+    char tmp[24];
+    size_t n = 0u;
+    size_t cur = v;
+    do {
+        tmp[n++] = (char)('0' + (int)(cur % 10u));
+        cur /= 10u;
+    } while (cur > 0u);
+    for (size_t i = 0u; i < n; i++) {
+        dst[i] = tmp[n - 1u - i];
+    }
+    dst[n] = '\0';
+    return n;
+}
+
+static nghttp3_ssize h3_read_data_cb(nghttp3_conn *conn, int64_t stream_id,
+                                     nghttp3_vec *vec, size_t veccnt,
+                                     uint32_t *pflags, void *conn_user_data,
+                                     void *stream_user_data)
+{
+    (void)conn;
+    (void)stream_id;
+    (void)conn_user_data;
+    tr_stream_ctx_t *st = (tr_stream_ctx_t *)stream_user_data;
+    if (st == NULL || veccnt == 0u) {
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
+    *pflags |= NGHTTP3_DATA_FLAG_EOF;
+    if (st->resp_len == 0u) {
+        return 0;
+    }
+    vec[0].base = st->resp_buf;
+    vec[0].len = st->resp_len;
+    return 1;
+}
+
+static int submit_stream_response(tr_conn_slot_t *slot, tr_stream_ctx_t *st)
+{
+    if (slot->httpconn == NULL || st == NULL || st->resp_submitted) {
+        return 0;
+    }
+
+    size_t slen = format_u16_dec(st->status_str, st->resp_status);
+    size_t cllen = format_size_dec(st->cl_str, st->resp_len);
+
+    nghttp3_nv nva[3];
+    nva[0] = make_nv(":status", 7u, st->status_str, slen,
+                     NGHTTP3_NV_FLAG_NO_COPY_NAME | NGHTTP3_NV_FLAG_NO_COPY_VALUE);
+    nva[1] = make_nv("content-type", 12u, "application/json", 16u,
+                     NGHTTP3_NV_FLAG_NO_COPY_NAME | NGHTTP3_NV_FLAG_NO_COPY_VALUE);
+    nva[2] = make_nv("content-length", 14u, st->cl_str, cllen,
+                     NGHTTP3_NV_FLAG_NO_COPY_NAME | NGHTTP3_NV_FLAG_NO_COPY_VALUE);
+
+    nghttp3_data_reader dr;
+    dr.read_data = h3_read_data_cb;
+
+    int rv = nghttp3_conn_submit_response(slot->httpconn, st->stream_id, nva, 3u, &dr);
+    if (rv != 0) {
+        return -1;
+    }
+    st->resp_submitted = true;
+    return 0;
+}
+
+static void prepare_static_json(tr_stream_ctx_t *st, uint16_t status,
+                                const char *json, size_t len)
+{
+    st->resp_status = status;
+    st->resp_buf = st->small_resp_buf;
+    if (len > sizeof(st->small_resp_buf)) {
+        len = sizeof(st->small_resp_buf);
+    }
+    (void)memcpy(st->resp_buf, json, len);
+    st->resp_len = len;
+}
+
+static int ensure_resp_buf_capacity(tr_worker_t *w, tr_stream_ctx_t *st, size_t needed)
+{
+    if (needed <= sizeof(st->small_resp_buf)) {
+        st->resp_buf = st->small_resp_buf;
+        return 0;
+    }
+    if (needed > TR_LARGE_SLAB_CAP) {
+        return -1;
+    }
+    if (st->resp_large_slab_idx < 0) {
+        int32_t idx = acquire_large_slab(w);
+        if (idx < 0) {
+            return -1;
+        }
+        st->resp_large_slab_idx = idx;
+    }
+    st->resp_buf = large_slab_ptr(w, st->resp_large_slab_idx);
+    return 0;
+}
+
+static void release_req_large_slab(tr_worker_t *w, tr_stream_ctx_t *st)
+{
+    if (st->req_large_slab_idx >= 0) {
+        release_large_slab(w, st->req_large_slab_idx);
+        st->req_large_slab_idx = -1;
+        st->req_buf = st->small_req_buf;
+        st->req_cap = TR_SMALL_REQ_CAP;
+    }
+}
+
+static void flush_pending_responses(tr_worker_t *w)
+{
+    if (w->pending_resp_count == 0u) {
+        return;
+    }
+
+    if (sink_flush_all(&w->sinks) != 0) {
+        (void)fprintf(stderr, "transport: sink_flush_all failed\n");
+    }
+
+    for (uint32_t i = 0u; i < w->pending_resp_count; i++) {
+        const tr_pending_resp_t *pr = &w->pending_resps[i];
+        if (pr->slot_idx >= w->max_conns) {
+            continue;
+        }
+        tr_conn_slot_t *slot = &w->conns[pr->slot_idx];
+        if (slot->state != TR_CONN_ACTIVE || slot->gen != pr->gen || slot->httpconn == NULL) {
+            continue;
+        }
+        tr_stream_ctx_t *st = stream_ht_find(w, slot->slot_idx, pr->stream_id);
+        if (st == NULL || st->resp_submitted) {
+            continue;
+        }
+        if (submit_stream_response(slot, st) != 0) {
+            ngtcp2_ccerr_set_application_error(&slot->last_error,
+                                               NGHTTP3_H3_INTERNAL_ERROR, NULL, 0);
+            mark_conn_dirty(w, slot);
+        }
+    }
+    w->pending_resp_count = 0u;
+}
+
+static int queue_pending_response(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t *st)
+{
+    if (w->pending_resp_count >= TR_PENDING_RESP_CAP) {
+        flush_pending_responses(w);
+    }
+    tr_pending_resp_t *pr = &w->pending_resps[w->pending_resp_count];
+    pr->slot_idx = slot->slot_idx;
+    pr->gen = slot->gen;
+    pr->stream_id = st->stream_id;
+    w->pending_resp_count++;
+    return 0;
+}
+
+static int send_early_413(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t *st)
+{
+    static const char msg_413[] = "{\"request_id\":null,\"error\":\"payload too large\"}";
+    st->body_too_large = true;
+    release_req_large_slab(w, st);
+    prepare_static_json(st, 413u, msg_413, sizeof(msg_413) - 1u);
+    if (submit_stream_response(slot, st) != 0) {
+        return -1;
+    }
+    (void)ngtcp2_conn_shutdown_stream_read(slot->conn, 0u, st->stream_id, NGHTTP3_H3_NO_ERROR);
+    return 0;
+}
+
+static int handle_infer_request(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t *st)
+{
+    parsed_request_t *parsed = &w->scratch_parsed;
+    (void)memset(parsed, 0, sizeof(*parsed));
+
+    const char *ct = st->has_content_type ? st->content_type : NULL;
+    size_t ct_len = st->has_content_type ? st->content_type_len : 0u;
+
+    infer_err_t err = parse_infer_request((const char *)st->req_buf, st->req_len,
+                                          ct, ct_len, w->manifest, parsed);
+    if (err == INFER_OK) {
+        double score = 0.0;
+        bool found = false;
+        if (store_lookup_score(w->store, parsed->entity_key, &score, &found) != 0) {
+            static const char msg_500[] = "{\"request_id\":null,\"error\":\"internal error\"}";
+            release_req_large_slab(w, st);
+            prepare_static_json(st, 500u, msg_500, sizeof(msg_500) - 1u);
+            return submit_stream_response(slot, st);
+        }
+        if (!found) {
+            err = INFER_ERR_ENTITY;
+        } else {
+            size_t need = parsed->request_id_raw.len + parsed->model_family_raw.len +
+                          parsed->model_version_raw.len + 256u;
+            if (ensure_resp_buf_capacity(w, st, need) != 0) {
+                static const char msg_503[] = "{\"request_id\":null,\"error\":\"server busy\"}";
+                release_req_large_slab(w, st);
+                prepare_static_json(st, 503u, msg_503, sizeof(msg_503) - 1u);
+                return submit_stream_response(slot, st);
+            }
+            size_t rcap = (st->resp_large_slab_idx >= 0) ? TR_LARGE_SLAB_CAP : sizeof(st->small_resp_buf);
+            st->resp_len = format_infer_ok_json((char *)st->resp_buf, rcap, parsed, score);
+            st->resp_status = 200u;
+
+            if (parsed->match_count > 0u) {
+                if (sink_stage_matches(&w->sinks, parsed->request_id_raw,
+                                       parsed->matches, parsed->match_count) != 0) {
+                    static const char msg_500[] = "{\"request_id\":null,\"error\":\"sink error\"}";
+                    release_req_large_slab(w, st);
+                    prepare_static_json(st, 500u, msg_500, sizeof(msg_500) - 1u);
+                    return submit_stream_response(slot, st);
+                }
+                release_req_large_slab(w, st);
+                return queue_pending_response(w, slot, st);
+            }
+
+            release_req_large_slab(w, st);
+            return submit_stream_response(slot, st);
+        }
+    }
+
+    size_t err_need = (parsed->has_request_id ? parsed->request_id_raw.len : 0u) + 192u;
+    if (ensure_resp_buf_capacity(w, st, err_need) != 0) {
+        static const char msg_400[] = "{\"request_id\":null,\"error\":\"bad request\"}";
+        release_req_large_slab(w, st);
+        prepare_static_json(st, infer_err_status(err), msg_400, sizeof(msg_400) - 1u);
+        return submit_stream_response(slot, st);
+    }
+    size_t ecap = (st->resp_large_slab_idx >= 0) ? TR_LARGE_SLAB_CAP : sizeof(st->small_resp_buf);
+    st->resp_len = format_infer_err_json((char *)st->resp_buf, ecap,
+                                         parsed->has_request_id, parsed->request_id_raw, err);
+    st->resp_status = infer_err_status(err);
+    release_req_large_slab(w, st);
+    return submit_stream_response(slot, st);
+}
+
+/* ------------------------------------------------------------------------- */
+/* nghttp3 Callbacks                                                         */
+/* ------------------------------------------------------------------------- */
+
+static int h3_acked_stream_data_cb(nghttp3_conn *conn, int64_t stream_id,
+                                   uint64_t datalen, void *conn_user_data,
+                                   void *stream_user_data)
+{
+    (void)conn;
+    (void)stream_id;
+    (void)datalen;
+    (void)conn_user_data;
+    (void)stream_user_data;
+    return 0;
+}
+
+static int h3_recv_data_cb(nghttp3_conn *conn, int64_t stream_id,
+                           const uint8_t *data, size_t datalen,
+                           void *conn_user_data, void *stream_user_data)
+{
+    (void)conn;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)conn_user_data;
+    tr_worker_t *w = slot->worker;
+    tr_stream_ctx_t *st = (tr_stream_ctx_t *)stream_user_data;
+
+    (void)ngtcp2_conn_extend_max_stream_offset(slot->conn, stream_id, datalen);
+    ngtcp2_conn_extend_max_offset(slot->conn, datalen);
+
+    if (st == NULL || st->resp_submitted || st->body_too_large) {
+        return 0;
+    }
+    if (st->method != TR_METHOD_POST || st->path_kind != TR_PATH_INFER) {
+        return 0;
+    }
+    if (datalen == 0u) {
+        return 0;
+    }
+    if (datalen > (size_t)INFER_BODY_MAX_BYTES ||
+        st->req_len > (size_t)INFER_BODY_MAX_BYTES - datalen) {
+        if (send_early_413(w, slot, st) != 0) {
+            return NGHTTP3_ERR_CALLBACK_FAILURE;
+        }
+        return 0;
+    }
+
+    size_t needed = st->req_len + datalen;
+    if (needed > st->req_cap) {
+        int32_t slab_idx = acquire_large_slab(w);
+        if (slab_idx < 0) {
+            static const char msg_503[] = "{\"request_id\":null,\"error\":\"server busy\"}";
+            prepare_static_json(st, 503u, msg_503, sizeof(msg_503) - 1u);
+            if (submit_stream_response(slot, st) != 0) {
+                return NGHTTP3_ERR_CALLBACK_FAILURE;
+            }
+            (void)ngtcp2_conn_shutdown_stream_read(slot->conn, 0u, stream_id, NGHTTP3_H3_NO_ERROR);
+            return 0;
+        }
+        uint8_t *slab = large_slab_ptr(w, slab_idx);
+        if (st->req_len > 0u) {
+            (void)memcpy(slab, st->req_buf, st->req_len);
+        }
+        st->req_buf = slab;
+        st->req_cap = (size_t)INFER_BODY_MAX_BYTES;
+        st->req_large_slab_idx = slab_idx;
+    }
+
+    (void)memcpy(st->req_buf + st->req_len, data, datalen);
+    st->req_len += datalen;
+    return 0;
+}
+
+static int h3_deferred_consume_cb(nghttp3_conn *conn, int64_t stream_id,
+                                  size_t consumed, void *conn_user_data,
+                                  void *stream_user_data)
+{
+    (void)conn;
+    (void)stream_user_data;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)conn_user_data;
+    (void)ngtcp2_conn_extend_max_stream_offset(slot->conn, stream_id, consumed);
+    ngtcp2_conn_extend_max_offset(slot->conn, consumed);
+    return 0;
+}
+
+static int h3_begin_headers_cb(nghttp3_conn *conn, int64_t stream_id,
+                               void *conn_user_data, void *stream_user_data)
+{
+    (void)stream_user_data;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)conn_user_data;
+    tr_worker_t *w = slot->worker;
+    tr_stream_ctx_t *st = stream_ht_find(w, slot->slot_idx, stream_id);
+    if (st != NULL) {
+        (void)nghttp3_conn_set_stream_user_data(conn, stream_id, st);
+    }
+    return 0;
+}
+
+static int parse_decimal_u64(const uint8_t *s, size_t len, uint64_t *out)
+{
+    if (len == 0u) {
+        return -1;
+    }
+    uint64_t val = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t c = s[i];
+        if (c < '0' || c > '9') {
+            return -1;
+        }
+        uint64_t d = (uint64_t)(c - '0');
+        if (val > (UINT64_MAX - d) / 10u) {
+            *out = UINT64_MAX;
+            return 0;
+        }
+        val = val * 10u + d;
+    }
+    *out = val;
+    return 0;
+}
+
+static int h3_recv_header_cb(nghttp3_conn *conn, int64_t stream_id,
+                             int32_t token, nghttp3_rcbuf *name,
+                             nghttp3_rcbuf *value, uint8_t flags,
+                             void *conn_user_data, void *stream_user_data)
+{
+    (void)conn;
+    (void)stream_id;
+    (void)name;
+    (void)flags;
+    (void)conn_user_data;
+    tr_stream_ctx_t *st = (tr_stream_ctx_t *)stream_user_data;
+    if (st == NULL) {
+        return 0;
+    }
+
+    nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
+    if (token == (int32_t)NGHTTP3_QPACK_TOKEN__METHOD) {
+        if (v.len == 3u && memcmp(v.base, "GET", 3u) == 0) {
+            st->method = TR_METHOD_GET;
+        } else if (v.len == 4u && memcmp(v.base, "POST", 4u) == 0) {
+            st->method = TR_METHOD_POST;
+        } else {
+            st->method = TR_METHOD_OTHER;
+        }
+    } else if (token == (int32_t)NGHTTP3_QPACK_TOKEN__PATH) {
+        if (v.len == 8u && memcmp(v.base, "/healthz", 8u) == 0) {
+            st->path_kind = TR_PATH_HEALTHZ;
+        } else if (v.len == 9u && memcmp(v.base, "/v1/infer", 9u) == 0) {
+            st->path_kind = TR_PATH_INFER;
+        } else {
+            st->path_kind = TR_PATH_OTHER;
+        }
+    } else if (token == (int32_t)NGHTTP3_QPACK_TOKEN_CONTENT_TYPE) {
+        st->has_content_type = true;
+        if (v.len <= sizeof(st->content_type)) {
+            if (v.len > 0u) {
+                (void)memcpy(st->content_type, v.base, v.len);
+            }
+            st->content_type_len = v.len;
+        } else {
+            (void)memcpy(st->content_type, "invalid", 7u);
+            st->content_type_len = 7u;
+        }
+    } else if (token == (int32_t)NGHTTP3_QPACK_TOKEN_CONTENT_LENGTH) {
+        uint64_t cl = 0u;
+        if (parse_decimal_u64(v.base, v.len, &cl) == 0) {
+            st->has_cl = true;
+            st->content_length = cl;
+            if (cl > (uint64_t)INFER_BODY_MAX_BYTES) {
+                st->body_too_large = true;
+            }
+        }
+    }
+    return 0;
+}
+
+static int h3_end_headers_cb(nghttp3_conn *conn, int64_t stream_id, int fin,
+                             void *conn_user_data, void *stream_user_data)
+{
+    (void)conn;
+    (void)stream_id;
+    (void)fin;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)conn_user_data;
+    tr_stream_ctx_t *st = (tr_stream_ctx_t *)stream_user_data;
+    if (st == NULL) {
+        return 0;
+    }
+    if (st->method == TR_METHOD_POST && st->path_kind == TR_PATH_INFER && st->body_too_large) {
+        if (send_early_413(slot->worker, slot, st) != 0) {
+            return NGHTTP3_ERR_CALLBACK_FAILURE;
+        }
+    }
+    return 0;
+}
+
+static int h3_end_stream_cb(nghttp3_conn *conn, int64_t stream_id,
+                            void *conn_user_data, void *stream_user_data)
+{
+    (void)conn;
+    (void)stream_id;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)conn_user_data;
+    tr_worker_t *w = slot->worker;
+    tr_stream_ctx_t *st = (tr_stream_ctx_t *)stream_user_data;
+    if (st == NULL || st->resp_submitted) {
+        return 0;
+    }
+
+    if (st->path_kind == TR_PATH_HEALTHZ) {
+        if (st->method == TR_METHOD_GET) {
+            static const char ok_body[] = "{\"status\":\"ok\"}";
+            prepare_static_json(st, 200u, ok_body, sizeof(ok_body) - 1u);
+        } else {
+            static const char method_body[] = "{\"error\":\"method not allowed\"}";
+            prepare_static_json(st, 405u, method_body, sizeof(method_body) - 1u);
+        }
+        return (submit_stream_response(slot, st) == 0) ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
+
+    if (st->path_kind == TR_PATH_OTHER) {
+        static const char nf_body[] = "{\"error\":\"not found\"}";
+        prepare_static_json(st, 404u, nf_body, sizeof(nf_body) - 1u);
+        return (submit_stream_response(slot, st) == 0) ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
+
+    if (st->method != TR_METHOD_POST) {
+        static const char method_body[] = "{\"error\":\"method not allowed\"}";
+        prepare_static_json(st, 405u, method_body, sizeof(method_body) - 1u);
+        return (submit_stream_response(slot, st) == 0) ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
+
+    return (handle_infer_request(w, slot, st) == 0) ? 0 : NGHTTP3_ERR_CALLBACK_FAILURE;
+}
+
+static int h3_stop_sending_cb(nghttp3_conn *conn, int64_t stream_id,
+                              uint64_t app_error_code, void *conn_user_data,
+                              void *stream_user_data)
+{
+    (void)conn;
+    (void)stream_user_data;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)conn_user_data;
+    if (ngtcp2_conn_shutdown_stream_read(slot->conn, 0u, stream_id, app_error_code) != 0) {
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+static int h3_reset_stream_cb(nghttp3_conn *conn, int64_t stream_id,
+                              uint64_t app_error_code, void *conn_user_data,
+                              void *stream_user_data)
+{
+    (void)conn;
+    (void)stream_user_data;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)conn_user_data;
+    if (ngtcp2_conn_shutdown_stream_write(slot->conn, 0u, stream_id, app_error_code) != 0) {
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+static void h3_rand_cb(uint8_t *dest, size_t destlen)
+{
+    (void)fill_secure_random(dest, destlen);
+}
+
+static int h3_recv_settings2_cb(nghttp3_conn *conn,
+                                const nghttp3_proto_settings *settings,
+                                void *conn_user_data)
+{
+    (void)conn;
+    (void)settings;
+    (void)conn_user_data;
+    return 0;
+}
+
+static const nghttp3_callbacks g_h3_callbacks = {
+    .acked_stream_data = h3_acked_stream_data_cb,
+    .recv_data = h3_recv_data_cb,
+    .deferred_consume = h3_deferred_consume_cb,
+    .begin_headers = h3_begin_headers_cb,
+    .recv_header = h3_recv_header_cb,
+    .end_headers = h3_end_headers_cb,
+    .stop_sending = h3_stop_sending_cb,
+    .end_stream = h3_end_stream_cb,
+    .reset_stream = h3_reset_stream_cb,
+    .rand = h3_rand_cb,
+    .recv_settings2 = h3_recv_settings2_cb,
+};
+
+static int setup_httpconn(tr_conn_slot_t *slot)
+{
+    if (slot->httpconn != NULL) {
+        return 0;
+    }
+    if (ngtcp2_conn_get_streams_uni_left2(slot->conn) < 3u) {
         return -1;
     }
 
-    void *scratch = alloc_aligned((size_t)4096u, (size_t)64u);
-    if (scratch == NULL) {
+    nghttp3_settings settings;
+    nghttp3_settings_default(&settings);
+    settings.qpack_max_dtable_capacity = 4096u;
+    settings.qpack_blocked_streams = 100u;
+
+    if (nghttp3_conn_server_new(&slot->httpconn, &g_h3_callbacks, &settings, NULL, slot) != 0) {
         return -1;
     }
-    (void)scratch;
 
-    size_t cap_mib = alloc_capacity_bytes() / ((size_t)1024u * (size_t)1024u);
-    (void)fprintf(stderr,
-                  "transport: ready on udp port=%u workers=%u arena_mib=%zu\n",
-                  (unsigned int)cfg->port,
-                  (unsigned int)cfg->worker_count,
-                  cap_mib);
+    const ngtcp2_transport_params *params = ngtcp2_conn_get_local_transport_params2(slot->conn);
+    nghttp3_conn_set_max_client_streams_bidi(slot->httpconn, params->initial_max_streams_bidi);
 
-    struct timespec req;
-    req.tv_sec = 0;
-    req.tv_nsec = 50000000L;
+    int64_t ctrl_id = -1;
+    if (ngtcp2_conn_open_uni_stream(slot->conn, &ctrl_id, NULL) != 0 ||
+        nghttp3_conn_bind_control_stream(slot->httpconn, ctrl_id) != 0) {
+        return -1;
+    }
 
-    while (*stop_flag == 0) {
-        (void)nanosleep(&req, NULL);
+    int64_t qenc_id = -1;
+    int64_t qdec_id = -1;
+    if (ngtcp2_conn_open_uni_stream(slot->conn, &qenc_id, NULL) != 0 ||
+        ngtcp2_conn_open_uni_stream(slot->conn, &qdec_id, NULL) != 0 ||
+        nghttp3_conn_bind_qpack_streams(slot->httpconn, qenc_id, qdec_id) != 0) {
+        return -1;
     }
 
     return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* ngtcp2 & wolfSSL Callbacks                                                */
+/* ------------------------------------------------------------------------- */
+
+static ngtcp2_conn *get_conn_from_ref(ngtcp2_crypto_conn_ref *conn_ref)
+{
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)conn_ref->user_data;
+    return slot->conn;
+}
+
+static int alpn_select_cb(WOLFSSL *ssl, const unsigned char **out,
+                          unsigned char *outlen, const unsigned char *in,
+                          unsigned int inlen, void *arg)
+{
+    (void)arg;
+    const ngtcp2_crypto_conn_ref *conn_ref =
+        (const ngtcp2_crypto_conn_ref *)wolfSSL_get_app_data(ssl);
+    if (conn_ref == NULL) {
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    const tr_conn_slot_t *slot = (const tr_conn_slot_t *)conn_ref->user_data;
+    if (slot == NULL || slot->conn == NULL) {
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+
+    uint32_t ver = ngtcp2_conn_get_client_chosen_version2(slot->conn);
+    if (ver != NGTCP2_PROTO_VER_V1) {
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+
+    unsigned int pos = 0u;
+    while (pos < inlen) {
+        unsigned int plen = (unsigned int)in[pos];
+        if (pos + 1u + plen > inlen) {
+            break;
+        }
+        if (plen == 2u && in[pos + 1u] == (unsigned char)'h' &&
+            in[pos + 2u] == (unsigned char)'3') {
+            *out = &in[pos + 1u];
+            *outlen = (unsigned char)plen;
+            return SSL_TLSEXT_ERR_OK;
+        }
+        pos += 1u + plen;
+    }
+
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+static int q_handshake_completed_cb(ngtcp2_conn *conn, void *user_data)
+{
+    (void)conn;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
+    if (slot->has_odcid) {
+        odcid_remove(slot->worker, &slot->odcid);
+        slot->has_odcid = false;
+    }
+    return 0;
+}
+
+static int q_recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags,
+                                 int64_t stream_id, uint64_t offset,
+                                 const uint8_t *data, size_t datalen,
+                                 void *user_data, void *stream_user_data)
+{
+    (void)offset;
+    (void)stream_user_data;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
+    if (slot->httpconn == NULL) {
+        return 0;
+    }
+
+    int fin = ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0u) ? 1 : 0;
+    nghttp3_ssize nconsumed = nghttp3_conn_read_stream2(
+        slot->httpconn, stream_id, data, datalen, fin, ngtcp2_conn_get_timestamp(conn));
+    if (nconsumed < 0) {
+        ngtcp2_ccerr_set_application_error(
+            &slot->last_error, nghttp3_err_infer_quic_app_error_code((int)nconsumed), NULL, 0);
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+
+    (void)ngtcp2_conn_extend_max_stream_offset(conn, stream_id, (uint64_t)nconsumed);
+    ngtcp2_conn_extend_max_offset(conn, (uint64_t)nconsumed);
+    return 0;
+}
+
+static int q_acked_stream_data_offset_cb(ngtcp2_conn *conn, int64_t stream_id,
+                                         uint64_t offset, uint64_t datalen,
+                                         void *user_data, void *stream_user_data)
+{
+    (void)conn;
+    (void)offset;
+    (void)stream_user_data;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
+    if (slot->httpconn == NULL) {
+        return 0;
+    }
+    if (nghttp3_conn_add_ack_offset(slot->httpconn, stream_id, datalen) != 0) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+static int q_stream_open_cb(ngtcp2_conn *conn, int64_t stream_id, void *user_data)
+{
+    (void)conn;
+    if (!ngtcp2_is_bidi_stream(stream_id)) {
+        return 0;
+    }
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
+    if (acquire_stream(slot->worker, slot, stream_id) == NULL) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+static int q_stream_close2_cb(ngtcp2_conn *conn, uint32_t flags,
+                              int64_t stream_id, uint64_t rx_app_error_code,
+                              uint64_t tx_app_error_code, void *user_data,
+                              void *stream_user_data)
+{
+    (void)stream_user_data;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
+    tr_worker_t *w = slot->worker;
+
+    if (slot->httpconn != NULL) {
+        uint32_t h3_flags = NGHTTP3_STREAM_CLOSE_FLAG_NONE;
+        if ((flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) != 0u) {
+            h3_flags |= NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET;
+        }
+        if ((flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET) != 0u) {
+            h3_flags |= NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET;
+        }
+        int rv = nghttp3_conn_close_stream2(slot->httpconn, h3_flags, stream_id,
+                                            rx_app_error_code, tx_app_error_code);
+        if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND) {
+            ngtcp2_ccerr_set_application_error(
+                &slot->last_error, nghttp3_err_infer_quic_app_error_code(rv), NULL, 0);
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+    }
+
+    if (ngtcp2_conn_is_local_stream2(conn, stream_id) == 0 &&
+        ngtcp2_is_bidi_stream(stream_id) != 0) {
+        ngtcp2_conn_extend_max_streams_bidi(conn, 1u);
+    }
+
+    tr_stream_ctx_t *st = stream_ht_find(w, slot->slot_idx, stream_id);
+    if (st != NULL) {
+        release_stream(w, slot, st);
+    }
+    return 0;
+}
+
+static int q_stream_reset_cb(ngtcp2_conn *conn, int64_t stream_id,
+                             uint64_t final_size, uint64_t app_error_code,
+                             void *user_data, void *stream_user_data)
+{
+    (void)conn;
+    (void)final_size;
+    (void)app_error_code;
+    (void)stream_user_data;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
+    if (slot->httpconn == NULL) {
+        return 0;
+    }
+    if (nghttp3_conn_shutdown_stream_read(slot->httpconn, stream_id) != 0) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+static int q_stream_stop_sending_cb(ngtcp2_conn *conn, int64_t stream_id,
+                                    uint64_t app_error_code, void *user_data,
+                                    void *stream_user_data)
+{
+    (void)conn;
+    (void)app_error_code;
+    (void)stream_user_data;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
+    if (slot->httpconn == NULL) {
+        return 0;
+    }
+    if (nghttp3_conn_shutdown_stream_read(slot->httpconn, stream_id) != 0) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+static void q_rand_cb(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *rand_ctx)
+{
+    (void)rand_ctx;
+    (void)fill_secure_random(dest, destlen);
+}
+
+static int q_get_new_cid2_cb(ngtcp2_conn *conn, ngtcp2_cid *cid,
+                             ngtcp2_stateless_reset_token *token,
+                             size_t cidlen, void *user_data)
+{
+    (void)conn;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
+    tr_worker_t *w = slot->worker;
+
+    if (cidlen < 2u || cidlen > NGTCP2_MAX_CIDLEN) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    encode_scid(w, slot, cid->data, cidlen);
+    cid->datalen = cidlen;
+
+    if (ngtcp2_crypto_generate_stateless_reset_token(
+            token->data, w->static_secret, sizeof(w->static_secret), cid) != 0) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+static int q_remove_cid_cb(ngtcp2_conn *conn, const ngtcp2_cid *cid, void *user_data)
+{
+    (void)conn;
+    (void)cid;
+    (void)user_data;
+    return 0;
+}
+
+static int q_update_key_cb(ngtcp2_conn *conn, uint8_t *rx_secret, uint8_t *tx_secret,
+                           ngtcp2_crypto_aead_ctx *rx_aead_ctx, uint8_t *rx_iv,
+                           ngtcp2_crypto_aead_ctx *tx_aead_ctx, uint8_t *tx_iv,
+                           const uint8_t *current_rx_secret,
+                           const uint8_t *current_tx_secret, size_t secretlen,
+                           void *user_data)
+{
+    (void)user_data;
+    uint8_t rx_key[64];
+    uint8_t tx_key[64];
+    if (ngtcp2_crypto_update_key(conn, rx_secret, tx_secret, rx_aead_ctx, rx_key,
+                                 rx_iv, tx_aead_ctx, tx_key, tx_iv,
+                                 current_rx_secret, current_tx_secret, secretlen) != 0) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+static int q_extend_max_remote_streams_bidi_cb(ngtcp2_conn *conn, uint64_t max_streams,
+                                               void *user_data)
+{
+    (void)conn;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
+    if (slot->httpconn != NULL) {
+        nghttp3_conn_set_max_client_streams_bidi(slot->httpconn, max_streams);
+    }
+    return 0;
+}
+
+static int q_extend_max_stream_data_cb(ngtcp2_conn *conn, int64_t stream_id,
+                                       uint64_t max_data, void *user_data,
+                                       void *stream_user_data)
+{
+    (void)conn;
+    (void)max_data;
+    (void)stream_user_data;
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
+    if (slot->httpconn != NULL) {
+        if (nghttp3_conn_unblock_stream(slot->httpconn, stream_id) != 0) {
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+    }
+    return 0;
+}
+
+static int q_recv_tx_key_cb(ngtcp2_conn *conn, ngtcp2_encryption_level level,
+                            void *user_data)
+{
+    (void)conn;
+    if (level != NGTCP2_ENCRYPTION_LEVEL_1RTT) {
+        return 0;
+    }
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
+    if (setup_httpconn(slot) != 0) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+static const ngtcp2_callbacks g_q_callbacks = {
+    .recv_client_initial = ngtcp2_crypto_recv_client_initial_cb,
+    .recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb,
+    .handshake_completed = q_handshake_completed_cb,
+    .encrypt = ngtcp2_crypto_encrypt_cb,
+    .decrypt = ngtcp2_crypto_decrypt_cb,
+    .hp_mask = ngtcp2_crypto_hp_mask_cb,
+    .recv_stream_data = q_recv_stream_data_cb,
+    .acked_stream_data_offset = q_acked_stream_data_offset_cb,
+    .stream_open = q_stream_open_cb,
+    .remove_connection_id = q_remove_cid_cb,
+    .update_key = q_update_key_cb,
+    .stream_reset = q_stream_reset_cb,
+    .extend_max_remote_streams_bidi = q_extend_max_remote_streams_bidi_cb,
+    .extend_max_stream_data = q_extend_max_stream_data_cb,
+    .delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb,
+    .delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb,
+    .stream_stop_sending = q_stream_stop_sending_cb,
+    .version_negotiation = ngtcp2_crypto_version_negotiation_cb,
+    .recv_tx_key = q_recv_tx_key_cb,
+    .get_new_connection_id2 = q_get_new_cid2_cb,
+    .get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb,
+    .stream_close2 = q_stream_close2_cb,
+    .rand = q_rand_cb,
+};
+
+/* ------------------------------------------------------------------------- */
+/* Packet Reception, Connection Creation & TX Flushing                       */
+/* ------------------------------------------------------------------------- */
+
+static void send_version_negotiation(tr_worker_t *w, const ngtcp2_version_cid *vc,
+                                     const struct sockaddr *remote_addr,
+                                     socklen_t remote_addrlen)
+{
+    uint32_t sv[1] = { NGTCP2_PROTO_VER_V1 };
+    uint8_t unused_rand = (uint8_t)(worker_rand64(w) & 0xffu);
+    ngtcp2_ssize n = ngtcp2_pkt_write_version_negotiation(
+        w->vn_buf, sizeof(w->vn_buf), unused_rand,
+        vc->scid, vc->scidlen, vc->dcid, vc->dcidlen, sv, 1u);
+    if (n > 0) {
+        queue_tx_packet(w, remote_addr, remote_addrlen, w->vn_buf, (size_t)n);
+    }
+}
+
+static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
+                                       const struct sockaddr *remote_addr,
+                                       socklen_t remote_addrlen, uint64_t now)
+{
+    tr_conn_slot_t *slot = acquire_conn_slot(w);
+    if (slot == NULL) {
+        return NULL;
+    }
+
+    (void)memcpy(&slot->peer_addr, remote_addr, (size_t)remote_addrlen);
+    slot->peer_addrlen = remote_addrlen;
+
+    ngtcp2_cid scid;
+    scid.datalen = TR_SERVER_SCIDLEN;
+    encode_scid(w, slot, scid.data, scid.datalen);
+
+    ngtcp2_settings settings;
+    ngtcp2_settings_default(&settings);
+    settings.initial_ts = now;
+    settings.initial_rtt = 50u * NGTCP2_MILLISECONDS;
+    settings.cc_algo = NGTCP2_CC_ALGO_CUBIC;
+    settings.no_pmtud = 1u;
+    settings.max_tx_udp_payload_size = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
+    settings.handshake_timeout = 15u * NGTCP2_SECONDS;
+    settings.initial_pkt_num = (uint32_t)(worker_rand64(w) & 0x7fffffffu);
+
+    ngtcp2_transport_params params;
+    ngtcp2_transport_params_default(&params);
+    params.initial_max_stream_data_bidi_local = 262144u;
+    params.initial_max_stream_data_bidi_remote = 262144u;
+    params.initial_max_stream_data_uni = 65536u;
+    params.initial_max_data = 16u * 1024u * 1024u;
+    params.initial_max_streams_bidi = 256u;
+    params.initial_max_streams_uni = 16u;
+    params.max_idle_timeout = 60u * NGTCP2_SECONDS;
+    params.active_connection_id_limit = 4u;
+    params.grease_quic_bit = 1u;
+    params.original_dcid = hd->dcid;
+    params.original_dcid_present = 1u;
+    params.stateless_reset_token_present = 1u;
+
+    if (ngtcp2_crypto_generate_stateless_reset_token(
+            params.stateless_reset_token, w->static_secret,
+            sizeof(w->static_secret), &scid) != 0) {
+        destroy_conn_slot(w, slot);
+        return NULL;
+    }
+
+    ngtcp2_path path;
+    (void)ngtcp2_addr_init(&path.local, (const ngtcp2_sockaddr *)&w->local_addr,
+                           (ngtcp2_socklen)sizeof(w->local_addr));
+    (void)ngtcp2_addr_init(&path.remote, (const ngtcp2_sockaddr *)remote_addr,
+                           (ngtcp2_socklen)remote_addrlen);
+    path.user_data = w;
+
+    if (ngtcp2_conn_server_new(&slot->conn, &hd->scid, &scid, &path, hd->version,
+                               &g_q_callbacks, &settings, &params, NULL, slot) != 0) {
+        destroy_conn_slot(w, slot);
+        return NULL;
+    }
+
+    slot->conn_ref.get_conn = get_conn_from_ref;
+    slot->conn_ref.user_data = slot;
+
+    slot->ssl = wolfSSL_new(w->ssl_ctx);
+    if (slot->ssl == NULL) {
+        destroy_conn_slot(w, slot);
+        return NULL;
+    }
+    if (wolfSSL_set_app_data(slot->ssl, &slot->conn_ref) != 1) {
+        destroy_conn_slot(w, slot);
+        return NULL;
+    }
+    wolfSSL_set_accept_state(slot->ssl);
+#ifdef WOLFSSL_EARLY_DATA
+    wolfSSL_set_quic_early_data_enabled(slot->ssl, 1);
+#endif
+    wolfSSL_set_quic_transport_version(slot->ssl, 0x39);
+    ngtcp2_conn_set_tls_native_handle(slot->conn, slot->ssl);
+
+    slot->odcid = hd->dcid;
+    if (odcid_insert(w, &hd->dcid, slot->slot_idx) == 0) {
+        slot->has_odcid = true;
+    }
+
+    return slot;
+}
+
+static void feed_packet_to_conn(tr_worker_t *w, tr_conn_slot_t *slot,
+                                const struct sockaddr *remote_addr,
+                                socklen_t remote_addrlen,
+                                const uint8_t *pkt, size_t pktlen, uint64_t now)
+{
+    if (slot->state == TR_CONN_CLOSING) {
+        handle_closing_rx(w, slot, remote_addr, remote_addrlen, pktlen);
+        return;
+    }
+    if (slot->state == TR_CONN_DRAINING) {
+        return;
+    }
+
+    ngtcp2_path path;
+    (void)ngtcp2_addr_init(&path.local, (const ngtcp2_sockaddr *)&w->local_addr,
+                           (ngtcp2_socklen)sizeof(w->local_addr));
+    (void)ngtcp2_addr_init(&path.remote, (const ngtcp2_sockaddr *)remote_addr,
+                           (ngtcp2_socklen)remote_addrlen);
+    path.user_data = w;
+
+    ngtcp2_pkt_info pi;
+    pi.ecn = NGTCP2_ECN_NOT_ECT;
+
+    int rv = ngtcp2_conn_read_pkt(slot->conn, &path, &pi, pkt, pktlen, now);
+    if (rv != 0) {
+        if (rv == NGTCP2_ERR_DRAINING) {
+            enter_draining_period(w, slot, now);
+            return;
+        }
+        if (rv == NGTCP2_ERR_DROP_CONN || rv == NGTCP2_ERR_RETRY) {
+            destroy_conn_slot(w, slot);
+            return;
+        }
+        if (rv == NGTCP2_ERR_CRYPTO) {
+            if (slot->last_error.error_code == 0u) {
+                ngtcp2_ccerr_set_tls_alert(&slot->last_error,
+                                           ngtcp2_conn_get_tls_alert2(slot->conn),
+                                           NULL, 0);
+            }
+        } else if (slot->last_error.error_code == 0u) {
+            ngtcp2_ccerr_set_liberr(&slot->last_error, rv, NULL, 0);
+        }
+        enter_closing_period(w, slot, now);
+        return;
+    }
+
+    mark_conn_dirty(w, slot);
+}
+
+static void process_rx_packet(tr_worker_t *w, const struct sockaddr *remote_addr,
+                              socklen_t remote_addrlen, const uint8_t *pkt,
+                              size_t pktlen, uint64_t now)
+{
+    if (pktlen < 21u) {
+        return;
+    }
+
+    ngtcp2_version_cid vc;
+    int vrv = ngtcp2_pkt_decode_version_cid(&vc, pkt, pktlen, TR_SERVER_SCIDLEN);
+    if (vrv == NGTCP2_ERR_VERSION_NEGOTIATION) {
+        send_version_negotiation(w, &vc, remote_addr, remote_addrlen);
+        return;
+    }
+    if (vrv != 0) {
+        return;
+    }
+
+    if ((pkt[0] & 0x80u) != 0u) {
+        if (vc.version == 0u) {
+            return;
+        }
+        if (vc.version != NGTCP2_PROTO_VER_V1) {
+            send_version_negotiation(w, &vc, remote_addr, remote_addrlen);
+            return;
+        }
+    }
+
+    tr_conn_slot_t *slot = lookup_slot_by_scid(w, vc.dcid, vc.dcidlen);
+    if (slot == NULL && (pkt[0] & 0x80u) != 0u) {
+        uint32_t existing = odcid_find(w, vc.dcid, vc.dcidlen);
+        if (existing != UINT32_MAX) {
+            slot = &w->conns[existing];
+        }
+    }
+
+    if (slot == NULL) {
+        ngtcp2_pkt_hd hd;
+        if (ngtcp2_accept(&hd, pkt, pktlen) != 0) {
+            return;
+        }
+        if (hd.version != NGTCP2_PROTO_VER_V1) {
+            return;
+        }
+        slot = create_new_conn(w, &hd, remote_addr, remote_addrlen, now);
+        if (slot == NULL) {
+            return;
+        }
+        feed_packet_to_conn(w, slot, remote_addr, remote_addrlen, pkt, pktlen, now);
+        return;
+    }
+
+    feed_packet_to_conn(w, slot, remote_addr, remote_addrlen, pkt, pktlen, now);
+}
+
+static void flush_dirty_conn(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t now)
+{
+    if (slot->state != TR_CONN_ACTIVE || slot->conn == NULL) {
+        slot->dirty = false;
+        return;
+    }
+
+    for (uint32_t iter = 0u; iter < TR_MAX_TX_PER_CONN; iter++) {
+        nghttp3_vec vec[16];
+        int64_t stream_id = -1;
+        int fin = 0;
+        nghttp3_ssize sveccnt = 0;
+
+        if (slot->httpconn != NULL && ngtcp2_conn_get_max_data_left2(slot->conn) > 0u) {
+            sveccnt = nghttp3_conn_writev_stream(slot->httpconn, &stream_id, &fin, vec, 16u);
+            if (sveccnt < 0) {
+                ngtcp2_ccerr_set_application_error(
+                    &slot->last_error,
+                    nghttp3_err_infer_quic_app_error_code((int)sveccnt), NULL, 0);
+                enter_closing_period(w, slot, now);
+                return;
+            }
+        }
+
+        ngtcp2_ssize ndatalen = -1;
+        uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE | NGTCP2_WRITE_STREAM_FLAG_PADDING;
+        if (fin != 0) {
+            flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
+        }
+
+        ngtcp2_path_storage ps;
+        ngtcp2_path_storage_zero(&ps);
+        ngtcp2_pkt_info pi;
+
+        ngtcp2_vec qvec[16];
+        size_t qvcnt = 0u;
+        if (sveccnt > 0) {
+            qvcnt = (size_t)sveccnt;
+            for (size_t vi = 0u; vi < qvcnt; vi++) {
+                qvec[vi].base = vec[vi].base;
+                qvec[vi].len = vec[vi].len;
+            }
+        }
+        const ngtcp2_vec *qv = (qvcnt > 0u) ? qvec : NULL;
+
+        ngtcp2_ssize nwrite = ngtcp2_conn_writev_stream(
+            slot->conn, &ps.path, &pi, w->write_pkt_buf, sizeof(w->write_pkt_buf),
+            &ndatalen, flags, stream_id, qv, qvcnt, now);
+        if (nwrite < 0) {
+            if (nwrite == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
+                nghttp3_conn_block_stream(slot->httpconn, stream_id);
+                continue;
+            }
+            if (nwrite == NGTCP2_ERR_STREAM_SHUT_WR) {
+                nghttp3_conn_shutdown_stream_write(slot->httpconn, stream_id);
+                continue;
+            }
+            if (nwrite == NGTCP2_ERR_WRITE_MORE) {
+                if (nghttp3_conn_add_write_offset(slot->httpconn, stream_id,
+                                                  (size_t)ndatalen) != 0) {
+                    ngtcp2_ccerr_set_application_error(&slot->last_error,
+                                                       NGHTTP3_H3_INTERNAL_ERROR, NULL, 0);
+                    enter_closing_period(w, slot, now);
+                    return;
+                }
+                continue;
+            }
+            ngtcp2_ccerr_set_liberr(&slot->last_error, (int)nwrite, NULL, 0);
+            enter_closing_period(w, slot, now);
+            return;
+        }
+
+        if (ndatalen >= 0 && slot->httpconn != NULL) {
+            if (nghttp3_conn_add_write_offset(slot->httpconn, stream_id,
+                                              (size_t)ndatalen) != 0) {
+                ngtcp2_ccerr_set_application_error(&slot->last_error,
+                                                   NGHTTP3_H3_INTERNAL_ERROR, NULL, 0);
+                enter_closing_period(w, slot, now);
+                return;
+            }
+        }
+
+        if (nwrite == 0) {
+            break;
+        }
+
+        queue_tx_packet(w, ps.path.remote.addr, ps.path.remote.addrlen,
+                        w->write_pkt_buf, (size_t)nwrite);
+    }
+
+    ngtcp2_conn_update_pkt_tx_time(slot->conn, now);
+    slot->dirty = false;
+    timer_heap_update(w, slot, ngtcp2_conn_get_expiry2(slot->conn));
+}
+
+static void flush_all_dirty(tr_worker_t *w, uint64_t now)
+{
+    for (uint32_t i = 0u; i < w->dirty_count; i++) {
+        uint32_t idx = w->dirty_conns[i];
+        if (idx < w->max_conns) {
+            flush_dirty_conn(w, &w->conns[idx], now);
+        }
+    }
+    w->dirty_count = 0u;
+    flush_tx_batch(w);
+}
+
+static void process_expired_timers(tr_worker_t *w, uint64_t now)
+{
+    uint32_t processed = 0u;
+    while (w->timer_heap_len > 0u && w->timer_heap[0].expiry_ns <= now && processed < 256u) {
+        processed++;
+        tr_conn_slot_t *slot = &w->conns[w->timer_heap[0].slot_idx];
+        if (slot->state == TR_CONN_FREE) {
+            timer_heap_remove(w, slot);
+            continue;
+        }
+        if (slot->state == TR_CONN_CLOSING || slot->state == TR_CONN_DRAINING) {
+            destroy_conn_slot(w, slot);
+            continue;
+        }
+
+        int rv = ngtcp2_conn_handle_expiry(slot->conn, now);
+        if (rv == 0) {
+            mark_conn_dirty(w, slot);
+            timer_heap_update(w, slot, ngtcp2_conn_get_expiry2(slot->conn));
+        } else if (rv == NGTCP2_ERR_IDLE_CLOSE || rv == NGTCP2_ERR_DROP_CONN) {
+            destroy_conn_slot(w, slot);
+        } else {
+            ngtcp2_ccerr_set_liberr(&slot->last_error, rv, NULL, 0);
+            enter_closing_period(w, slot, now);
+        }
+    }
+}
+
+static void update_kernel_timer(tr_worker_t *w, uint64_t now)
+{
+    uint64_t target = UINT64_MAX;
+    if (w->timer_heap_len > 0u) {
+        target = w->timer_heap[0].expiry_ns;
+        if (target != UINT64_MAX && target <= now) {
+            target = now + 100000ULL;
+        }
+    }
+
+    if (target == w->armed_expiry_ns) {
+        return;
+    }
+
+    struct itimerspec its;
+    (void)memset(&its, 0, sizeof(its));
+    if (target != UINT64_MAX) {
+        its.it_value.tv_sec = (time_t)(target / NGTCP2_SECONDS);
+        its.it_value.tv_nsec = (long)(target % NGTCP2_SECONDS);
+        if (its.it_value.tv_sec == 0 && its.it_value.tv_nsec == 0) {
+            its.it_value.tv_nsec = 1L;
+        }
+    }
+    (void)timerfd_settime(w->timer_fd, TFD_TIMER_ABSTIME, &its, NULL);
+    w->armed_expiry_ns = target;
+}
+
+static void drain_rx_socket(tr_worker_t *w, uint64_t now)
+{
+    for (int round = 0; round < 16; round++) {
+        for (uint32_t i = 0u; i < TR_IO_BATCH; i++) {
+            w->rx_iovs[i].iov_len = TR_RX_PKT_CAP;
+            w->rx_msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(w->rx_addrs[i]);
+            w->rx_msgs[i].msg_hdr.msg_controllen = 0u;
+            w->rx_msgs[i].msg_len = 0u;
+        }
+
+        int nmsgs = recvmmsg(w->udp_fd, w->rx_msgs, (unsigned int)TR_IO_BATCH, MSG_DONTWAIT, NULL);
+        if (nmsgs < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (nmsgs == 0) {
+            break;
+        }
+
+        for (int i = 0; i < nmsgs; i++) {
+            const uint8_t *pkt = w->rx_bufs + ((size_t)i * TR_RX_PKT_CAP);
+            size_t pktlen = (size_t)w->rx_msgs[i].msg_len;
+            const struct sockaddr *ra = (const struct sockaddr *)&w->rx_addrs[i];
+            socklen_t rlen = w->rx_msgs[i].msg_hdr.msg_namelen;
+            process_rx_packet(w, ra, rlen, pkt, pktlen, now);
+        }
+
+        flush_pending_responses(w);
+        flush_all_dirty(w, now);
+
+        if (nmsgs < (int)TR_IO_BATCH) {
+            break;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Worker Setup & Event Loop                                                 */
+/* ------------------------------------------------------------------------- */
+
+static WOLFSSL_CTX *create_ssl_ctx(const server_config_t *cfg)
+{
+    static const unsigned char sid_ctx[] = "infer-h3-v1";
+    static const char ciphers[] =
+        "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:"
+        "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_CCM_SHA256";
+    static const char groups[] = "X25519:P-256:P-384:P-521";
+
+    WOLFSSL_CTX *ctx = wolfSSL_CTX_new(wolfTLSv1_3_server_method());
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    if (ngtcp2_crypto_wolfssl_configure_server_context(ctx) != 0) {
+        wolfSSL_CTX_free(ctx);
+        return NULL;
+    }
+
+#ifdef WOLFSSL_EARLY_DATA
+    wolfSSL_CTX_set_max_early_data(ctx, UINT32_MAX);
+#endif
+
+    long opts = (long)WOLFSSL_OP_ALL;
+#ifdef WOLFSSL_OP_DONT_INSERT_EMPTY_FRAGMENTS
+    opts &= ~(long)WOLFSSL_OP_DONT_INSERT_EMPTY_FRAGMENTS;
+#endif
+    opts |= (long)WOLFSSL_OP_SINGLE_ECDH_USE | (long)WOLFSSL_OP_CIPHER_SERVER_PREFERENCE;
+    (void)wolfSSL_CTX_set_options(ctx, opts);
+
+    if (wolfSSL_CTX_set_cipher_list(ctx, ciphers) != 1) {
+        wolfSSL_CTX_free(ctx);
+        return NULL;
+    }
+    if (wolfSSL_CTX_set1_groups_list(ctx, groups) != 1) {
+        wolfSSL_CTX_free(ctx);
+        return NULL;
+    }
+    (void)wolfSSL_CTX_set_mode(ctx, (long)SSL_MODE_RELEASE_BUFFERS);
+    wolfSSL_CTX_set_alpn_select_cb(ctx, alpn_select_cb, NULL);
+
+    if (wolfSSL_CTX_use_certificate_chain_file(ctx, cfg->tls_cert_file) != 1) {
+        (void)fprintf(stderr, "transport: failed to load cert %s\n", cfg->tls_cert_file);
+        wolfSSL_CTX_free(ctx);
+        return NULL;
+    }
+    if (wolfSSL_CTX_use_PrivateKey_file(ctx, cfg->tls_key_file, SSL_FILETYPE_PEM) != 1) {
+        (void)fprintf(stderr, "transport: failed to load key %s\n", cfg->tls_key_file);
+        wolfSSL_CTX_free(ctx);
+        return NULL;
+    }
+    if (wolfSSL_CTX_check_private_key(ctx) != 1) {
+        (void)fprintf(stderr, "transport: private key check failed\n");
+        wolfSSL_CTX_free(ctx);
+        return NULL;
+    }
+    (void)wolfSSL_CTX_set_session_id_context(ctx, sid_ctx, (unsigned int)(sizeof(sid_ctx) - 1u));
+    return ctx;
+}
+
+static int create_udp_socket(uint16_t port, struct sockaddr_in *out_local)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, (socklen_t)sizeof(one)) != 0) {
+        (void)close(fd);
+        return -1;
+    }
+
+    int buf_sz = TR_SOCK_BUF_BYTES;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
+
+    struct sockaddr_in addr;
+    (void)memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+
+    if (bind(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+        (void)close(fd);
+        return -1;
+    }
+
+    socklen_t len = (socklen_t)sizeof(*out_local);
+    (void)memset(out_local, 0, sizeof(*out_local));
+    if (getsockname(fd, (struct sockaddr *)out_local, &len) != 0) {
+        *out_local = addr;
+    }
+    return fd;
+}
+
+static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
+{
+    size_t sink_cap = 262144u;
+    if (budget_bytes < 10u * 1024u * 1024u) {
+        sink_cap = 65536u;
+    }
+    if (budget_bytes < 3u * 1024u * 1024u) {
+        sink_cap = 16384u;
+    }
+
+    if (sink_writer_init(&w->sinks, w->cfg->sink_dir, sink_cap) != 0) {
+        return -1;
+    }
+
+    size_t fixed = (TR_IO_BATCH * TR_RX_PKT_CAP) + (TR_IO_BATCH * TR_TX_PKT_CAP) +
+                   (sink_cap * SINK_FILE_COUNT);
+    size_t rem = (budget_bytes > fixed) ? (budget_bytes - fixed) : 0u;
+
+    uint32_t target_conns = (w->cfg->worker_count == 1u) ? 2560u : 2048u;
+    size_t per_conn_bytes = sizeof(tr_conn_slot_t) + sizeof(tr_heap_node_t) + sizeof(uint32_t) +
+                            (2u * sizeof(tr_odcid_bucket_t));
+    while (target_conns > 64u && (size_t)target_conns * per_conn_bytes > rem / 5u) {
+        target_conns /= 2u;
+    }
+    w->max_conns = target_conns;
+    w->odcid_ht_cap = next_pow2_u32(target_conns * 2u);
+
+    size_t conn_bytes = (size_t)w->max_conns * per_conn_bytes;
+    rem = (rem > conn_bytes) ? (rem - conn_bytes) : 0u;
+
+    w->max_close_bufs = (rem > 2u * 1024u * 1024u) ? 256u : 32u;
+    size_t close_bytes = (size_t)w->max_close_bufs * (TR_CLOSE_BUF_CAP + sizeof(int32_t));
+    rem = (rem > close_bytes) ? (rem - close_bytes) : 0u;
+
+    uint32_t target_streams = (w->cfg->worker_count == 1u) ? 2048u : 1024u;
+    size_t per_stream_bytes = sizeof(tr_stream_ctx_t) + (2u * sizeof(tr_stream_bucket_t));
+    while (target_streams > 64u && (size_t)target_streams * per_stream_bytes > (rem * 4u) / 10u) {
+        target_streams /= 2u;
+    }
+    w->max_streams = target_streams;
+    w->stream_ht_cap = next_pow2_u32(target_streams * 2u);
+
+    size_t stream_bytes = (size_t)w->max_streams * per_stream_bytes;
+    rem = (rem > stream_bytes) ? (rem - stream_bytes) : 0u;
+
+    uint32_t target_slabs = (w->cfg->worker_count == 1u) ? 256u : 128u;
+    size_t per_slab_bytes = TR_LARGE_SLAB_CAP + sizeof(int32_t);
+    while (target_slabs > 4u && (size_t)target_slabs * per_slab_bytes > (rem * 85u) / 100u) {
+        target_slabs /= 2u;
+    }
+    w->max_large_slabs = target_slabs;
+
+    w->conns = (tr_conn_slot_t *)alloc_aligned((size_t)w->max_conns * sizeof(tr_conn_slot_t), 64u);
+    w->odcid_ht = (tr_odcid_bucket_t *)alloc_aligned(
+        (size_t)w->odcid_ht_cap * sizeof(tr_odcid_bucket_t), 64u);
+    w->streams = (tr_stream_ctx_t *)alloc_aligned(
+        (size_t)w->max_streams * sizeof(tr_stream_ctx_t), 64u);
+    w->stream_ht = (tr_stream_bucket_t *)alloc_aligned(
+        (size_t)w->stream_ht_cap * sizeof(tr_stream_bucket_t), 64u);
+    w->large_slabs = (uint8_t *)alloc_aligned((size_t)w->max_large_slabs * TR_LARGE_SLAB_CAP, 64u);
+    w->large_slab_next = (int32_t *)alloc_aligned(
+        (size_t)w->max_large_slabs * sizeof(int32_t), 64u);
+    w->close_bufs = (uint8_t *)alloc_aligned((size_t)w->max_close_bufs * TR_CLOSE_BUF_CAP, 64u);
+    w->close_buf_next = (int32_t *)alloc_aligned(
+        (size_t)w->max_close_bufs * sizeof(int32_t), 64u);
+    w->timer_heap = (tr_heap_node_t *)alloc_aligned(
+        (size_t)w->max_conns * sizeof(tr_heap_node_t), 64u);
+    w->dirty_conns = (uint32_t *)alloc_aligned((size_t)w->max_conns * sizeof(uint32_t), 64u);
+    w->rx_bufs = (uint8_t *)alloc_aligned((size_t)TR_IO_BATCH * TR_RX_PKT_CAP, 64u);
+    w->tx_bufs = (uint8_t *)alloc_aligned((size_t)TR_IO_BATCH * TR_TX_PKT_CAP, 64u);
+
+    if (w->conns == NULL || w->odcid_ht == NULL || w->streams == NULL ||
+        w->stream_ht == NULL || w->large_slabs == NULL || w->large_slab_next == NULL ||
+        w->close_bufs == NULL || w->close_buf_next == NULL || w->timer_heap == NULL ||
+        w->dirty_conns == NULL || w->rx_bufs == NULL || w->tx_bufs == NULL) {
+        return -1;
+    }
+
+    (void)memset(w->conns, 0, (size_t)w->max_conns * sizeof(tr_conn_slot_t));
+    (void)memset(w->odcid_ht, 0, (size_t)w->odcid_ht_cap * sizeof(tr_odcid_bucket_t));
+    (void)memset(w->streams, 0, (size_t)w->max_streams * sizeof(tr_stream_ctx_t));
+    (void)memset(w->stream_ht, 0, (size_t)w->stream_ht_cap * sizeof(tr_stream_bucket_t));
+
+    for (uint32_t i = 0u; i < w->max_conns; i++) {
+        w->conns[i].worker = w;
+        w->conns[i].slot_idx = i;
+        w->conns[i].gen = 1u;
+        w->conns[i].heap_idx = UINT32_MAX;
+        w->conns[i].close_buf_idx = -1;
+        w->conns[i].next_free = (i + 1u < w->max_conns) ? (i + 1u) : UINT32_MAX;
+    }
+    w->conn_free_head = 0u;
+
+    for (uint32_t i = 0u; i < w->max_streams; i++) {
+        w->streams[i].stream_idx = i;
+        w->streams[i].req_large_slab_idx = -1;
+        w->streams[i].resp_large_slab_idx = -1;
+        w->streams[i].next_free = (i + 1u < w->max_streams) ? (i + 1u) : UINT32_MAX;
+    }
+    w->stream_free_head = 0u;
+
+    for (uint32_t i = 0u; i < w->max_large_slabs; i++) {
+        w->large_slab_next[i] = (i + 1u < w->max_large_slabs) ? (int32_t)(i + 1u) : -1;
+    }
+    w->large_slab_free_head = 0;
+
+    for (uint32_t i = 0u; i < w->max_close_bufs; i++) {
+        w->close_buf_next[i] = (i + 1u < w->max_close_bufs) ? (int32_t)(i + 1u) : -1;
+    }
+    w->close_buf_free_head = 0;
+
+    for (uint32_t i = 0u; i < TR_IO_BATCH; i++) {
+        w->rx_iovs[i].iov_base = w->rx_bufs + ((size_t)i * TR_RX_PKT_CAP);
+        w->rx_iovs[i].iov_len = TR_RX_PKT_CAP;
+        (void)memset(&w->rx_msgs[i], 0, sizeof(w->rx_msgs[i]));
+        w->rx_msgs[i].msg_hdr.msg_name = &w->rx_addrs[i];
+        w->rx_msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(w->rx_addrs[i]);
+        w->rx_msgs[i].msg_hdr.msg_iov = &w->rx_iovs[i];
+        w->rx_msgs[i].msg_hdr.msg_iovlen = 1u;
+    }
+
+    return 0;
+}
+
+static void *worker_thread_main(void *arg)
+{
+    tr_worker_t *w = (tr_worker_t *)arg;
+
+#ifdef __linux__
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET((size_t)w->cpu_id, &cpuset);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
+#endif
+
+    struct epoll_event events[8];
+    w->armed_expiry_ns = UINT64_MAX;
+
+    while (*w->stop_flag == 0) {
+        uint64_t now = monotonic_ns();
+        process_expired_timers(w, now);
+        flush_all_dirty(w, now);
+        update_kernel_timer(w, now);
+
+        int nfds = epoll_wait(w->epoll_fd, events, 8, 25);
+        if (nfds < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (nfds == 0) {
+            continue;
+        }
+
+        now = monotonic_ns();
+        bool do_rx = false;
+        bool do_timer = false;
+        for (int i = 0; i < nfds; i++) {
+            if (events[i].data.fd == w->udp_fd) {
+                do_rx = true;
+            } else if (events[i].data.fd == w->timer_fd) {
+                do_timer = true;
+            }
+        }
+
+        if (do_rx) {
+            drain_rx_socket(w, now);
+        }
+        if (do_timer) {
+            uint64_t expirations = 0u;
+            (void)read(w->timer_fd, &expirations, sizeof(expirations));
+            w->armed_expiry_ns = UINT64_MAX;
+            process_expired_timers(w, now);
+            flush_all_dirty(w, now);
+        }
+    }
+
+    (void)sink_flush_all(&w->sinks);
+    sink_writer_close(&w->sinks);
+
+    for (uint32_t i = 0u; i < w->max_conns; i++) {
+        if (w->conns[i].state != TR_CONN_FREE) {
+            destroy_conn_slot(w, &w->conns[i]);
+        }
+    }
+
+    if (w->ssl_ctx != NULL) {
+        wolfSSL_CTX_free(w->ssl_ctx);
+        w->ssl_ctx = NULL;
+    }
+    if (w->timer_fd >= 0) {
+        (void)close(w->timer_fd);
+        w->timer_fd = -1;
+    }
+    if (w->epoll_fd >= 0) {
+        (void)close(w->epoll_fd);
+        w->epoll_fd = -1;
+    }
+    if (w->udp_fd >= 0) {
+        (void)close(w->udp_fd);
+        w->udp_fd = -1;
+    }
+
+    return NULL;
+}
+
+static uint32_t collect_affinity_cpus(uint32_t *cpu_ids, uint32_t max_cpus)
+{
+    uint32_t count = 0u;
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        for (size_t cpu = 0u; cpu < (size_t)CPU_SETSIZE && count < max_cpus; cpu++) {
+            if (CPU_ISSET(cpu, &set)) {
+                cpu_ids[count] = (uint32_t)cpu;
+                count++;
+            }
+        }
+    }
+#else
+    (void)max_cpus;
+#endif
+    if (count == 0u) {
+        cpu_ids[0] = 0u;
+        count = 1u;
+    }
+    return count;
+}
+
+static void cleanup_workers_before_run(tr_worker_t *workers, uint32_t count)
+{
+    for (uint32_t i = 0u; i < count; i++) {
+        tr_worker_t *w = &workers[i];
+        sink_writer_close(&w->sinks);
+        if (w->ssl_ctx != NULL) {
+            wolfSSL_CTX_free(w->ssl_ctx);
+            w->ssl_ctx = NULL;
+        }
+        if (w->timer_fd >= 0) {
+            (void)close(w->timer_fd);
+            w->timer_fd = -1;
+        }
+        if (w->epoll_fd >= 0) {
+            (void)close(w->epoll_fd);
+            w->epoll_fd = -1;
+        }
+        if (w->udp_fd >= 0) {
+            (void)close(w->udp_fd);
+            w->udp_fd = -1;
+        }
+    }
+}
+
+int transport_run(const transport_deps_t *deps)
+{
+    if (deps == NULL || deps->cfg == NULL || deps->manifest == NULL ||
+        deps->store == NULL || deps->stop_flag == NULL) {
+        return -1;
+    }
+
+    const server_config_t *cfg = deps->cfg;
+    uint32_t worker_count = cfg->worker_count;
+    if (worker_count == 0u || worker_count > TR_MAX_WORKERS) {
+        return -1;
+    }
+
+    if (wolfSSL_Init() != WOLFSSL_SUCCESS) {
+        (void)fprintf(stderr, "transport: wolfSSL_Init failed\n");
+        return -1;
+    }
+
+    uint32_t cpu_ids[TR_MAX_WORKERS];
+    uint32_t cpu_count = collect_affinity_cpus(cpu_ids, TR_MAX_WORKERS);
+
+    tr_worker_t *workers = (tr_worker_t *)alloc_aligned(
+        (size_t)worker_count * sizeof(tr_worker_t), 64u);
+    pthread_t *threads = (pthread_t *)alloc_aligned(
+        (size_t)worker_count * sizeof(pthread_t), 64u);
+    if (workers == NULL || threads == NULL) {
+        (void)fprintf(stderr, "transport: failed to allocate worker descriptors\n");
+        (void)wolfSSL_Cleanup();
+        return -1;
+    }
+    (void)memset(workers, 0, (size_t)worker_count * sizeof(tr_worker_t));
+
+    size_t cap = alloc_capacity_bytes();
+    size_t used = alloc_used_bytes();
+    size_t avail = (cap > used) ? (cap - used) : 0u;
+    size_t budget_per_worker = avail / (size_t)worker_count;
+
+    for (uint32_t i = 0u; i < worker_count; i++) {
+        tr_worker_t *w = &workers[i];
+        w->worker_id = i;
+        w->cpu_id = cpu_ids[i % cpu_count];
+        w->cfg = cfg;
+        w->manifest = deps->manifest;
+        w->store = deps->store;
+        w->stop_flag = deps->stop_flag;
+        w->udp_fd = -1;
+        w->epoll_fd = -1;
+        w->timer_fd = -1;
+
+        uint8_t seed_bytes[16];
+        if (fill_secure_random(seed_bytes, sizeof(seed_bytes)) != 0 ||
+            fill_secure_random(w->static_secret, sizeof(w->static_secret)) != 0) {
+            cleanup_workers_before_run(workers, i + 1u);
+            (void)wolfSSL_Cleanup();
+            return -1;
+        }
+        (void)memcpy(&w->rng_state, seed_bytes, sizeof(w->rng_state));
+        if (w->rng_state == 0u) {
+            w->rng_state = (uint64_t)i + 0x9e3779b97f4a7c15ULL;
+        }
+        w->scid_xor = (uint16_t)(((uint32_t)seed_bytes[8] | ((uint32_t)seed_bytes[9] << 8)) ^
+                                 (i * 0x9e37u));
+
+        w->ssl_ctx = create_ssl_ctx(cfg);
+        if (w->ssl_ctx == NULL) {
+            cleanup_workers_before_run(workers, i + 1u);
+            (void)wolfSSL_Cleanup();
+            return -1;
+        }
+
+        w->udp_fd = create_udp_socket(cfg->port, &w->local_addr);
+        w->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+        w->timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (w->udp_fd < 0 || w->epoll_fd < 0 || w->timer_fd < 0) {
+            cleanup_workers_before_run(workers, i + 1u);
+            (void)wolfSSL_Cleanup();
+            return -1;
+        }
+
+        struct epoll_event ev;
+        (void)memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN;
+        ev.data.fd = w->udp_fd;
+        if (epoll_ctl(w->epoll_fd, EPOLL_CTL_ADD, w->udp_fd, &ev) != 0) {
+            cleanup_workers_before_run(workers, i + 1u);
+            (void)wolfSSL_Cleanup();
+            return -1;
+        }
+
+        ev.events = EPOLLIN;
+        ev.data.fd = w->timer_fd;
+        if (epoll_ctl(w->epoll_fd, EPOLL_CTL_ADD, w->timer_fd, &ev) != 0) {
+            cleanup_workers_before_run(workers, i + 1u);
+            (void)wolfSSL_Cleanup();
+            return -1;
+        }
+
+        if (init_worker_pools(w, budget_per_worker) != 0) {
+            (void)fprintf(stderr, "transport: failed to init worker %u pools\n",
+                          (unsigned int)i);
+            cleanup_workers_before_run(workers, i + 1u);
+            (void)wolfSSL_Cleanup();
+            return -1;
+        }
+    }
+
+    (void)fprintf(stderr,
+                  "transport: listening udp 0.0.0.0:%u workers=%u arena_used_mib=%zu/%zu\n",
+                  (unsigned int)cfg->port,
+                  (unsigned int)worker_count,
+                  alloc_used_bytes() / (1024u * 1024u),
+                  alloc_capacity_bytes() / (1024u * 1024u));
+
+    uint32_t spawned = 0u;
+    for (uint32_t i = 0u; i < worker_count; i++) {
+        if (pthread_create(&threads[i], NULL, worker_thread_main, &workers[i]) != 0) {
+            *deps->stop_flag = 1;
+            break;
+        }
+        spawned++;
+    }
+
+    for (uint32_t i = 0u; i < spawned; i++) {
+        (void)pthread_join(threads[i], NULL);
+    }
+
+    if (spawned < worker_count) {
+        cleanup_workers_before_run(workers + spawned, worker_count - spawned);
+    }
+
+    (void)wolfSSL_Cleanup();
+    return (spawned == worker_count) ? 0 : -1;
 }
