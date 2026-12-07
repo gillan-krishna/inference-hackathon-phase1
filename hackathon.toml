@@ -10,4 +10,4 @@ source_dirs = ["src", "include"]
 binary = "build/server"
 
 # Optional for C and C++: preprocessor defines the checker's compile needs.
-defines = []
+defines = ["_GNU_SOURCE"]

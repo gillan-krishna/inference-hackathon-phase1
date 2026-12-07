@@ -1,0 +1,23 @@
+#ifndef INFER_SINK_H
+#define INFER_SINK_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "protocol.h"
+
+#define SINK_FILE_COUNT 4u
+
+typedef struct sink_writer {
+    int fds[SINK_FILE_COUNT];
+    char *batch_bufs[SINK_FILE_COUNT];
+    size_t batch_cap;
+    size_t batch_len[SINK_FILE_COUNT];
+} sink_writer_t;
+
+int sink_writer_init(sink_writer_t *w, const char *sink_dir, size_t batch_cap);
+void sink_writer_close(sink_writer_t *w);
+int sink_append_and_flush(sink_writer_t *w, bytes_view_t request_id_raw,
+                          const sink_match_t *matches, size_t match_count);
+
+#endif /* INFER_SINK_H */

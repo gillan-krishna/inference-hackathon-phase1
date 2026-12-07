@@ -5,3 +5,10 @@ certs/
 *.pyc
 .local/
 kit/sample/corpus-large.*
+.venv/
+build.log
+server-linux-amd64
+server-linux-amd64.sha256
+*.o
+*.a
+*.ci
