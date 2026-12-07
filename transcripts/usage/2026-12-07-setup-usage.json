@@ -1,34 +1,41 @@
 {
   "transcript": "transcripts/2026-12-07-antigravity-main-setup.jsonl",
-  "lines": 153,
+  "lines": 206,
   "totals": {
-    "input_tokens": 974468,
-    "records": 39,
-    "cache_read_tokens": 4157744,
-    "output_tokens": 63440,
-    "cache_write_tokens": 0
+    "records": 57,
+    "input_tokens": 2385124,
+    "cache_read_tokens": 6747281,
+    "cache_write_tokens": 0,
+    "output_tokens": 102714
   },
   "by_model": {
+    "gemini-4-neon-high": {
+      "records": 6,
+      "input_tokens": 71730,
+      "cache_read_tokens": 182816,
+      "cache_write_tokens": 0,
+      "output_tokens": 6401
+    },
     "gemini-4-hydrogen-high": {
-      "input_tokens": 470394,
-      "records": 16,
-      "cache_read_tokens": 2140131,
-      "output_tokens": 18967,
-      "cache_write_tokens": 0
+      "records": 30,
+      "input_tokens": 1176814,
+      "cache_read_tokens": 4495992,
+      "cache_write_tokens": 0,
+      "output_tokens": 33336
     },
     "gemini-4-carbon-high": {
-      "input_tokens": 432344,
-      "records": 17,
+      "records": 19,
+      "input_tokens": 900225,
       "cache_read_tokens": 1834797,
-      "output_tokens": 38072,
-      "cache_write_tokens": 0
+      "cache_write_tokens": 0,
+      "output_tokens": 57602
     },
-    "gemini-4-neon-high": {
-      "input_tokens": 71730,
-      "records": 6,
-      "cache_read_tokens": 182816,
-      "output_tokens": 6401,
-      "cache_write_tokens": 0
+    "gemini-4-neon-medium": {
+      "records": 2,
+      "input_tokens": 236355,
+      "cache_read_tokens": 233676,
+      "cache_write_tokens": 0,
+      "output_tokens": 5375
     }
   }
 }

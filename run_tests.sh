@@ -10,7 +10,9 @@ fail() {
 }
 
 # 1. Required scaffold files must exist.
-for req in hackathon.toml Dockerfile.build Makefile src/alloc.c include/alloc.h src/main.c; do
+for req in hackathon.toml Dockerfile.build Makefile src/alloc.c include/alloc.h src/main.c \
+    tests/hillclimb/Dockerfile.lab tests/hillclimb/run_hillclimb.sh \
+    tests/hillclimb/collect_telemetry.sh tests/hillclimb/analyze_iteration.py; do
     if [ ! -f "$req" ]; then
         fail "missing required file: $req"
     fi
@@ -24,7 +26,7 @@ if ! grep -Eq '^[[:space:]]*FROM[[:space:]]+scratch([[:space:]]|$)' Dockerfile.b
     fail "Dockerfile.build must use a FROM scratch final stage"
 fi
 
-# 3. Ensure no .c, .h, .sh, or Dockerfile.build file contains CRLF (\r).
+# 3. Ensure no .c, .h, .sh, .py, Dockerfile.build, or hillclimb file contains CRLF (\r).
 crlf_fail=0
 while IFS= read -r f; do
     [ -n "$f" ] || continue
@@ -34,8 +36,15 @@ while IFS= read -r f; do
     fi
 done <<EOF
 $(find . \( -path './.git' -o -path './.local' -o -path './build' -o -path './target' -o -path './kit/loadgen/target' \) -prune -o \
-    \( -name '*.c' -o -name '*.h' -o -name '*.sh' -o -name 'Dockerfile.build' \) -type f -print)
+    \( -name '*.c' -o -name '*.h' -o -name '*.sh' -o -name '*.py' -o -name 'Dockerfile.build' -o -name 'Dockerfile.lab' \) -type f -print)
 EOF
+for f in tests/hillclimb/Dockerfile.lab tests/hillclimb/run_hillclimb.sh \
+    tests/hillclimb/collect_telemetry.sh tests/hillclimb/analyze_iteration.py; do
+    if ! tr -d '\r' < "$f" | cmp -s - "$f"; then
+        echo "FAIL: CRLF line ending found in $f" >&2
+        crlf_fail=1
+    fi
+done
 if [ "$crlf_fail" -ne 0 ]; then
     exit 1
 fi

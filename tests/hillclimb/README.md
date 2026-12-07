@@ -1,0 +1,70 @@
+# PC-Safe Hill-Climbing & Multi-Profiler Harness
+
+Automated safety, A/B qualification, and multi-profiler harness for iterating on the C17 HTTP/3 inference router within a personal Windows + WSL 2 / Docker Desktop workstation envelope.
+
+## Quick Usage
+
+```bash
+# 1. Fast iteration loop (default): safety + A/B 1/2/4c vs stock nginx + profiler
+tests/hillclimb/run_hillclimb.sh fast
+
+# 2. Safety & sanitizer gate only (Dockerfile.build + rulecheck + -fanalyzer + ASan/UBSan + conformance)
+tests/hillclimb/run_hillclimb.sh sanitize
+
+# 3. Scaled-physics cold I/O test (1M entities ~1.5 GiB inside 1 GiB cgroup)
+tests/hillclimb/run_hillclimb.sh cold-io
+
+# 4. Full local qualification gate (4 GiB cgroup + slow clients C12 + 60 KiB bodies + SIGKILL C18)
+tests/hillclimb/run_hillclimb.sh full-gate
+
+# 5. Profile-only pass (build server-prof + collect_telemetry.sh at 4 cores)
+tests/hillclimb/run_hillclimb.sh profile-only
+```
+
+### Flags
+
+| Flag | Effect |
+|---|---|
+| `--refresh-baseline` | Re-run stock `starter-baseline-nginx:h3` instead of reusing `results/hillclimb/baseline_cache/<mode>/` |
+| `--skip-profile` | Skip Stage 3 (`build/server-prof` + `collect_telemetry.sh`) |
+| `-h`, `--help` | Print CLI usage |
+
+## Pipeline Stages
+
+1. **Stage 1 (Safety)**: Static release build via `Dockerfile.build` (`--network=none --cpu-quota=400000`), `rulecheck` (`--cpus=2 --memory=1g`), GCC `-fanalyzer` (`make analyze`), ASan/UBSan build (`make sanitize`), and `kit/conformance.py` over loopback inside the server network namespace.
+2. **Stage 2 (Clean A/B Timing)**: Runs `build/server` and cached `starter-baseline-nginx:h3` at 1, 2, and 4 cores (`0`, `0-1`, `0-3`). `loadgen` executes inside `hillclimb-lab:local` pinned to cores `4-7` (`--threads 4`) with `--network container:<srv>`, eliminating Windows NAT / Docker Desktop port-forwarding overhead.
+3. **Stage 3 (Multi-Profiler)**: Builds `build/server-prof` (`-O3 -g -fno-omit-frame-pointer`) and runs `tests/hillclimb/collect_telemetry.sh` inside `hillclimb-lab:local` sharing `--pid=container:<srv> --network=container:<srv>`.
+4. **Stage 4 (Scaled Physics & Gates)**: Mode-specific stress & durability verification (`cold-io` page-cache eviction, `full-gate` slow-client C12, 60 KiB bodies, and mid-load `SIGKILL` + `kit/sinkcheck.py` C18).
+
+## Profiler Signal Table
+
+| Signal | Source Artifact | What It Measures | Diagnostic Flag Trigger |
+|---|---|---|---|
+| CPU Hotspots | `perf_hotspots.txt` | Top 15 symbols via `perf record -e cpu-clock -F 999 -g` | `LOCK_CONTENTION_FUTEX` (mutex/futex >= 5%) |
+| PMU / Scheduler | `perf_stat.txt` | `task-clock`, `context-switches`, `cpu-migrations`, page faults | — |
+| Syscall Rates | `strace_summary.txt` + `strace_loadgen.json` | Exact syscalls/req (`recvmmsg`, `sendmmsg`, `pread64`, `io_uring_enter`, `write`, `writev`, `futex`, `epoll_wait`) | `UNBATCHED_SINK_WRITES`, `UNBATCHED_UDP_IO`, `LOCK_CONTENTION_FUTEX` |
+| Memory & Page Cache | `telemetry_raw/{before,after}_*` | `VmRSS`, cgroup `memory.{current,peak}`, `anon` vs `file`, `pgmajfault` delta, `read_bytes`/req | `PAGE_CACHE_THRASHING` |
+| Worker Balance | `telemetry_raw/{before,after}_threads.txt` | Per-thread `utime + stime` delta across workers | `WORKER_CPU_SKEW` (> 1.35x) |
+| Tail & SLOs | `candidate-{1,2,4}c.json`, `baseline-{1,2,4}c.json` | Ratios vs nginx (`>= 1.20x`), p99 SLOs (`100/75/50 ms`), scaling efficiency | `GATE_BELOW_1_20X`, `HIGH_TAIL_P99` |
+
+> **Note**: If WSL2/container seccomp blocks `perf_event_open`, `collect_telemetry.sh` records `perf_unavailable=1` in `telemetry_raw/profiler_status.txt` and remains non-fatal, preserving `strace`, `/proc`, and cgroup telemetry.
+
+## Why Scaled-Physics `cold-io` Works
+
+The official evaluation uses a 6–8 GiB entity store inside a **4 GiB** memory+page-cache cgroup (`--memory 4g --memory-swap 4g`). Generating and hammering a 7 GiB store on every personal-PC iteration risks exhausting WSL 2 RAM and SSD endurance.
+
+`cold-io` reproduces the exact same physics at ~1/4th full scale:
+- **Store**: `1,000,000` entities (~1.5 GiB `entities.store`)
+- **Cgroup cap**: `--memory 1g --memory-swap 1g` (`SERVER_MEM_MB=256`)
+
+Because the 1.5 GiB entity store exceeds the 1 GiB cgroup limit (after ~256 MiB server arena/buffers), the kernel is forced to continuously evict clean file pages and issue real `pread64` / major page faults under Zipfian hot/cold entity traffic—exposing `PAGE_CACHE_THRASHING` and synchronous read stalls in 10 seconds on a personal laptop.
+
+## Consuming `report.json` / `report.md` in `hillclimb-profiler`
+
+Each iteration writes `results/hillclimb/runs/<run-id>-<mode>/report.json` and `report.md`, appends a summary line to `results/hillclimb/history.jsonl`, and updates `results/hillclimb/best-<mode>.json` when all safety/conformance gates pass and `scores.phase1_composite` beats the previous best:
+
+- **`verdict`**: `KEEP (New Best)` | `KEEP (Gate Progress)` | `REVERT (Regression)` | `REJECT (Safety/Gate Failure)`
+- **`gates`**: boolean (or `null` if skipped) status for `rulecheck_pass`, `fanalyzer_pass`, `asan_pass`, `conformance_must_pass`, `error_rate_pass`, `legacy_pass`, `slow_pass`, `sigkill_pass`, `nginx_20pct_gate`
+- **`diagnostic_flags`**: machine-readable bottleneck tags (`GATE_BELOW_1_20X`, `UNBATCHED_SINK_WRITES`, `UNBATCHED_UDP_IO`, `LOCK_CONTENTION_FUTEX`, `WORKER_CPU_SKEW`, `PAGE_CACHE_THRASHING`, `HIGH_TAIL_P99`)
+- **`scores`**: `phase1_composite`, `phase2_estimate`, `scaling_2c`, `scaling_4c`, and per-core ratios
+- **`hotspots` / `syscalls` / `telemetry`**: direct empirical inputs for deciding the next single-variable optimization hypothesis
