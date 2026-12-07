@@ -62,10 +62,40 @@ static inline unsigned char ascii_lower(unsigned char c)
 static inline void skip_json_ws(const char *buf, size_t len, size_t *pos)
 {
     size_t i = *pos;
-    while (i < len && is_json_ws((unsigned char)buf[i])) {
-        i++;
+    if (__builtin_expect(i < len && (unsigned char)buf[i] <= (unsigned char)' ', 0)) {
+        while (i < len && is_json_ws((unsigned char)buf[i])) {
+            i++;
+        }
+        *pos = i;
     }
-    *pos = i;
+}
+
+static inline uint32_t sink_feature_fp(const char *data, size_t len)
+{
+    uint32_t b0 = (uint32_t)(unsigned char)data[0];
+    uint32_t bm = (uint32_t)(unsigned char)data[len >> 1u];
+    uint32_t b1 = (uint32_t)(unsigned char)data[len - 1u];
+    uint32_t b2 = (len >= 2u) ? (uint32_t)(unsigned char)data[len - 2u] : 0u;
+    uint32_t b3 = (len >= 3u) ? (uint32_t)(unsigned char)data[len - 3u] : 0u;
+    uint32_t h = (b0 | (bm << 8u) | (b2 << 16u) | (b1 << 24u)) ^ ((uint32_t)len * 2654435761u) ^ (b3 * 2246822519u);
+    h ^= h >> 16u;
+    h *= 2246822519u;
+    h ^= h >> 13u;
+    return h;
+}
+
+static inline bool sink_bloom_test(const manifest_t *m, const char *data, size_t len)
+{
+    if (len == 0u) {
+        return m->sink_has_empty != 0u;
+    }
+    uint32_t h = sink_feature_fp(data, len);
+    uint32_t w1 = (h >> 26u) & 63u;
+    uint32_t b1 = (h >> 20u) & 63u;
+    uint32_t w2 = (h >> 14u) & 63u;
+    uint32_t b2 = (h >> 8u) & 63u;
+    return (((m->sink_bloom[w1] >> b1) & 1u) != 0u) &&
+           (((m->sink_bloom[w2] >> b2) & 1u) != 0u);
 }
 
 static inline int hex_digit_val(unsigned char c)
@@ -126,20 +156,16 @@ static uint64_t hash_route(bytes_view_t fam, bytes_view_t ver)
     return h;
 }
 
-static bool scan_json_string(const char *buf,
-                             size_t len,
-                             size_t *pos,
-                             bytes_view_t *raw_out,
-                             size_t *decoded_len_out,
-                             bool *has_escapes_out)
+static __attribute__((noinline)) bool scan_json_string_slow(const char *buf,
+                                                            size_t len,
+                                                            size_t *pos,
+                                                            size_t start,
+                                                            size_t i,
+                                                            size_t dec_len,
+                                                            bytes_view_t *raw_out,
+                                                            size_t *decoded_len_out,
+                                                            bool *has_escapes_out)
 {
-    size_t i = *pos;
-    if (i >= len || buf[i] != '"') {
-        return false;
-    }
-    i++;
-    size_t start = i;
-    size_t dec_len = 0u;
     bool has_esc = false;
 
     while (i < len) {
@@ -147,26 +173,6 @@ static bool scan_json_string(const char *buf,
         if (c >= 0x20u && c < 0x80u && c != (unsigned char)'"' && c != (unsigned char)'\\') {
             size_t run_start = i;
             i++;
-#if defined(__SSE2__)
-            const __m128i v_ctrl = _mm_set1_epi8(0x20);
-            const __m128i v_quote = _mm_set1_epi8('"');
-            const __m128i v_bs = _mm_set1_epi8('\\');
-            while (i + 16u <= len) {
-                __m128i chunk;
-                (void)memcpy(&chunk, buf + i, 16u);
-                /* Signed < 0x20 catches both [0x00..0x1F] and [0x80..0xFF] in one op. */
-                __m128i bad = _mm_or_si128(
-                    _mm_cmplt_epi8(chunk, v_ctrl),
-                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote),
-                                 _mm_cmpeq_epi8(chunk, v_bs)));
-                unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
-                if (mask != 0u) {
-                    i += (size_t)__builtin_ctz(mask);
-                    break;
-                }
-                i += 16u;
-            }
-#endif
             while (i < len) {
                 unsigned char nc = (unsigned char)buf[i];
                 if (nc < 0x20u || nc >= 0x80u || nc == (unsigned char)'"' || nc == (unsigned char)'\\') {
@@ -295,6 +301,70 @@ static bool scan_json_string(const char *buf,
         }
     }
 
+    return false;
+}
+
+static inline bool scan_json_string(const char *buf,
+                                    size_t len,
+                                    size_t *pos,
+                                    bytes_view_t *raw_out,
+                                    size_t *decoded_len_out,
+                                    bool *has_escapes_out)
+{
+    size_t i = *pos;
+    if (__builtin_expect(i >= len || buf[i] != '"', 0)) {
+        return false;
+    }
+    i++;
+    size_t start = i;
+
+#if defined(__SSE2__)
+    const __m128i v_ctrl = _mm_set1_epi8(0x20);
+    const __m128i v_quote = _mm_set1_epi8('"');
+    const __m128i v_bs = _mm_set1_epi8('\\');
+    while (i + 16u <= len) {
+        __m128i chunk;
+        (void)memcpy(&chunk, buf + i, 16u);
+        __m128i bad = _mm_or_si128(
+            _mm_cmplt_epi8(chunk, v_ctrl),
+            _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote),
+                         _mm_cmpeq_epi8(chunk, v_bs)));
+        unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
+        if (mask != 0u) {
+            i += (size_t)__builtin_ctz(mask);
+            if (__builtin_expect(buf[i] == '"', 1)) {
+                size_t slen = i - start;
+                raw_out->data = buf + start;
+                raw_out->len = slen;
+                *decoded_len_out = slen;
+                *has_escapes_out = false;
+                *pos = i + 1u;
+                return true;
+            }
+            return scan_json_string_slow(buf, len, pos, start, i, i - start,
+                                         raw_out, decoded_len_out, has_escapes_out);
+        }
+        i += 16u;
+    }
+#endif
+
+    while (i < len) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c == (unsigned char)'"') {
+            size_t slen = i - start;
+            raw_out->data = buf + start;
+            raw_out->len = slen;
+            *decoded_len_out = slen;
+            *has_escapes_out = false;
+            *pos = i + 1u;
+            return true;
+        }
+        if (__builtin_expect(c < 0x20u || c >= 0x80u || c == (unsigned char)'\\', 0)) {
+            return scan_json_string_slow(buf, len, pos, start, i, i - start,
+                                         raw_out, decoded_len_out, has_escapes_out);
+        }
+        i++;
+    }
     return false;
 }
 
@@ -630,16 +700,20 @@ static bool scan_and_eval_json_number(const char *buf,
 
     if (buf[i] == '0') {
         i++;
-        if (i < len && buf[i] >= '0' && buf[i] <= '9') {
+        if (i < len && (unsigned int)((unsigned char)buf[i] - (unsigned char)'0') <= 9u) {
             return false;
         }
-    } else if (buf[i] >= '1' && buf[i] <= '9') {
+    } else if ((unsigned int)((unsigned char)buf[i] - (unsigned char)'1') <= 8u) {
         sig = (uint64_t)(unsigned char)(buf[i] - '0');
         sig_digits = 1;
         i++;
-        while (i < len && buf[i] >= '0' && buf[i] <= '9') {
+        while (i < len) {
+            unsigned int d = (unsigned int)((unsigned char)buf[i] - (unsigned char)'0');
+            if (d > 9u) {
+                break;
+            }
             if (sig_digits < 15) {
-                sig = sig * 10u + (uint64_t)(unsigned char)(buf[i] - '0');
+                sig = sig * 10u + (uint64_t)d;
                 sig_digits++;
             } else {
                 overflow_sig = true;
@@ -653,11 +727,14 @@ static bool scan_and_eval_json_number(const char *buf,
     int frac_digits = 0;
     if (i < len && buf[i] == '.') {
         i++;
-        if (i >= len || buf[i] < '0' || buf[i] > '9') {
+        if (i >= len || (unsigned int)((unsigned char)buf[i] - (unsigned char)'0') > 9u) {
             return false;
         }
-        while (i < len && buf[i] >= '0' && buf[i] <= '9') {
-            unsigned char d = (unsigned char)(buf[i] - '0');
+        while (i < len) {
+            unsigned int d = (unsigned int)((unsigned char)buf[i] - (unsigned char)'0');
+            if (d > 9u) {
+                break;
+            }
             if (sig_digits == 0) {
                 if (d != 0u) {
                     sig = (uint64_t)d;
@@ -939,10 +1016,8 @@ static void manifest_reset_sinks(manifest_t *m)
 {
     m->sink_count = 0u;
     m->has_sinks = 0u;
-    m->sink_len_mask = 0u;
     m->sink_has_empty = 0u;
-    (void)memset(m->sink_first_byte, 0, sizeof(m->sink_first_byte));
-    (void)memset(m->sink_last_byte, 0, sizeof(m->sink_last_byte));
+    (void)memset(m->sink_bloom, 0, sizeof(m->sink_bloom));
     for (size_t i = 0u; i < MANIFEST_HASH_BUCKETS; i++) {
         m->sink_buckets[i] = -1;
     }
@@ -1281,11 +1356,9 @@ static bool parse_manifest_sinks(const char *buf,
         if (feat_v.len == 0u) {
             out->sink_has_empty = 1u;
         } else {
-            unsigned char b0 = (unsigned char)feat_v.data[0];
-            unsigned char bl = (unsigned char)feat_v.data[feat_v.len - 1u];
-            out->sink_len_mask |= (UINT64_C(1) << (feat_v.len & 63u));
-            out->sink_first_byte[b0 >> 3u] |= (uint8_t)(1u << (b0 & 7u));
-            out->sink_last_byte[bl >> 3u] |= (uint8_t)(1u << (bl & 7u));
+            uint32_t fp = sink_feature_fp(feat_v.data, feat_v.len);
+            out->sink_bloom[(fp >> 26u) & 63u] |= (UINT64_C(1) << ((fp >> 20u) & 63u));
+            out->sink_bloom[(fp >> 14u) & 63u] |= (UINT64_C(1) << ((fp >> 8u) & 63u));
         }
         out->has_sinks = 1u;
 
@@ -1605,18 +1678,8 @@ static void match_sink_rules(const manifest_t *manifest,
         }
         fname = dec_buf;
         flen = out_len;
-        if (flen == 0u) {
-            if (manifest->sink_has_empty == 0u) {
-                return;
-            }
-        } else {
-            unsigned char b0 = (unsigned char)fname[0];
-            unsigned char bl = (unsigned char)fname[flen - 1u];
-            if ((manifest->sink_len_mask & (UINT64_C(1) << (flen & 63u))) == 0u ||
-                (manifest->sink_first_byte[b0 >> 3u] & (uint8_t)(1u << (b0 & 7u))) == 0u ||
-                (manifest->sink_last_byte[bl >> 3u] & (uint8_t)(1u << (bl & 7u))) == 0u) {
-                return;
-            }
+        if (!sink_bloom_test(manifest, fname, flen)) {
+            return;
         }
     }
 
@@ -1740,24 +1803,11 @@ static bool parse_infer_features(const char *buf,
                 *features_val_err = true;
             } else {
                 stub_sum += val;
-                if (check_sinks) {
-                    bool maybe_match = fkey_has_esc;
-                    if (!maybe_match) {
-                        if (fkey_raw.len == 0u) {
-                            maybe_match = (manifest->sink_has_empty != 0u);
-                        } else {
-                            unsigned char b0 = (unsigned char)fkey_raw.data[0];
-                            unsigned char bl = (unsigned char)fkey_raw.data[fkey_raw.len - 1u];
-                            maybe_match =
-                                ((manifest->sink_len_mask & (UINT64_C(1) << (fkey_raw.len & 63u))) != 0u) &&
-                                ((manifest->sink_first_byte[b0 >> 3u] & (uint8_t)(1u << (b0 & 7u))) != 0u) &&
-                                ((manifest->sink_last_byte[bl >> 3u] & (uint8_t)(1u << (bl & 7u))) != 0u);
-                        }
-                    }
-                    if (maybe_match) {
-                        match_sink_rules(manifest, fkey_raw, fkey_dec_len, fkey_has_esc,
-                                         val, num_raw, out, rule_slot, matched_mask);
-                    }
+                if (check_sinks &&
+                    (__builtin_expect(fkey_has_esc, 0) ||
+                     __builtin_expect(sink_bloom_test(manifest, fkey_raw.data, fkey_raw.len), 0))) {
+                    match_sink_rules(manifest, fkey_raw, fkey_dec_len, fkey_has_esc,
+                                     val, num_raw, out, rule_slot, matched_mask);
                 }
             }
         } else if (vc == 'n') {

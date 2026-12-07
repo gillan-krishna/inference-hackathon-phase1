@@ -15,6 +15,7 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 | `S3` | `S3-udp-skew-batch` | `8a2f9b2` | `fast` | 7,593.2 | 12,024.2 | 13,759.0 | 21,427.6 | 66,892.8 | 8.96 | 15.36 | 41.59x | PASS |
 | `S4` | `S4-sink-store-io` | `a348377` | `fast` | 14,408.8 | 19,015.7 | 20,116.9 | 34,955.7 | 156,625.6 | 6.27 | 9.09 | 76.47x | PASS |
 | `S5` | `S5-proto-infer-simd` | `f607078` | `fast` | 17,871.9 | 22,467.3 | 21,397.3 | 38,055.3 | 203,780.8 | 5.89 | 8.83 | 89.26x | PASS |
+| `S6` | `S6-pgo-lto-polish` | `c47611b` | `fast` | 18,455.3 | 22,153.2 | 18,877.2 | 36,605.9 | 218,883.2 | 6.66 | 9.86 | 86.73x | PASS |
 
 ---
 
@@ -28,6 +29,7 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 | `S3` | +22.7% (better) | -60.5% (better) | 0.3273 | 0.0000 | 0.1235 | 0.0542 | 0 | 1.1x | 49.01 |
 | `S4` | +46.2% (better) | -40.8% (better) | 0.2810 | 0.0000 | 0.1271 | 0.0000 | 0 | 1.0x | 22.89 |
 | `S5` | +6.4% (better) | -2.9% (better) | 0.2801 | 0.0000 | 0.1273 | 0.0000 | 0 | 1.1x | 23.41 |
+| `S6` | -11.8% (worse) | +11.7% (worse) | 0.3530 | 0.0000 | 0.1232 | 0.0000 | 0 | 1.4x | 23.21 |
 
 ---
 
@@ -37,44 +39,44 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 ```mermaid
 xychart-beta
     title "Fast-Mode Throughput by Stage (RPS)"
-    x-axis ["S0-nginx", "S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd"]
+    x-axis ["S0-nginx", "S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish"]
     y-axis "Throughput RPS" 0 --> 30000
-    bar [516.4, 12765.0, 11213.5, 13759.0, 20116.9, 21397.3]
-    line [327.8, 7874.5, 6777.1, 12024.2, 19015.7, 22467.3]
-    line [195.9, 4507.1, 4144.0, 7593.2, 14408.8, 17871.9]
+    bar [516.4, 12765.0, 11213.5, 13759.0, 20116.9, 21397.3, 18877.2]
+    line [327.8, 7874.5, 6777.1, 12024.2, 19015.7, 22467.3, 22153.2]
+    line [195.9, 4507.1, 4144.0, 7593.2, 14408.8, 17871.9, 18455.3]
 ```
 
 ### Graph 2: Clean Zero-Slow 4-Core RPS vs. 8-Core Projection (C17 Stages)
 ```mermaid
 xychart-beta
     title "Clean 4c RPS vs. 8-Core Projected RPS"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd"]
-    y-axis "Throughput RPS" 0 --> 235000
-    bar [33740.8, 32826.4, 66892.8, 156625.6, 203780.8]
-    line [14936.3, 14182.8, 21427.6, 34955.7, 38055.3]
-    line [8435.2, 7863.3, 14703.2, 27270.3, 32463.5]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish"]
+    y-axis "Throughput RPS" 0 --> 255000
+    bar [33740.8, 32826.4, 66892.8, 156625.6, 203780.8, 218883.2]
+    line [14936.3, 14182.8, 21427.6, 34955.7, 38055.3, 36605.9]
+    line [8435.2, 7863.3, 14703.2, 27270.3, 32463.5, 33052.0]
 ```
 
 ### Graph 3: 4-Core Latency Reduction (`p50` & `p99` ms, C17 Stages)
 ```mermaid
 xychart-beta
     title "4-Core Tail & Median Latency by Stage (ms)"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd"]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish"]
     y-axis "Latency ms" 0 --> 70
-    bar [25.09, 38.91, 15.36, 9.09, 8.83]
-    line [8.96, 8.58, 8.96, 6.27, 5.89]
+    bar [25.09, 38.91, 15.36, 9.09, 8.83, 9.86]
+    line [8.96, 8.58, 8.96, 6.27, 5.89, 6.66]
 ```
 
 ### Graph 4: 4-Core Syscall Efficiency (`total`, `rng`, `write`, `pread64` per req)
 ```mermaid
 xychart-beta
     title "Syscalls per Request by Stage"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd"]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish"]
     y-axis "Syscalls per Request" 0 --> 1.2
-    bar [0.9847, 0.4007, 0.3273, 0.281, 0.2801]
-    line [0.4512, 0.0, 0.0, 0.0, 0.0]
-    line [0.2034, 0.182, 0.1235, 0.1271, 0.1273]
-    line [0.0537, 0.0521, 0.0542, 0.0, 0.0]
+    bar [0.9847, 0.4007, 0.3273, 0.281, 0.2801, 0.353]
+    line [0.4512, 0.0, 0.0, 0.0, 0.0, 0.0]
+    line [0.2034, 0.182, 0.1235, 0.1271, 0.1273, 0.1232]
+    line [0.0537, 0.0521, 0.0542, 0.0, 0.0, 0.0]
 ```
 
 ---
@@ -118,3 +120,10 @@ xychart-beta
 - **What Was Modified:** SSE2 16-byte scan_json_string; single-pass fused scan_and_eval_json_number with Clinger exact IEEE-754 fast path; 2-cycle (len, first_byte, last_byte) sink-rule quick-reject filter + 128-bit matched_mask; moved jstack[32776] to noinline slow path; portable -Wpedantic-clean Grisu2 exact round-trip double formatter + snprintf fallback (1M-double fuzz verified 0 mismatches). (Tmpfs-sink 256-conn sweep: 1c=39199.3 RPS p50=6.46ms p99=8.45ms, 2c=83168.2 RPS p50=3.30ms p99=5.06ms [~332.7k proj @ 8c])
 - **Files Touched:** `src/protocol.c,include/protocol.h`
 - **Achieved Snapshot:** 4c fast `21,397.3` RPS (`p50=5.89 ms`, `p99=8.83 ms`), clean 4c `38,055.3` RPS, 8c proj `203,780.8` RPS, skew `1.1x`
+
+### `S6` — Stage 6: 4096-bit Sink Bloom Filter, Inline SSE2 String Scan, LTO, and Atomic Per-Sink Mutex
+- **Run ID:** `20261207T194335Z-1995-fast` (`mode=fast`, `sha=c47611b`)
+- **Binary Size:** `6,192,416` bytes (`5.91 MiB`)
+- **What Was Modified:** Replaced 3-way sink pre-filter (~50% FP) with 2-probe 4096-bit (512 B) L1-hot sink_bloom (<0.3% FP); split scan_json_string into inline SSE2 ASCII fast path + noinline slow path eliminating ~76M calls; 1-compare compact-JSON skip_json_ws and unsigned digit loop; enabled -flto=auto in Makefile release target; added 64B-aligned per-sink pthread_mutex_t in src/sink.c fixing C18 SIGKILL concurrency on 9p/virtiofs/gVisor gofer mounts (0/41,022 errors). Clean tmpfs /sinks: 1c=42,538 RPS (+8.5%), 2c=91,848 RPS (+10.4%, p50=2.94ms, p99=4.74ms, ~367.4k proj @ 8c), 4c=56,874 RPS (2-CPU loadgen-capped). Full-gate (200k entities, C12+C18+60KiB): 9/9 PASS (run 20261207T191422Z-1179-full-gate). Cold-io (1M entities/1.63GB in 1GiB cgroup): ALL PASS, cgroup_peak=40.44MiB, pread64=0.0306/req (run 20261207T192459Z-1575-cold-io).
+- **Files Touched:** `include/protocol.h,src/protocol.c,src/sink.c,Makefile`
+- **Achieved Snapshot:** 4c fast `18,877.2` RPS (`p50=6.66 ms`, `p99=9.86 ms`), clean 4c `36,605.9` RPS, 8c proj `218,883.2` RPS, skew `1.4x`

@@ -1,0 +1,37 @@
+srv_pid=1
+comm=server-prof
+cmdline=/work/build/server-prof 
+exe=/work/build/server-prof
+nm_target=/work/build/server-prof
+nm_symbol_count=10409
+--- nm head ---
+                 w _ITM_deregisterTMCloneTable
+                 w _ITM_registerTMCloneTable
+                 U __assert_fail@GLIBC_2.2.5
+                 U __ctype_b_loc@GLIBC_2.3
+                 U __ctype_tolower_loc@GLIBC_2.3
+                 U __cxa_atexit@GLIBC_2.2.5
+                 w __cxa_finalize@GLIBC_2.2.5
+                 U __errno_location@GLIBC_2.2.5
+                 w __gmon_start__
+                 U __libc_start_main@GLIBC_2.34
+                 U __tls_get_addr@GLIBC_2.3
+                 U abort@GLIBC_2.2.5
+                 U accept4@GLIBC_2.10
+                 U accept@GLIBC_2.2.5
+                 U bind@GLIBC_2.2.5
+                 U calloc@GLIBC_2.2.5
+                 U clock_gettime@GLIBC_2.17
+                 U close@GLIBC_2.2.5
+                 U closedir@GLIBC_2.2.5
+                 U connect@GLIBC_2.2.5
+                 U epoll_create1@GLIBC_2.9
+                 U epoll_ctl@GLIBC_2.3.2
+                 U epoll_wait@GLIBC_2.3.2
+                 U exit@GLIBC_2.2.5
+                 U explicit_bzero@GLIBC_2.25
+                 U fchmod@GLIBC_2.2.5
+                 U fclose@GLIBC_2.2.5
+                 U fcntl@GLIBC_2.2.5
+                 U fdopen@GLIBC_2.2.5
+                 U fflush@GLIBC_2.2.5

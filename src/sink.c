@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -14,6 +15,17 @@
 
 #define SINK_DEFAULT_BATCH_CAP ((size_t)262144u)
 #define SINK_DIRECT_STACK_CAP ((size_t)8192u)
+
+typedef struct {
+    _Alignas(64) pthread_mutex_t mu;
+} sink_file_lock_t;
+
+static sink_file_lock_t g_sink_locks[SINK_FILE_COUNT] = {
+    { PTHREAD_MUTEX_INITIALIZER },
+    { PTHREAD_MUTEX_INITIALIZER },
+    { PTHREAD_MUTEX_INITIALIZER },
+    { PTHREAD_MUTEX_INITIALIZER },
+};
 
 static int write_all_fd(int fd, const char *buf, size_t len) {
     size_t off = 0u;
@@ -88,30 +100,36 @@ static size_t format_line_into(char *dst,
     return pos;
 }
 
-static int write_oversized_line_pieces(int fd,
+static int write_all_fd_locked(size_t sink_idx, int fd, const char *buf, size_t len) {
+    (void)pthread_mutex_lock(&g_sink_locks[sink_idx].mu);
+    int rc = write_all_fd(fd, buf, len);
+    (void)pthread_mutex_unlock(&g_sink_locks[sink_idx].mu);
+    return rc;
+}
+
+static int write_oversized_line_pieces(size_t sink_idx,
+                                       int fd,
                                        bytes_view_t req_id,
                                        const char *rule_buf,
                                        size_t rule_len,
                                        bytes_view_t raw_val) {
+    int rc = 0;
+    (void)pthread_mutex_lock(&g_sink_locks[sink_idx].mu);
     if (req_id.len > 0u && write_all_fd(fd, req_id.data, req_id.len) != 0) {
-        return -1;
+        rc = -1;
+    } else if (write_all_fd(fd, "\t", (size_t)1u) != 0) {
+        rc = -1;
+    } else if (write_all_fd(fd, rule_buf, rule_len) != 0) {
+        rc = -1;
+    } else if (write_all_fd(fd, "\t", (size_t)1u) != 0) {
+        rc = -1;
+    } else if (raw_val.len > 0u && write_all_fd(fd, raw_val.data, raw_val.len) != 0) {
+        rc = -1;
+    } else if (write_all_fd(fd, "\n", (size_t)1u) != 0) {
+        rc = -1;
     }
-    if (write_all_fd(fd, "\t", (size_t)1u) != 0) {
-        return -1;
-    }
-    if (write_all_fd(fd, rule_buf, rule_len) != 0) {
-        return -1;
-    }
-    if (write_all_fd(fd, "\t", (size_t)1u) != 0) {
-        return -1;
-    }
-    if (raw_val.len > 0u && write_all_fd(fd, raw_val.data, raw_val.len) != 0) {
-        return -1;
-    }
-    if (write_all_fd(fd, "\n", (size_t)1u) != 0) {
-        return -1;
-    }
-    return 0;
+    (void)pthread_mutex_unlock(&g_sink_locks[sink_idx].mu);
+    return rc;
 }
 
 int sink_writer_init(sink_writer_t *w, const char *sink_dir, size_t batch_cap) {
@@ -212,7 +230,7 @@ int sink_stage_matches(sink_writer_t *w,
 
         if (w->batch_len[s] > w->batch_cap || line_len > w->batch_cap - w->batch_len[s]) {
             if (w->batch_len[s] > 0u) {
-                if (write_all_fd(w->fds[s], w->batch_bufs[s], w->batch_len[s]) != 0) {
+                if (write_all_fd_locked((size_t)s, w->fds[s], w->batch_bufs[s], w->batch_len[s]) != 0) {
                     return -1;
                 }
                 w->batch_len[s] = 0u;
@@ -228,11 +246,12 @@ int sink_stage_matches(sink_writer_t *w,
                                                   rule_buf,
                                                   rule_len,
                                                   matches[i].raw_value);
-                if (write_all_fd(w->fds[s], line_buf, written) != 0) {
+                if (write_all_fd_locked((size_t)s, w->fds[s], line_buf, written) != 0) {
                     return -1;
                 }
             } else {
-                if (write_oversized_line_pieces(w->fds[s],
+                if (write_oversized_line_pieces((size_t)s,
+                                                w->fds[s],
                                                 request_id_raw,
                                                 rule_buf,
                                                 rule_len,
@@ -274,7 +293,7 @@ int sink_flush_all(sink_writer_t *w) {
                 rc = -1;
                 continue;
             }
-            if (write_all_fd(w->fds[k], w->batch_bufs[k], w->batch_len[k]) != 0) {
+            if (write_all_fd_locked(k, w->fds[k], w->batch_bufs[k], w->batch_len[k]) != 0) {
                 rc = -1;
                 continue;
             }
