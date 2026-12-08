@@ -53,7 +53,7 @@ typedef struct manifest {
     uint64_t route_hashes[MANIFEST_MAX_MODELS];
     int16_t sink_buckets[MANIFEST_HASH_BUCKETS];
     int16_t sink_next[MANIFEST_MAX_SINKS];
-    uint64_t sink_hashes[MANIFEST_MAX_SINKS];
+    uint32_t sink_fps[MANIFEST_MAX_SINKS];
     uint64_t sink_bloom[64];
     uint8_t sink_has_empty;
     uint8_t has_sinks;

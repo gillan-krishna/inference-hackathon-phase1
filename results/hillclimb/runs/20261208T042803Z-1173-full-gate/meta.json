@@ -1,0 +1,14 @@
+{
+  "run_id": "20261208T042803Z-1173",
+  "mode": "full-gate",
+  "git_sha": "93fa89d",
+  "git_dirty": true,
+  "entities": 200000,
+  "server_memory": "4g",
+  "server_mem_mb": 512,
+  "duration_s": 15,
+  "warmup_s": 3,
+  "connections": 256,
+  "slow_clients": 64,
+  "legacy_per_sec": 20
+}

@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,7 @@ typedef struct alloc_hdr {
 } alloc_hdr_t;
 
 _Static_assert(sizeof(alloc_hdr_t) == ALLOC_HDR_SIZE, "alloc_hdr_t must be 16 bytes");
+_Static_assert(offsetof(alloc_hdr_t, req_size) == 8u, "alloc_hdr_t req_size offset must be 8 bytes");
 
 typedef struct alloc_pool {
     unsigned char *local_free[ALLOC_NUM_CLASSES];
@@ -280,6 +282,11 @@ static void write_hdr(unsigned char *payload, const alloc_hdr_t *hdr) {
     (void)memcpy(payload - ALLOC_HDR_SIZE, hdr, sizeof(*hdr));
 }
 
+static inline void write_req_size(unsigned char *payload, size_t req) {
+    uint64_t req_sz = (uint64_t)req;
+    (void)memcpy(payload - sizeof(uint64_t), &req_sz, sizeof(req_sz));
+}
+
 static alloc_hdr_t read_hdr(const unsigned char *payload) {
     alloc_hdr_t hdr;
     (void)memcpy(&hdr, payload - ALLOC_HDR_SIZE, sizeof(hdr));
@@ -299,7 +306,7 @@ static void store_next_ptr(unsigned char *payload, unsigned char *next) {
 }
 
 static int32_t get_thread_pool_id(void) {
-    uint32_t cur_gen = __atomic_load_n(&g_pool_gen, __ATOMIC_ACQUIRE);
+    uint32_t cur_gen = __atomic_load_n(&g_pool_gen, __ATOMIC_RELAXED);
     if (tls_pool_gen != cur_gen) {
         tls_pool_gen = cur_gen;
         uint32_t id = __atomic_fetch_add(&g_pool_count, 1u, __ATOMIC_RELAXED);
@@ -402,12 +409,7 @@ void *alloc_pool_malloc(size_t size) {
         ALLOC_ASAN_POISON(payload + req, cap - req);
     }
 
-    alloc_hdr_t hdr;
-    hdr.magic = ALLOC_MAGIC_SLAB;
-    hdr.class_idx = (uint16_t)cidx;
-    hdr.pool_id = (uint16_t)pid;
-    hdr.req_size = (uint64_t)req;
-    write_hdr(payload, &hdr);
+    write_req_size(payload, req);
     return payload;
 }
 
@@ -443,8 +445,6 @@ void alloc_pool_free(void *ptr) {
 
     uint32_t cidx = (uint32_t)hdr.class_idx;
     size_t cap = k_class_caps[cidx];
-    hdr.req_size = 0u;
-    write_hdr(payload, &hdr);
 
     int32_t my_pid = get_thread_pool_id();
     alloc_pool_t *owner = &g_pools[(uint32_t)hdr.pool_id];
@@ -490,8 +490,7 @@ void *alloc_pool_realloc(void *ptr, size_t size) {
             if (size < cap) {
                 ALLOC_ASAN_POISON(payload + size, cap - size);
             }
-            hdr.req_size = (uint64_t)size;
-            write_hdr(payload, &hdr);
+            write_req_size(payload, size);
             return payload;
         }
 

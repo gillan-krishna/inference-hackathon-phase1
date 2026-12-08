@@ -132,6 +132,7 @@ struct tr_conn_slot {
     socklen_t peer_addrlen;
 
     tr_stream_ctx_t *streams_head;
+    tr_stream_ctx_t *cur_rx_stream;
 
     uint64_t expiry_ns;
     uint64_t close_pkts_recv;
@@ -160,13 +161,6 @@ typedef struct tr_odcid_bucket {
     uint8_t used;
     uint32_t slot_idx;
 } tr_odcid_bucket_t;
-
-typedef struct tr_stream_bucket {
-    uint32_t slot_idx;
-    int64_t stream_id;
-    uint32_t stream_idx;
-    uint8_t used;
-} tr_stream_bucket_t;
 
 typedef struct tr_heap_node {
     uint64_t expiry_ns;
@@ -217,9 +211,6 @@ struct tr_worker {
     tr_stream_ctx_t *streams;
     uint32_t max_streams;
     uint32_t stream_free_head;
-
-    tr_stream_bucket_t *stream_ht;
-    uint32_t stream_ht_cap;
 
     uint8_t *large_slabs;
     int32_t *large_slab_next;
@@ -291,17 +282,6 @@ static uint64_t fnv1a_bytes(const uint8_t *data, size_t len)
         h *= 1099511628211ULL;
     }
     return h;
-}
-
-static uint64_t hash_stream_key(uint32_t slot_idx, int64_t stream_id)
-{
-    uint64_t x = ((uint64_t)slot_idx << 32) ^ (uint64_t)stream_id;
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return x;
 }
 
 typedef struct tr_csprng {
@@ -580,86 +560,6 @@ static void odcid_remove(tr_worker_t *w, const ngtcp2_cid *cid)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Stream open-addressed hash table (backward-shift deletion)                */
-/* ------------------------------------------------------------------------- */
-
-static tr_stream_ctx_t *stream_ht_find(const tr_worker_t *w, uint32_t slot_idx, int64_t stream_id)
-{
-    uint32_t mask = w->stream_ht_cap - 1u;
-    uint32_t idx = (uint32_t)hash_stream_key(slot_idx, stream_id) & mask;
-    for (uint32_t step = 0u; step < w->stream_ht_cap; step++) {
-        const tr_stream_bucket_t *b = &w->stream_ht[idx];
-        if (b->used == 0u) {
-            return NULL;
-        }
-        if (b->slot_idx == slot_idx && b->stream_id == stream_id) {
-            return &w->streams[b->stream_idx];
-        }
-        idx = (idx + 1u) & mask;
-    }
-    return NULL;
-}
-
-static int stream_ht_insert(tr_worker_t *w, uint32_t slot_idx, int64_t stream_id, uint32_t stream_idx)
-{
-    uint32_t mask = w->stream_ht_cap - 1u;
-    uint32_t idx = (uint32_t)hash_stream_key(slot_idx, stream_id) & mask;
-    for (uint32_t step = 0u; step < w->stream_ht_cap; step++) {
-        tr_stream_bucket_t *b = &w->stream_ht[idx];
-        if (b->used == 0u) {
-            b->slot_idx = slot_idx;
-            b->stream_id = stream_id;
-            b->stream_idx = stream_idx;
-            b->used = 1u;
-            return 0;
-        }
-        if (b->slot_idx == slot_idx && b->stream_id == stream_id) {
-            b->stream_idx = stream_idx;
-            return 0;
-        }
-        idx = (idx + 1u) & mask;
-    }
-    return -1;
-}
-
-static void stream_ht_remove(tr_worker_t *w, uint32_t slot_idx, int64_t stream_id)
-{
-    uint32_t mask = w->stream_ht_cap - 1u;
-    uint32_t idx = (uint32_t)hash_stream_key(slot_idx, stream_id) & mask;
-    uint32_t found = UINT32_MAX;
-    for (uint32_t step = 0u; step < w->stream_ht_cap; step++) {
-        const tr_stream_bucket_t *b = &w->stream_ht[idx];
-        if (b->used == 0u) {
-            return;
-        }
-        if (b->slot_idx == slot_idx && b->stream_id == stream_id) {
-            found = idx;
-            break;
-        }
-        idx = (idx + 1u) & mask;
-    }
-    if (found == UINT32_MAX) {
-        return;
-    }
-
-    uint32_t hole = found;
-    uint32_t cur = (hole + 1u) & mask;
-    for (uint32_t step = 0u; step < w->stream_ht_cap; step++) {
-        tr_stream_bucket_t *b = &w->stream_ht[cur];
-        if (b->used == 0u) {
-            break;
-        }
-        uint32_t home = (uint32_t)hash_stream_key(b->slot_idx, b->stream_id) & mask;
-        if (((cur - home) & mask) >= ((cur - hole) & mask)) {
-            w->stream_ht[hole] = *b;
-            hole = cur;
-        }
-        cur = (cur + 1u) & mask;
-    }
-    w->stream_ht[hole].used = 0u;
-}
-
-/* ------------------------------------------------------------------------- */
 /* Indexed binary min-heap for per-connection QUIC timers                    */
 /* ------------------------------------------------------------------------- */
 
@@ -839,13 +739,6 @@ static tr_stream_ctx_t *acquire_stream(tr_worker_t *w, tr_conn_slot_t *slot, int
     st->in_use = true;
     st->content_type_len = 0u;
 
-    if (stream_ht_insert(w, slot->slot_idx, stream_id, idx) != 0) {
-        st->in_use = false;
-        st->next_free = w->stream_free_head;
-        w->stream_free_head = idx;
-        return NULL;
-    }
-
     st->conn_prev = NULL;
     st->conn_next = slot->streams_head;
     if (slot->streams_head != NULL) {
@@ -860,7 +753,9 @@ static void release_stream(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t
     if (st == NULL || !st->in_use) {
         return;
     }
-    stream_ht_remove(w, slot->slot_idx, st->stream_id);
+    if (slot->cur_rx_stream == st) {
+        slot->cur_rx_stream = NULL;
+    }
 
     if (st->conn_prev != NULL) {
         st->conn_prev->conn_next = st->conn_next;
@@ -1126,6 +1021,7 @@ static void destroy_conn_slot(tr_worker_t *w, tr_conn_slot_t *slot)
 
     slot->state = TR_CONN_FREE;
     slot->dirty = false;
+    slot->cur_rx_stream = NULL;
     slot->gen++;
     if (slot->gen == 0u) {
         slot->gen = 1u;
@@ -1162,6 +1058,7 @@ static tr_conn_slot_t *acquire_conn_slot(tr_worker_t *w)
     slot->ssl = NULL;
     ngtcp2_ccerr_default(&slot->last_error);
     slot->streams_head = NULL;
+    slot->cur_rx_stream = NULL;
     slot->expiry_ns = UINT64_MAX;
     slot->close_pkts_recv = 0u;
     slot->close_next_pkts = 1u;
@@ -1743,13 +1640,24 @@ static int h3_deferred_consume_cb(nghttp3_conn *conn, int64_t stream_id,
     return 0;
 }
 
+static tr_stream_ctx_t *find_conn_stream(const tr_conn_slot_t *slot, int64_t stream_id)
+{
+    tr_stream_ctx_t *st = slot->streams_head;
+    while (st != NULL && st->stream_id != stream_id) {
+        st = st->conn_next;
+    }
+    return st;
+}
+
 static int h3_begin_headers_cb(nghttp3_conn *conn, int64_t stream_id,
                                void *conn_user_data, void *stream_user_data)
 {
     (void)stream_user_data;
     tr_conn_slot_t *slot = (tr_conn_slot_t *)conn_user_data;
-    tr_worker_t *w = slot->worker;
-    tr_stream_ctx_t *st = stream_ht_find(w, slot->slot_idx, stream_id);
+    tr_stream_ctx_t *st = slot->cur_rx_stream;
+    if (st == NULL || st->stream_id != stream_id) {
+        st = find_conn_stream(slot, stream_id);
+    }
     if (st != NULL) {
         (void)nghttp3_conn_set_stream_user_data(conn, stream_id, st);
     }
@@ -2055,15 +1963,16 @@ static int q_recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags,
                                  void *user_data, void *stream_user_data)
 {
     (void)offset;
-    (void)stream_user_data;
     tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
     if (slot->httpconn == NULL) {
         return 0;
     }
 
     int fin = ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0u) ? 1 : 0;
+    slot->cur_rx_stream = (tr_stream_ctx_t *)stream_user_data;
     nghttp3_ssize nconsumed = nghttp3_conn_read_stream2(
         slot->httpconn, stream_id, data, datalen, fin, ngtcp2_conn_get_timestamp(conn));
+    slot->cur_rx_stream = NULL;
     if (nconsumed < 0) {
         ngtcp2_ccerr_set_application_error(
             &slot->last_error, nghttp3_err_infer_quic_app_error_code((int)nconsumed), NULL, 0);
@@ -2094,14 +2003,15 @@ static int q_acked_stream_data_offset_cb(ngtcp2_conn *conn, int64_t stream_id,
 
 static int q_stream_open_cb(ngtcp2_conn *conn, int64_t stream_id, void *user_data)
 {
-    (void)conn;
     if (!ngtcp2_is_bidi_stream(stream_id)) {
         return 0;
     }
     tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
-    if (acquire_stream(slot->worker, slot, stream_id) == NULL) {
+    tr_stream_ctx_t *st = acquire_stream(slot->worker, slot, stream_id);
+    if (st == NULL) {
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
+    (void)ngtcp2_conn_set_stream_user_data(conn, stream_id, st);
     return 0;
 }
 
@@ -2110,7 +2020,6 @@ static int q_stream_close2_cb(ngtcp2_conn *conn, uint32_t flags,
                               uint64_t tx_app_error_code, void *user_data,
                               void *stream_user_data)
 {
-    (void)stream_user_data;
     tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
     tr_worker_t *w = slot->worker;
 
@@ -2136,7 +2045,10 @@ static int q_stream_close2_cb(ngtcp2_conn *conn, uint32_t flags,
         ngtcp2_conn_extend_max_streams_bidi(conn, 1u);
     }
 
-    tr_stream_ctx_t *st = stream_ht_find(w, slot->slot_idx, stream_id);
+    tr_stream_ctx_t *st = (tr_stream_ctx_t *)stream_user_data;
+    if (st == NULL && ngtcp2_is_bidi_stream(stream_id) != 0) {
+        st = find_conn_stream(slot, stream_id);
+    }
     if (st != NULL) {
         release_stream(w, slot, st);
     }
@@ -2938,12 +2850,11 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
     rem = (rem > close_bytes) ? (rem - close_bytes) : 0u;
 
     uint32_t target_streams = (w->cfg->worker_count == 1u) ? 2048u : 1024u;
-    size_t per_stream_bytes = sizeof(tr_stream_ctx_t) + (2u * sizeof(tr_stream_bucket_t));
+    size_t per_stream_bytes = sizeof(tr_stream_ctx_t);
     while (target_streams > 64u && (size_t)target_streams * per_stream_bytes > (rem * 4u) / 10u) {
         target_streams /= 2u;
     }
     w->max_streams = target_streams;
-    w->stream_ht_cap = next_pow2_u32(target_streams * 2u);
 
     size_t stream_bytes = (size_t)w->max_streams * per_stream_bytes;
     rem = (rem > stream_bytes) ? (rem - stream_bytes) : 0u;
@@ -2960,8 +2871,6 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
         (size_t)w->odcid_ht_cap * sizeof(tr_odcid_bucket_t), 64u);
     w->streams = (tr_stream_ctx_t *)alloc_aligned(
         (size_t)w->max_streams * sizeof(tr_stream_ctx_t), 64u);
-    w->stream_ht = (tr_stream_bucket_t *)alloc_aligned(
-        (size_t)w->stream_ht_cap * sizeof(tr_stream_bucket_t), 64u);
     w->large_slabs = (uint8_t *)alloc_aligned((size_t)w->max_large_slabs * TR_LARGE_SLAB_CAP, 64u);
     w->large_slab_next = (int32_t *)alloc_aligned(
         (size_t)w->max_large_slabs * sizeof(int32_t), 64u);
@@ -2975,7 +2884,7 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
     w->tx_bufs = (uint8_t *)alloc_aligned((size_t)TR_IO_BATCH * TR_TX_PKT_CAP, 64u);
 
     if (w->conns == NULL || w->odcid_ht == NULL || w->streams == NULL ||
-        w->stream_ht == NULL || w->large_slabs == NULL || w->large_slab_next == NULL ||
+        w->large_slabs == NULL || w->large_slab_next == NULL ||
         w->close_bufs == NULL || w->close_buf_next == NULL || w->timer_heap == NULL ||
         w->dirty_conns == NULL || w->rx_bufs == NULL || w->tx_bufs == NULL) {
         return -1;
@@ -2984,7 +2893,6 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
     (void)memset(w->conns, 0, (size_t)w->max_conns * sizeof(tr_conn_slot_t));
     (void)memset(w->odcid_ht, 0, (size_t)w->odcid_ht_cap * sizeof(tr_odcid_bucket_t));
     (void)memset(w->streams, 0, (size_t)w->max_streams * sizeof(tr_stream_ctx_t));
-    (void)memset(w->stream_ht, 0, (size_t)w->stream_ht_cap * sizeof(tr_stream_bucket_t));
 
     for (uint32_t i = 0u; i < w->max_conns; i++) {
         w->conns[i].worker = w;

@@ -1,0 +1,163 @@
+{
+  "timestamp": "2026-12-08T04:37:19Z",
+  "run_dir": "/work/results/hillclimb/runs/20261208T042803Z-1173-full-gate",
+  "meta": {
+    "run_id": "20261208T042803Z-1173",
+    "mode": "full-gate",
+    "git_sha": "93fa89d",
+    "git_dirty": true,
+    "entities": 200000,
+    "server_memory": "4g",
+    "server_mem_mb": 512,
+    "duration_s": 15,
+    "warmup_s": 3,
+    "connections": 256,
+    "slow_clients": 64,
+    "legacy_per_sec": 20
+  },
+  "verdict": "KEEP (New Best)",
+  "gates": {
+    "rulecheck_pass": true,
+    "fanalyzer_pass": true,
+    "asan_pass": true,
+    "conformance_must_pass": true,
+    "error_rate_pass": true,
+    "legacy_pass": true,
+    "slow_pass": true,
+    "sigkill_pass": true,
+    "nginx_20pct_gate": true
+  },
+  "conformance": {
+    "must_fail": [],
+    "should_passed": 10,
+    "should_total": 10
+  },
+  "slow_client_ratio": 0.9711,
+  "sigkill_sinkcheck": {
+    "lines": 91717,
+    "expected_at_least": 91692,
+    "bad": 0,
+    "missing": 0,
+    "excess": 0,
+    "truncated": 0,
+    "errors": 0,
+    "bytes": {
+      "sink-0.log": 65508,
+      "sink-1.log": 745242,
+      "sink-2.log": 361650,
+      "sink-3.log": 2368259
+    }
+  },
+  "per_core": {
+    "1": {
+      "thr_ratio": 196.0752,
+      "p50_ratio": 38.0826,
+      "p99_ratio": 324.6829,
+      "cand_rps": 32332.8,
+      "base_rps": 164.9,
+      "cand_p50_us": 7744,
+      "base_p50_us": 294912,
+      "cand_p99_us": 10496,
+      "base_p99_us": 3407872,
+      "gate_pass": true
+    },
+    "2": {
+      "thr_ratio": 120.5757,
+      "p50_ratio": 53.5935,
+      "p99_ratio": 315.9149,
+      "cand_rps": 34725.8,
+      "base_rps": 288.0,
+      "cand_p50_us": 7872,
+      "base_p50_us": 421888,
+      "cand_p99_us": 12032,
+      "base_p99_us": 3801088,
+      "gate_pass": true
+    },
+    "4": {
+      "thr_ratio": 84.0018,
+      "p50_ratio": 41.3091,
+      "p99_ratio": 290.9091,
+      "cand_rps": 36591.2,
+      "base_rps": 435.6,
+      "cand_p50_us": 7040,
+      "base_p50_us": 290816,
+      "cand_p99_us": 11264,
+      "base_p99_us": 3276800,
+      "gate_pass": true
+    }
+  },
+  "scores": {
+    "avg_thr_ratio": 133.5509,
+    "avg_p50_ratio": 44.3284,
+    "avg_p99_ratio": 310.5023,
+    "avg_cap_ratio": 1.0,
+    "min_ratio": 38.0826,
+    "phase1_composite": 126.881205,
+    "phase2_estimate": 164.405375,
+    "scaling_2c": 0.537,
+    "scaling_4c": 0.2829
+  },
+  "syscalls": {
+    "requests_ok": 84221,
+    "total_calls": 17083,
+    "total_syscalls_per_req": 0.2028,
+    "recvmmsg_per_req": 0.0337,
+    "sendmmsg_per_req": 0.021,
+    "recvmsg_per_req": 0.0,
+    "sendmsg_per_req": 0.0,
+    "recvfrom_per_req": 0.0,
+    "sendto_per_req": 0.0,
+    "pread64_per_req": 0.0,
+    "io_uring_enter_per_req": 0.0,
+    "write_per_req": 0.0679,
+    "writev_per_req": 0.0,
+    "futex_per_req": 0.039,
+    "epoll_wait_per_req": 0.0202,
+    "raw_counts": {
+      "write": 5718,
+      "sendmmsg": 1771,
+      "futex": 3282,
+      "recvmmsg": 2842,
+      "epoll_wait": 1703,
+      "timerfd_settime": 1488,
+      "read": 279
+    }
+  },
+  "telemetry": {
+    "rss_mib": 132.47,
+    "cgroup_current_mib": 2.22,
+    "cgroup_peak_mib": 40.16,
+    "cgroup_anon_mib": 0.98,
+    "cgroup_file_mib": 0.0,
+    "pgmajfault_delta": 0,
+    "phys_read_bytes_per_req": 0.0,
+    "worker_cpu_skew_ratio": 1.19,
+    "profiler_status": {
+      "perf_unavailable": "1",
+      "perf_stat_unavailable": "1",
+      "strace_unavailable": "0",
+      "gprof_bin": "/work/build/server-prof",
+      "gprof_bin_exists": "1",
+      "gprof_has_pg_mcount": "0",
+      "fallback_note": "perf_event_open unavailable; gprof binary available at /work/build/server-prof (mcount=0)"
+    }
+  },
+  "perf_stat": {},
+  "hotspots": [],
+  "diagnostic_flags": [],
+  "comparison": {
+    "best_file": "/work/results/hillclimb/best-full-gate.json",
+    "previous_best_score": 101.656455,
+    "score_delta_pct": "+24.81%"
+  },
+  "rulecheck": {
+    "language": "c",
+    "status": {
+      "R3": "PASS",
+      "R9": "PASS",
+      "R10": "MANUAL"
+    },
+    "findings": [],
+    "notes": []
+  }
+}

@@ -86,6 +86,9 @@ static inline void skip_json_ws_ptr(const char **pp, const char *end)
 
 static inline uint32_t sink_feature_fp(const char *data, size_t len)
 {
+    if (len == 0u) {
+        return 2246822519u;
+    }
     uint32_t tail4 = 0u;
     if (len >= 4u) {
         (void)memcpy(&tail4, data + len - 4u, 4u);
@@ -102,12 +105,17 @@ static inline uint32_t sink_feature_fp(const char *data, size_t len)
     return h;
 }
 
-static inline bool sink_bloom_test(const manifest_t *m, const char *data, size_t len)
+static inline bool sink_bloom_test_fp(const manifest_t *m,
+                                      const char *data,
+                                      size_t len,
+                                      uint32_t *fp_out)
 {
     if (len == 0u) {
+        *fp_out = 2246822519u;
         return m->sink_has_empty != 0u;
     }
     uint32_t h = sink_feature_fp(data, len);
+    *fp_out = h;
     uint32_t w = (h >> 26u) & 63u;
     uint64_t bmask = (UINT64_C(1) << ((h >> 20u) & 63u)) |
                      (UINT64_C(1) << ((h >> 14u) & 63u));
@@ -692,10 +700,42 @@ static const double k_exact_pow10[23] = {
     1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
 };
 
-static inline bool scan_and_eval_json_number_ptr(const char **pp,
-                                                 const char *end,
-                                                 const char **raw_start_out,
-                                                 double *val_out)
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+static inline bool is_8_ascii_digits(uint64_t v)
+{
+    return (((v + UINT64_C(0x4646464646464646)) |
+             (v - UINT64_C(0x3030303030303030))) &
+            UINT64_C(0x8080808080808080)) == 0u;
+}
+
+static inline uint64_t parse_8_ascii_digits(uint64_t v)
+{
+    v -= UINT64_C(0x3030303030303030);
+    v = ((v & UINT64_C(0x00ff00ff00ff00ff)) * UINT64_C(2560) +
+         (v & UINT64_C(0xff00ff00ff00ff00))) >> 8u;
+    v = ((v & UINT64_C(0x0000ffff0000ffff)) * UINT64_C(6553600) +
+         (v & UINT64_C(0xffff0000ffff0000))) >> 16u;
+    return (v & UINT64_C(0xffffffff)) * UINT64_C(10000) + (v >> 32u);
+}
+
+static inline bool is_4_ascii_digits(uint32_t v)
+{
+    return (((v + 0x46464646u) | (v - 0x30303030u)) & 0x80808080u) == 0u;
+}
+
+static inline uint32_t parse_4_ascii_digits(uint32_t v)
+{
+    v -= 0x30303030u;
+    v = ((v & 0x00ff00ffu) * 2560u + (v & 0xff00ff00u)) >> 8u;
+    return (v & 0xffffu) * 100u + (v >> 16u);
+}
+#endif
+
+static inline __attribute__((always_inline)) bool scan_and_eval_json_number_ptr(
+    const char **pp,
+    const char *end,
+    const char **raw_start_out,
+    double *val_out)
 {
     const char *p = *pp;
     const char *start = p;
@@ -720,6 +760,24 @@ static inline bool scan_and_eval_json_number_ptr(const char **pp,
         }
     } else if ((unsigned int)((unsigned char)*p - (unsigned char)'1') <= 8u) {
         const char *int_start = p;
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        if ((size_t)(end - p) >= 8u) {
+            uint64_t w8 = 0u;
+            (void)memcpy(&w8, p, 8u);
+            if (is_8_ascii_digits(w8)) {
+                sig = parse_8_ascii_digits(w8);
+                p += 8;
+            }
+        }
+        if ((size_t)(end - p) >= 4u) {
+            uint32_t w4 = 0u;
+            (void)memcpy(&w4, p, 4u);
+            if (is_4_ascii_digits(w4)) {
+                sig = sig * 10000u + (uint64_t)parse_4_ascii_digits(w4);
+                p += 4;
+            }
+        }
+#endif
         while (p < end) {
             unsigned int d = (unsigned int)((unsigned char)*p - (unsigned char)'0');
             if (d > 9u) {
@@ -752,6 +810,24 @@ static inline bool scan_and_eval_json_number_ptr(const char **pp,
         } else {
             sig_start = frac_start;
         }
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        if ((size_t)(end - p) >= 8u) {
+            uint64_t w8 = 0u;
+            (void)memcpy(&w8, p, 8u);
+            if (is_8_ascii_digits(w8)) {
+                sig = sig * UINT64_C(100000000) + parse_8_ascii_digits(w8);
+                p += 8;
+            }
+        }
+        if ((size_t)(end - p) >= 4u) {
+            uint32_t w4 = 0u;
+            (void)memcpy(&w4, p, 4u);
+            if (is_4_ascii_digits(w4)) {
+                sig = sig * 10000u + (uint64_t)parse_4_ascii_digits(w4);
+                p += 4;
+            }
+        }
+#endif
         while (p < end) {
             unsigned int d = (unsigned int)((unsigned char)*p - (unsigned char)'0');
             if (d > 9u) {
@@ -768,7 +844,7 @@ static inline bool scan_and_eval_json_number_ptr(const char **pp,
     }
 
     int exp10 = 0;
-    if (__builtin_expect(p < end && (*p == 'e' || *p == 'E'), 0)) {
+    if (p < end && (*p == 'e' || *p == 'E')) {
         p++;
         bool exp_neg = false;
         if (p < end && (*p == '+' || *p == '-')) {
@@ -1040,7 +1116,7 @@ static void manifest_reset_sinks(manifest_t *m)
     }
     for (size_t i = 0u; i < MANIFEST_MAX_SINKS; i++) {
         m->sink_next[i] = -1;
-        m->sink_hashes[i] = 0u;
+        m->sink_fps[i] = 0u;
     }
 }
 
@@ -1365,15 +1441,14 @@ static bool parse_manifest_sinks(const char *buf,
         out->sinks[idx].sink_idx = sink_v;
         out->sinks[idx].rule_idx = (uint32_t)idx;
 
-        uint64_t h = fnv1a_update(fnv1a_init(), feat_v.data, feat_v.len);
-        out->sink_hashes[idx] = h;
-        size_t bucket = (size_t)(h & (MANIFEST_HASH_BUCKETS - 1u));
+        uint32_t fp = sink_feature_fp(feat_v.data, feat_v.len);
+        out->sink_fps[idx] = fp;
+        size_t bucket = (size_t)(fp & (MANIFEST_HASH_BUCKETS - 1u));
         out->sink_next[idx] = out->sink_buckets[bucket];
         out->sink_buckets[bucket] = (int16_t)idx;
         if (feat_v.len == 0u) {
             out->sink_has_empty = 1u;
         } else {
-            uint32_t fp = sink_feature_fp(feat_v.data, feat_v.len);
             uint32_t w = (fp >> 26u) & 63u;
             uint64_t bmask = (UINT64_C(1) << ((fp >> 20u) & 63u)) |
                              (UINT64_C(1) << ((fp >> 14u) & 63u));
@@ -1700,19 +1775,19 @@ static bool parse_entity_hex(bytes_view_t raw, size_t dec_len, bool has_esc, uin
 static void match_sink_rules_unescaped(const manifest_t *manifest,
                                        const char *fname,
                                        size_t flen,
+                                       uint32_t fp,
                                        double val,
                                        bytes_view_t num_raw,
                                        parsed_request_t *out,
                                        int16_t *rule_slot,
                                        uint64_t matched_mask[2])
 {
-    uint64_t h = fnv1a_update(fnv1a_init(), fname, flen);
-    size_t bucket = (size_t)(h & (MANIFEST_HASH_BUCKETS - 1u));
+    size_t bucket = (size_t)(fp & (MANIFEST_HASH_BUCKETS - 1u));
     int16_t idx = manifest->sink_buckets[bucket];
 
     while (idx >= 0) {
         const sink_rule_t *rule = &manifest->sinks[idx];
-        if (manifest->sink_hashes[idx] == h &&
+        if (manifest->sink_fps[idx] == fp &&
             rule->feature.len == flen &&
             (flen == 0u || memcmp(rule->feature.data, fname, flen) == 0) &&
             rule->min_val <= val && val < rule->max_val) {
@@ -1752,10 +1827,11 @@ static __attribute__((noinline)) void match_sink_rules_escaped(const manifest_t 
     if (!decode_json_string(fkey_raw.data, fkey_raw.len, dec_buf, sizeof(dec_buf), &out_len)) {
         return;
     }
-    if (!sink_bloom_test(manifest, dec_buf, out_len)) {
+    uint32_t fp = 0u;
+    if (!sink_bloom_test_fp(manifest, dec_buf, out_len, &fp)) {
         return;
     }
-    match_sink_rules_unescaped(manifest, dec_buf, out_len, val, num_raw, out, rule_slot, matched_mask);
+    match_sink_rules_unescaped(manifest, dec_buf, out_len, fp, val, num_raw, out, rule_slot, matched_mask);
 }
 
 static __attribute__((noinline)) bool json_skip_nested_request(const char *buf,
@@ -1906,21 +1982,65 @@ static __attribute__((target("avx2"), noinline)) bool parse_infer_features_avx2(
     double stub_sum = 0.0;
 
     for (;;) {
-        skip_json_ws_ptr(&p, end);
+        if (__builtin_expect(p >= end || *p != '"', 0)) {
+            skip_json_ws_ptr(&p, end);
+        }
         bytes_view_t fkey_raw;
         size_t fkey_dec_len = 0u;
         bool fkey_has_esc = false;
+
+        if (__builtin_expect((size_t)(end - p) >= 33u && *p == '"', 1)) {
+            const char *kstart = p + 1;
+            __m256i chunk;
+            (void)memcpy(&chunk, kstart, 32u);
+            __m256i bad = _mm256_or_si256(
+                _mm256_cmpgt_epi8(v_ctrl, chunk),
+                _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v_quote),
+                                _mm256_cmpeq_epi8(chunk, v_bs)));
+            unsigned int bad_mask = (unsigned int)_mm256_movemask_epi8(bad);
+            if (__builtin_expect(bad_mask != 0u, 1)) {
+                unsigned int k0 = (unsigned int)__builtin_ctz(bad_mask);
+                if (__builtin_expect(kstart[k0] == '"', 1)) {
+                    fkey_raw.data = kstart;
+                    fkey_raw.len = (size_t)k0;
+                    fkey_dec_len = (size_t)k0;
+                    fkey_has_esc = false;
+                    p = kstart + (size_t)k0 + 1u;
+
+                    if (k0 <= 28u && kstart[k0 + 1u] == ':' && kstart[k0 + 2u] == '"') {
+                        unsigned int rem_mask = bad_mask >> (k0 + 3u);
+                        if (rem_mask != 0u) {
+                            unsigned int vlen = (unsigned int)__builtin_ctz(rem_mask);
+                            if (__builtin_expect(kstart[k0 + 3u + vlen] == '"', 1)) {
+                                stub_sum += (double)vlen;
+                                p = kstart + (size_t)k0 + 3u + (size_t)vlen + 1u;
+                                goto after_val;
+                            }
+                        }
+                    }
+                    goto after_key;
+                }
+            }
+        }
+
         if (!scan_json_string_avx2_ptr(buf, end, &p, v_ctrl, v_quote, v_bs,
                                        &fkey_raw, &fkey_dec_len, &fkey_has_esc)) {
             return false;
         }
 
-        skip_json_ws_ptr(&p, end);
-        if (__builtin_expect(p >= end || *p != ':', 0)) {
-            return false;
+    after_key:
+        if (__builtin_expect(p < end && *p == ':', 1)) {
+            p++;
+        } else {
+            skip_json_ws_ptr(&p, end);
+            if (p >= end || *p != ':') {
+                return false;
+            }
+            p++;
         }
-        p++;
-        skip_json_ws_ptr(&p, end);
+        if (__builtin_expect(p < end && (unsigned char)*p <= (unsigned char)' ', 0)) {
+            skip_json_ws_ptr(&p, end);
+        }
         if (__builtin_expect(p >= end, 0)) {
             return false;
         }
@@ -1945,16 +2065,18 @@ static __attribute__((target("avx2"), noinline)) bool parse_infer_features_avx2(
                 *features_val_err = true;
             } else {
                 stub_sum += val;
-                if (check_sinks &&
-                    (__builtin_expect(fkey_has_esc, 0) ||
-                     __builtin_expect(sink_bloom_test(manifest, fkey_raw.data, fkey_raw.len), 0))) {
-                    bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
+                if (check_sinks) {
                     if (__builtin_expect(fkey_has_esc, 0)) {
+                        bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
                         match_sink_rules_escaped(manifest, fkey_raw, fkey_dec_len,
                                                  val, num_raw, out, rule_slot, matched_mask);
                     } else {
-                        match_sink_rules_unescaped(manifest, fkey_raw.data, fkey_raw.len,
-                                                   val, num_raw, out, rule_slot, matched_mask);
+                        uint32_t fp = 0u;
+                        if (__builtin_expect(sink_bloom_test_fp(manifest, fkey_raw.data, fkey_raw.len, &fp), 0)) {
+                            bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
+                            match_sink_rules_unescaped(manifest, fkey_raw.data, fkey_raw.len, fp,
+                                                       val, num_raw, out, rule_slot, matched_mask);
+                        }
                     }
                 }
             }
@@ -1981,8 +2103,17 @@ static __attribute__((target("avx2"), noinline)) bool parse_infer_features_avx2(
             return false;
         }
 
+    after_val:
+        if (__builtin_expect(p < end && *p == ',', 1)) {
+            p++;
+            continue;
+        }
+        if (__builtin_expect(p < end && *p == '}', 1)) {
+            p++;
+            break;
+        }
         skip_json_ws_ptr(&p, end);
-        if (__builtin_expect(p >= end, 0)) {
+        if (p >= end) {
             return false;
         }
         if (*p == ',') {
@@ -2099,7 +2230,9 @@ static __attribute__((noinline)) bool parse_infer_features_sse2(
     double stub_sum = 0.0;
 
     for (;;) {
-        skip_json_ws_ptr(&p, end);
+        if (__builtin_expect(p >= end || *p != '"', 0)) {
+            skip_json_ws_ptr(&p, end);
+        }
         bytes_view_t fkey_raw;
         size_t fkey_dec_len = 0u;
         bool fkey_has_esc = false;
@@ -2107,12 +2240,18 @@ static __attribute__((noinline)) bool parse_infer_features_sse2(
             return false;
         }
 
-        skip_json_ws_ptr(&p, end);
-        if (__builtin_expect(p >= end || *p != ':', 0)) {
-            return false;
+        if (__builtin_expect(p < end && *p == ':', 1)) {
+            p++;
+        } else {
+            skip_json_ws_ptr(&p, end);
+            if (p >= end || *p != ':') {
+                return false;
+            }
+            p++;
         }
-        p++;
-        skip_json_ws_ptr(&p, end);
+        if (__builtin_expect(p < end && (unsigned char)*p <= (unsigned char)' ', 0)) {
+            skip_json_ws_ptr(&p, end);
+        }
         if (__builtin_expect(p >= end, 0)) {
             return false;
         }
@@ -2136,16 +2275,18 @@ static __attribute__((noinline)) bool parse_infer_features_sse2(
                 *features_val_err = true;
             } else {
                 stub_sum += val;
-                if (check_sinks &&
-                    (__builtin_expect(fkey_has_esc, 0) ||
-                     __builtin_expect(sink_bloom_test(manifest, fkey_raw.data, fkey_raw.len), 0))) {
-                    bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
+                if (check_sinks) {
                     if (__builtin_expect(fkey_has_esc, 0)) {
+                        bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
                         match_sink_rules_escaped(manifest, fkey_raw, fkey_dec_len,
                                                  val, num_raw, out, rule_slot, matched_mask);
                     } else {
-                        match_sink_rules_unescaped(manifest, fkey_raw.data, fkey_raw.len,
-                                                   val, num_raw, out, rule_slot, matched_mask);
+                        uint32_t fp = 0u;
+                        if (__builtin_expect(sink_bloom_test_fp(manifest, fkey_raw.data, fkey_raw.len, &fp), 0)) {
+                            bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
+                            match_sink_rules_unescaped(manifest, fkey_raw.data, fkey_raw.len, fp,
+                                                       val, num_raw, out, rule_slot, matched_mask);
+                        }
                     }
                 }
             }
@@ -2172,8 +2313,16 @@ static __attribute__((noinline)) bool parse_infer_features_sse2(
             return false;
         }
 
+        if (__builtin_expect(p < end && *p == ',', 1)) {
+            p++;
+            continue;
+        }
+        if (__builtin_expect(p < end && *p == '}', 1)) {
+            p++;
+            break;
+        }
         skip_json_ws_ptr(&p, end);
-        if (__builtin_expect(p >= end, 0)) {
+        if (p >= end) {
             return false;
         }
         if (*p == ',') {
@@ -2880,14 +3029,6 @@ size_t format_infer_ok_json(char *dst, size_t cap, const parsed_request_t *req, 
     double out_val = (req->stub_output == 0.0) ? 0.0 : req->stub_output;
     double ent_val = (entity_score == 0.0) ? 0.0 : entity_score;
 
-    char out_buf[64];
-    char ent_buf[64];
-    size_t out_len = format_double_fast(out_buf, sizeof(out_buf), out_val);
-    size_t ent_len = format_double_fast(ent_buf, sizeof(ent_buf), ent_val);
-    if (out_len == 0u || ent_len == 0u) {
-        return 0u;
-    }
-
     static const char k_p1[] = "{\"request_id\":\"";
     static const char k_p2[] = "\",\"model_family\":\"";
     static const char k_p3[] = "\",\"model_version\":\"";
@@ -2899,12 +3040,57 @@ size_t format_infer_ok_json(char *dst, size_t cap, const parsed_request_t *req, 
     size_t fam_len = (req->model_family_raw.data != NULL) ? req->model_family_raw.len : 0u;
     size_t ver_len = (req->model_version_raw.data != NULL) ? req->model_version_raw.len : 0u;
 
-    size_t total = (sizeof(k_p1) - 1u) + rid_len +
-                   (sizeof(k_p2) - 1u) + fam_len +
-                   (sizeof(k_p3) - 1u) + ver_len +
-                   (sizeof(k_p4) - 1u) + out_len +
-                   (sizeof(k_p5) - 1u) + ent_len +
-                   (sizeof(k_p6) - 1u);
+    size_t fixed = (sizeof(k_p1) - 1u) + (sizeof(k_p2) - 1u) + (sizeof(k_p3) - 1u) +
+                   (sizeof(k_p4) - 1u) + (sizeof(k_p5) - 1u) + (sizeof(k_p6) - 1u);
+
+    if (__builtin_expect(cap >= fixed + rid_len + fam_len + ver_len + 128u, 1)) {
+        size_t pos = 0u;
+        (void)memcpy(dst + pos, k_p1, sizeof(k_p1) - 1u);
+        pos += sizeof(k_p1) - 1u;
+        if (rid_len > 0u) {
+            (void)memcpy(dst + pos, req->request_id_raw.data, rid_len);
+            pos += rid_len;
+        }
+        (void)memcpy(dst + pos, k_p2, sizeof(k_p2) - 1u);
+        pos += sizeof(k_p2) - 1u;
+        if (fam_len > 0u) {
+            (void)memcpy(dst + pos, req->model_family_raw.data, fam_len);
+            pos += fam_len;
+        }
+        (void)memcpy(dst + pos, k_p3, sizeof(k_p3) - 1u);
+        pos += sizeof(k_p3) - 1u;
+        if (ver_len > 0u) {
+            (void)memcpy(dst + pos, req->model_version_raw.data, ver_len);
+            pos += ver_len;
+        }
+        (void)memcpy(dst + pos, k_p4, sizeof(k_p4) - 1u);
+        pos += sizeof(k_p4) - 1u;
+        size_t out_len = format_double_fast(dst + pos, cap - pos, out_val);
+        if (out_len == 0u) {
+            return 0u;
+        }
+        pos += out_len;
+        (void)memcpy(dst + pos, k_p5, sizeof(k_p5) - 1u);
+        pos += sizeof(k_p5) - 1u;
+        size_t ent_len = format_double_fast(dst + pos, cap - pos, ent_val);
+        if (ent_len == 0u) {
+            return 0u;
+        }
+        pos += ent_len;
+        dst[pos++] = '}';
+        dst[pos] = '\0';
+        return pos;
+    }
+
+    char out_buf[64];
+    char ent_buf[64];
+    size_t out_len = format_double_fast(out_buf, sizeof(out_buf), out_val);
+    size_t ent_len = format_double_fast(ent_buf, sizeof(ent_buf), ent_val);
+    if (out_len == 0u || ent_len == 0u) {
+        return 0u;
+    }
+
+    size_t total = fixed + rid_len + fam_len + ver_len + out_len + ent_len;
 
     if (total + 1u > cap) {
         return 0u;
