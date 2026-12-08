@@ -57,6 +57,7 @@ typedef struct manifest {
     uint64_t sink_bloom[64];
     uint8_t sink_has_empty;
     uint8_t has_sinks;
+    uint8_t use_avx2;
 } manifest_t;
 
 typedef struct sink_match {

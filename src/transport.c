@@ -107,6 +107,7 @@ typedef struct tr_stream_ctx {
     bool has_cl;
     bool body_too_large;
     bool has_content_type;
+    bool content_type_exact_json;
     bool resp_submitted;
     bool in_use;
 
@@ -175,6 +176,7 @@ typedef struct tr_heap_node {
 typedef struct tr_pending_resp {
     uint32_t slot_idx;
     uint32_t gen;
+    uint32_t stream_idx;
     int64_t stream_id;
 } tr_pending_resp_t;
 
@@ -832,6 +834,7 @@ static tr_stream_ctx_t *acquire_stream(tr_worker_t *w, tr_conn_slot_t *slot, int
     st->has_cl = false;
     st->body_too_large = false;
     st->has_content_type = false;
+    st->content_type_exact_json = false;
     st->resp_submitted = false;
     st->in_use = true;
     st->content_type_len = 0u;
@@ -1381,6 +1384,24 @@ static size_t format_u16_dec(char *dst, uint16_t v)
 
 static size_t format_size_dec(char *dst, size_t v)
 {
+    if (v < 10u) {
+        dst[0] = (char)('0' + (int)v);
+        dst[1] = '\0';
+        return 1u;
+    }
+    if (v < 100u) {
+        dst[0] = (char)('0' + (int)(v / 10u));
+        dst[1] = (char)('0' + (int)(v % 10u));
+        dst[2] = '\0';
+        return 2u;
+    }
+    if (v < 1000u) {
+        dst[0] = (char)('0' + (int)(v / 100u));
+        dst[1] = (char)('0' + (int)((v / 10u) % 10u));
+        dst[2] = (char)('0' + (int)(v % 10u));
+        dst[3] = '\0';
+        return 3u;
+    }
     char tmp[24];
     size_t n = 0u;
     size_t cur = v;
@@ -1422,11 +1443,38 @@ static int submit_stream_response(tr_conn_slot_t *slot, tr_stream_ctx_t *st)
         return 0;
     }
 
-    size_t slen = format_u16_dec(st->status_str, st->resp_status);
+    const char *status_p = st->status_str;
+    size_t slen = 3u;
+    switch (st->resp_status) {
+        case 200u:
+            status_p = "200";
+            break;
+        case 400u:
+            status_p = "400";
+            break;
+        case 404u:
+            status_p = "404";
+            break;
+        case 405u:
+            status_p = "405";
+            break;
+        case 413u:
+            status_p = "413";
+            break;
+        case 500u:
+            status_p = "500";
+            break;
+        case 503u:
+            status_p = "503";
+            break;
+        default:
+            slen = format_u16_dec(st->status_str, st->resp_status);
+            break;
+    }
     size_t cllen = format_size_dec(st->cl_str, st->resp_len);
 
     nghttp3_nv nva[3];
-    nva[0] = make_nv(":status", 7u, st->status_str, slen,
+    nva[0] = make_nv(":status", 7u, status_p, slen,
                      NGHTTP3_NV_FLAG_NO_COPY_NAME | NGHTTP3_NV_FLAG_NO_COPY_VALUE);
     nva[1] = make_nv("content-type", 12u, "application/json", 16u,
                      NGHTTP3_NV_FLAG_NO_COPY_NAME | NGHTTP3_NV_FLAG_NO_COPY_VALUE);
@@ -1505,8 +1553,9 @@ static void flush_pending_responses(tr_worker_t *w)
         if (slot->state != TR_CONN_ACTIVE || slot->gen != pr->gen || slot->httpconn == NULL) {
             continue;
         }
-        tr_stream_ctx_t *st = stream_ht_find(w, slot->slot_idx, pr->stream_id);
-        if (st == NULL || st->resp_submitted) {
+        tr_stream_ctx_t *st = (pr->stream_idx < w->max_streams) ? &w->streams[pr->stream_idx] : NULL;
+        if (st == NULL || !st->in_use || st->owner != slot ||
+            st->stream_id != pr->stream_id || st->resp_submitted) {
             continue;
         }
         if (submit_stream_response(slot, st) != 0) {
@@ -1526,6 +1575,7 @@ static int queue_pending_response(tr_worker_t *w, tr_conn_slot_t *slot, tr_strea
     tr_pending_resp_t *pr = &w->pending_resps[w->pending_resp_count];
     pr->slot_idx = slot->slot_idx;
     pr->gen = slot->gen;
+    pr->stream_idx = st->stream_idx;
     pr->stream_id = st->stream_id;
     w->pending_resp_count++;
     return 0;
@@ -1548,8 +1598,9 @@ static int handle_infer_request(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_
 {
     parsed_request_t *parsed = &w->scratch_parsed;
 
-    const char *ct = st->has_content_type ? st->content_type : NULL;
-    size_t ct_len = st->has_content_type ? st->content_type_len : 0u;
+    bool custom_ct = st->has_content_type && !st->content_type_exact_json;
+    const char *ct = custom_ct ? st->content_type : NULL;
+    size_t ct_len = custom_ct ? st->content_type_len : 0u;
 
     infer_err_t err = parse_infer_request((const char *)st->req_buf, st->req_len,
                                           ct, ct_len, w->manifest, parsed);
@@ -1761,12 +1812,17 @@ static int h3_recv_header_cb(nghttp3_conn *conn, int64_t stream_id,
         }
     } else if (token == (int32_t)NGHTTP3_QPACK_TOKEN_CONTENT_TYPE) {
         st->has_content_type = true;
-        if (v.len <= sizeof(st->content_type)) {
+        if (v.len == 16u && memcmp(v.base, "application/json", 16u) == 0) {
+            st->content_type_exact_json = true;
+            st->content_type_len = 0u;
+        } else if (v.len <= sizeof(st->content_type)) {
+            st->content_type_exact_json = false;
             if (v.len > 0u) {
                 (void)memcpy(st->content_type, v.base, v.len);
             }
             st->content_type_len = v.len;
         } else {
+            st->content_type_exact_json = false;
             (void)memcpy(st->content_type, "invalid", 7u);
             st->content_type_len = 7u;
         }
@@ -2228,13 +2284,81 @@ static int q_recv_tx_key_cb(ngtcp2_conn *conn, ngtcp2_encryption_level level,
     return 0;
 }
 
+static int q_encrypt_cb(uint8_t *dest, const ngtcp2_crypto_aead *aead,
+                        const ngtcp2_crypto_aead_ctx *aead_ctx,
+                        const uint8_t *plaintext, size_t plaintextlen,
+                        const uint8_t *nonce, size_t noncelen,
+                        const uint8_t *aad, size_t aadlen)
+{
+#if defined(HAVE_AESGCM) && !defined(NO_AES)
+    WOLFSSL_EVP_CIPHER_CTX *ctx =
+        (aead_ctx != NULL) ? (WOLFSSL_EVP_CIPHER_CTX *)aead_ctx->native_handle : NULL;
+    if (ctx != NULL &&
+        (ctx->cipherType == WC_AES_128_GCM_TYPE || ctx->cipherType == WC_AES_256_GCM_TYPE) &&
+        ctx->authTagSz == 16 &&
+        noncelen <= (size_t)UINT32_MAX &&
+        plaintextlen <= (size_t)UINT32_MAX &&
+        aadlen <= (size_t)UINT32_MAX) {
+        int rc = wc_AesGcmEncrypt(&ctx->cipher.aes, dest, plaintext, (word32)plaintextlen,
+                                  nonce, (word32)noncelen, dest + plaintextlen, (word32)16u,
+                                  aad, (word32)aadlen);
+        return (rc == 0) ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+#endif
+    return ngtcp2_crypto_encrypt_cb(dest, aead, aead_ctx, plaintext, plaintextlen,
+                                    nonce, noncelen, aad, aadlen);
+}
+
+static int q_decrypt_cb(uint8_t *dest, const ngtcp2_crypto_aead *aead,
+                        const ngtcp2_crypto_aead_ctx *aead_ctx,
+                        const uint8_t *ciphertext, size_t ciphertextlen,
+                        const uint8_t *nonce, size_t noncelen,
+                        const uint8_t *aad, size_t aadlen)
+{
+#if defined(HAVE_AESGCM) && !defined(NO_AES)
+    WOLFSSL_EVP_CIPHER_CTX *ctx =
+        (aead_ctx != NULL) ? (WOLFSSL_EVP_CIPHER_CTX *)aead_ctx->native_handle : NULL;
+    if (ctx != NULL &&
+        (ctx->cipherType == WC_AES_128_GCM_TYPE || ctx->cipherType == WC_AES_256_GCM_TYPE) &&
+        ctx->authTagSz == 16 &&
+        ciphertextlen >= 16u &&
+        noncelen <= (size_t)UINT32_MAX &&
+        (ciphertextlen - 16u) <= (size_t)UINT32_MAX &&
+        aadlen <= (size_t)UINT32_MAX) {
+        size_t ct_len = ciphertextlen - 16u;
+        int rc = wc_AesGcmDecrypt(&ctx->cipher.aes, dest, ciphertext, (word32)ct_len,
+                                  nonce, (word32)noncelen, ciphertext + ct_len, (word32)16u,
+                                  aad, (word32)aadlen);
+        return (rc == 0) ? 0 : NGTCP2_ERR_DECRYPT;
+    }
+#endif
+    return ngtcp2_crypto_decrypt_cb(dest, aead, aead_ctx, ciphertext, ciphertextlen,
+                                    nonce, noncelen, aad, aadlen);
+}
+
+static int q_hp_mask_cb(uint8_t *dest, const ngtcp2_crypto_cipher *hp,
+                        const ngtcp2_crypto_cipher_ctx *hp_ctx,
+                        const uint8_t *sample)
+{
+#if !defined(NO_AES)
+    WOLFSSL_EVP_CIPHER_CTX *ctx =
+        (hp_ctx != NULL) ? (WOLFSSL_EVP_CIPHER_CTX *)hp_ctx->native_handle : NULL;
+    if (ctx != NULL &&
+        (ctx->cipherType == WC_AES_128_ECB_TYPE || ctx->cipherType == WC_AES_256_ECB_TYPE)) {
+        int rc = wc_AesEcbEncrypt(&ctx->cipher.aes, dest, sample, (word32)NGTCP2_HP_SAMPLELEN);
+        return (rc == 0) ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+#endif
+    return ngtcp2_crypto_hp_mask_cb(dest, hp, hp_ctx, sample);
+}
+
 static const ngtcp2_callbacks g_q_callbacks = {
     .recv_client_initial = ngtcp2_crypto_recv_client_initial_cb,
     .recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb,
     .handshake_completed = q_handshake_completed_cb,
-    .encrypt = ngtcp2_crypto_encrypt_cb,
-    .decrypt = ngtcp2_crypto_decrypt_cb,
-    .hp_mask = ngtcp2_crypto_hp_mask_cb,
+    .encrypt = q_encrypt_cb,
+    .decrypt = q_decrypt_cb,
+    .hp_mask = q_hp_mask_cb,
     .recv_stream_data = q_recv_stream_data_cb,
     .acked_stream_data_offset = q_acked_stream_data_offset_cb,
     .stream_open = q_stream_open_cb,
@@ -2472,6 +2596,9 @@ static void flush_dirty_conn(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t now)
         return;
     }
 
+    ngtcp2_path_storage ps;
+    ngtcp2_path_storage_zero(&ps);
+
     for (uint32_t iter = 0u; iter < TR_MAX_TX_PER_CONN; iter++) {
         nghttp3_vec vec[16];
         int64_t stream_id = -1;
@@ -2495,8 +2622,7 @@ static void flush_dirty_conn(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t now)
             flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
         }
 
-        ngtcp2_path_storage ps;
-        ngtcp2_path_storage_zero(&ps);
+        ps.path.remote.addrlen = 0u;
         ngtcp2_pkt_info pi;
 
         ngtcp2_vec qvec[16];

@@ -1,6 +1,7 @@
 #ifndef INFER_STORE_H
 #define INFER_STORE_H
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -14,7 +15,7 @@
 #define STORE_CACHE_WAYS 4u
 #define STORE_PREFIX_BUCKETS 65536u
 #define STORE_SYNC_PREREDUCE_MAX_COUNT 200000u
-#define STORE_SYNC_PREREDUCE_MAX_BYTES ((uint64_t)256u * 1024u * 1024u)
+#define STORE_SYNC_PREREDUCE_MAX_BYTES ((uint64_t)512u * 1024u * 1024u)
 
 typedef struct store_index_entry {
     uint64_t key;
@@ -33,6 +34,9 @@ typedef struct store_cache_set {
 typedef struct store_bg_state {
     uint64_t next_idx;
     uint64_t advise_pos;
+    pthread_t thread;
+    bool thread_started;
+    int stop;
     bool done;
 } store_bg_state_t;
 

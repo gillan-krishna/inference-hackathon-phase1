@@ -16,6 +16,9 @@
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
 
 #define JSTACK_CAP_REQUEST 32776u
 #define JSTACK_CAP_MANIFEST 4096u
@@ -70,14 +73,29 @@ static inline void skip_json_ws(const char *buf, size_t len, size_t *pos)
     }
 }
 
+static inline void skip_json_ws_ptr(const char **pp, const char *end)
+{
+    const char *p = *pp;
+    if (__builtin_expect(p < end && (unsigned char)*p <= (unsigned char)' ', 0)) {
+        while (p < end && is_json_ws((unsigned char)*p)) {
+            p++;
+        }
+        *pp = p;
+    }
+}
+
 static inline uint32_t sink_feature_fp(const char *data, size_t len)
 {
-    uint32_t b0 = (uint32_t)(unsigned char)data[0];
-    uint32_t bm = (uint32_t)(unsigned char)data[len >> 1u];
-    uint32_t b1 = (uint32_t)(unsigned char)data[len - 1u];
-    uint32_t b2 = (len >= 2u) ? (uint32_t)(unsigned char)data[len - 2u] : 0u;
-    uint32_t b3 = (len >= 3u) ? (uint32_t)(unsigned char)data[len - 3u] : 0u;
-    uint32_t h = (b0 | (bm << 8u) | (b2 << 16u) | (b1 << 24u)) ^ ((uint32_t)len * 2654435761u) ^ (b3 * 2246822519u);
+    uint32_t tail4 = 0u;
+    if (len >= 4u) {
+        (void)memcpy(&tail4, data + len - 4u, 4u);
+    } else {
+        tail4 = (uint32_t)(unsigned char)data[len - 1u] |
+                ((len >= 2u) ? ((uint32_t)(unsigned char)data[len - 2u] << 8u) : 0u);
+    }
+    uint32_t h = tail4 ^
+                 ((uint32_t)(unsigned char)data[0] * 2654435761u) ^
+                 ((uint32_t)len * 2246822519u);
     h ^= h >> 16u;
     h *= 2246822519u;
     h ^= h >> 13u;
@@ -90,12 +108,10 @@ static inline bool sink_bloom_test(const manifest_t *m, const char *data, size_t
         return m->sink_has_empty != 0u;
     }
     uint32_t h = sink_feature_fp(data, len);
-    uint32_t w1 = (h >> 26u) & 63u;
-    uint32_t b1 = (h >> 20u) & 63u;
-    uint32_t w2 = (h >> 14u) & 63u;
-    uint32_t b2 = (h >> 8u) & 63u;
-    return (((m->sink_bloom[w1] >> b1) & 1u) != 0u) &&
-           (((m->sink_bloom[w2] >> b2) & 1u) != 0u);
+    uint32_t w = (h >> 26u) & 63u;
+    uint64_t bmask = (UINT64_C(1) << ((h >> 20u) & 63u)) |
+                     (UINT64_C(1) << ((h >> 14u) & 63u));
+    return (m->sink_bloom[w] & bmask) == bmask;
 }
 
 static inline int hex_digit_val(unsigned char c)
@@ -676,110 +692,111 @@ static const double k_exact_pow10[23] = {
     1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
 };
 
-static bool scan_and_eval_json_number(const char *buf,
-                                      size_t len,
-                                      size_t *pos,
-                                      bytes_view_t *raw_out,
-                                      double *val_out)
+static inline bool scan_and_eval_json_number_ptr(const char **pp,
+                                                 const char *end,
+                                                 const char **raw_start_out,
+                                                 double *val_out)
 {
-    size_t start = *pos;
-    size_t i = start;
+    const char *p = *pp;
+    const char *start = p;
     bool neg = false;
 
-    if (i < len && buf[i] == '-') {
+    if (p < end && *p == '-') {
         neg = true;
-        i++;
+        p++;
     }
-    if (i >= len) {
+    if (p >= end) {
         return false;
     }
 
     uint64_t sig = 0u;
-    int sig_digits = 0;
+    size_t int_digits = 0u;
     bool overflow_sig = false;
 
-    if (buf[i] == '0') {
-        i++;
-        if (i < len && (unsigned int)((unsigned char)buf[i] - (unsigned char)'0') <= 9u) {
+    if (*p == '0') {
+        p++;
+        if (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
             return false;
         }
-    } else if ((unsigned int)((unsigned char)buf[i] - (unsigned char)'1') <= 8u) {
-        sig = (uint64_t)(unsigned char)(buf[i] - '0');
-        sig_digits = 1;
-        i++;
-        while (i < len) {
-            unsigned int d = (unsigned int)((unsigned char)buf[i] - (unsigned char)'0');
+    } else if ((unsigned int)((unsigned char)*p - (unsigned char)'1') <= 8u) {
+        const char *int_start = p;
+        while (p < end) {
+            unsigned int d = (unsigned int)((unsigned char)*p - (unsigned char)'0');
             if (d > 9u) {
                 break;
             }
-            if (sig_digits < 15) {
-                sig = sig * 10u + (uint64_t)d;
-                sig_digits++;
-            } else {
-                overflow_sig = true;
-            }
-            i++;
+            sig = sig * 10u + (uint64_t)d;
+            p++;
+        }
+        int_digits = (size_t)(p - int_start);
+        if (int_digits > 15u) {
+            overflow_sig = true;
         }
     } else {
         return false;
     }
 
-    int frac_digits = 0;
-    if (i < len && buf[i] == '.') {
-        i++;
-        if (i >= len || (unsigned int)((unsigned char)buf[i] - (unsigned char)'0') > 9u) {
+    size_t frac_digits = 0u;
+    if (p < end && *p == '.') {
+        p++;
+        if (p >= end || (unsigned int)((unsigned char)*p - (unsigned char)'0') > 9u) {
             return false;
         }
-        while (i < len) {
-            unsigned int d = (unsigned int)((unsigned char)buf[i] - (unsigned char)'0');
+        const char *frac_start = p;
+        const char *sig_start;
+        if (int_digits == 0u) {
+            while (p < end && *p == '0') {
+                p++;
+            }
+            sig_start = p;
+        } else {
+            sig_start = frac_start;
+        }
+        while (p < end) {
+            unsigned int d = (unsigned int)((unsigned char)*p - (unsigned char)'0');
             if (d > 9u) {
                 break;
             }
-            if (sig_digits == 0) {
-                if (d != 0u) {
-                    sig = (uint64_t)d;
-                    sig_digits = 1;
-                }
-            } else if (sig_digits < 15) {
-                sig = sig * 10u + (uint64_t)d;
-                sig_digits++;
-            } else {
-                overflow_sig = true;
-            }
-            if (frac_digits < 1000000) {
-                frac_digits++;
-            } else {
-                overflow_sig = true;
-            }
-            i++;
+            sig = sig * 10u + (uint64_t)d;
+            p++;
+        }
+        frac_digits = (size_t)(p - frac_start);
+        size_t total_sig = int_digits + (size_t)(p - sig_start);
+        if (total_sig > 15u || frac_digits > 1000000u) {
+            overflow_sig = true;
         }
     }
 
     int exp10 = 0;
-    if (i < len && (buf[i] == 'e' || buf[i] == 'E')) {
-        i++;
+    if (__builtin_expect(p < end && (*p == 'e' || *p == 'E'), 0)) {
+        p++;
         bool exp_neg = false;
-        if (i < len && (buf[i] == '+' || buf[i] == '-')) {
-            exp_neg = (buf[i] == '-');
-            i++;
+        if (p < end && (*p == '+' || *p == '-')) {
+            exp_neg = (*p == '-');
+            p++;
         }
-        if (i >= len || buf[i] < '0' || buf[i] > '9') {
+        if (p >= end || (unsigned int)((unsigned char)*p - (unsigned char)'0') > 9u) {
             return false;
         }
-        while (i < len && buf[i] >= '0' && buf[i] <= '9') {
-            if (exp10 < 1000000) {
-                exp10 = exp10 * 10 + (int)(unsigned char)(buf[i] - '0');
+        while (p < end) {
+            unsigned int d = (unsigned int)((unsigned char)*p - (unsigned char)'0');
+            if (d > 9u) {
+                break;
             }
-            i++;
+            if (exp10 < 1000000) {
+                exp10 = exp10 * 10 + (int)d;
+            } else {
+                overflow_sig = true;
+            }
+            p++;
         }
         if (exp_neg) {
             exp10 = -exp10;
         }
     }
 
-    raw_out->data = buf + start;
-    raw_out->len = i - start;
-    *pos = i;
+    *raw_start_out = start;
+    *pp = p;
 
     /* Clinger exact IEEE-754 fast path: sig < 10^15 < 2^53 and |e| <= 22. */
     if (!overflow_sig) {
@@ -787,7 +804,7 @@ static bool scan_and_eval_json_number(const char *buf,
             *val_out = neg ? -0.0 : 0.0;
             return true;
         }
-        int e = exp10 - frac_digits;
+        int e = exp10 - (int)frac_digits;
         if (e == 0) {
             double v = (double)sig;
             *val_out = neg ? -v : v;
@@ -805,7 +822,7 @@ static bool scan_and_eval_json_number(const char *buf,
         }
     }
 
-    *val_out = eval_json_number(raw_out->data, raw_out->len);
+    *val_out = eval_json_number(start, (size_t)(p - start));
     return true;
 }
 
@@ -1357,8 +1374,10 @@ static bool parse_manifest_sinks(const char *buf,
             out->sink_has_empty = 1u;
         } else {
             uint32_t fp = sink_feature_fp(feat_v.data, feat_v.len);
-            out->sink_bloom[(fp >> 26u) & 63u] |= (UINT64_C(1) << ((fp >> 20u) & 63u));
-            out->sink_bloom[(fp >> 14u) & 63u] |= (UINT64_C(1) << ((fp >> 8u) & 63u));
+            uint32_t w = (fp >> 26u) & 63u;
+            uint64_t bmask = (UINT64_C(1) << ((fp >> 20u) & 63u)) |
+                             (UINT64_C(1) << ((fp >> 14u) & 63u));
+            out->sink_bloom[w] |= bmask;
         }
         out->has_sinks = 1u;
 
@@ -1535,12 +1554,22 @@ int manifest_load(manifest_t *out, const char *models_dir, void *arena_buf, size
         return -1;
     }
 
+#if defined(__x86_64__) && defined(__GNUC__)
+    __builtin_cpu_init();
+    out->use_avx2 = (__builtin_cpu_supports("avx2") != 0) ? 1u : 0u;
+#else
+    out->use_avx2 = 0u;
+#endif
+
     return 0;
 }
 
 static bool content_type_is_json(const char *ct, size_t ct_len)
 {
     if (ct == NULL) {
+        return true;
+    }
+    if (ct_len == 16u && memcmp(ct, "application/json", 16u) == 0) {
         return true;
     }
 
@@ -1622,6 +1651,25 @@ static top_key_kind_t classify_top_key(bytes_view_t raw, size_t dec_len, bool ha
 
 static bool parse_entity_hex(bytes_view_t raw, size_t dec_len, bool has_esc, uint64_t *key_out)
 {
+    static const int8_t k_hex_lo[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+         0, 1, 2, 3, 4, 5, 6, 7, 8, 9,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+
     if (dec_len != 16u) {
         return false;
     }
@@ -1639,50 +1687,25 @@ static bool parse_entity_hex(bytes_view_t raw, size_t dec_len, bool has_esc, uin
 
     uint64_t key = 0u;
     for (size_t i = 0u; i < 16u; i++) {
-        unsigned char c = (unsigned char)s[i];
-        uint64_t nib = 0u;
-        if (c >= (unsigned char)'0' && c <= (unsigned char)'9') {
-            nib = (uint64_t)(c - (unsigned char)'0');
-        } else if (c >= (unsigned char)'a' && c <= (unsigned char)'f') {
-            nib = 10u + (uint64_t)(c - (unsigned char)'a');
-        } else {
+        int8_t nib = k_hex_lo[(unsigned char)s[i]];
+        if (nib < 0) {
             return false;
         }
-        key = (key << 4u) | nib;
+        key = (key << 4u) | (uint64_t)(unsigned char)nib;
     }
     *key_out = key;
     return true;
 }
 
-static void match_sink_rules(const manifest_t *manifest,
-                             bytes_view_t fkey_raw,
-                             size_t fkey_dec_len,
-                             bool fkey_has_esc,
-                             double val,
-                             bytes_view_t num_raw,
-                             parsed_request_t *out,
-                             int16_t *rule_slot,
-                             uint64_t matched_mask[2])
+static void match_sink_rules_unescaped(const manifest_t *manifest,
+                                       const char *fname,
+                                       size_t flen,
+                                       double val,
+                                       bytes_view_t num_raw,
+                                       parsed_request_t *out,
+                                       int16_t *rule_slot,
+                                       uint64_t matched_mask[2])
 {
-    char dec_buf[DECODE_STACK_CAP];
-    const char *fname = fkey_raw.data;
-    size_t flen = fkey_raw.len;
-
-    if (fkey_has_esc) {
-        if (fkey_dec_len > sizeof(dec_buf)) {
-            return;
-        }
-        size_t out_len = 0u;
-        if (!decode_json_string(fkey_raw.data, fkey_raw.len, dec_buf, sizeof(dec_buf), &out_len)) {
-            return;
-        }
-        fname = dec_buf;
-        flen = out_len;
-        if (!sink_bloom_test(manifest, fname, flen)) {
-            return;
-        }
-    }
-
     uint64_t h = fnv1a_update(fnv1a_init(), fname, flen);
     size_t bucket = (size_t)(h & (MANIFEST_HASH_BUCKETS - 1u));
     int16_t idx = manifest->sink_buckets[bucket];
@@ -1712,6 +1735,29 @@ static void match_sink_rules(const manifest_t *manifest,
     }
 }
 
+static __attribute__((noinline)) void match_sink_rules_escaped(const manifest_t *manifest,
+                                                             bytes_view_t fkey_raw,
+                                                             size_t fkey_dec_len,
+                                                             double val,
+                                                             bytes_view_t num_raw,
+                                                             parsed_request_t *out,
+                                                             int16_t *rule_slot,
+                                                             uint64_t matched_mask[2])
+{
+    char dec_buf[DECODE_STACK_CAP];
+    if (fkey_dec_len > sizeof(dec_buf)) {
+        return;
+    }
+    size_t out_len = 0u;
+    if (!decode_json_string(fkey_raw.data, fkey_raw.len, dec_buf, sizeof(dec_buf), &out_len)) {
+        return;
+    }
+    if (!sink_bloom_test(manifest, dec_buf, out_len)) {
+        return;
+    }
+    match_sink_rules_unescaped(manifest, dec_buf, out_len, val, num_raw, out, rule_slot, matched_mask);
+}
+
 static __attribute__((noinline)) bool json_skip_nested_request(const char *buf,
                                                                size_t len,
                                                                size_t *pos)
@@ -1730,6 +1776,420 @@ static inline bool json_skip_value_request(const char *buf, size_t len, size_t *
         return scan_json_primitive(buf, len, pos);
     }
     return json_skip_nested_request(buf, len, pos);
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+static inline __attribute__((always_inline, target("avx2"))) bool scan_json_string_avx2_ptr(
+    const char *buf,
+    const char *end,
+    const char **pp,
+    __m256i v_ctrl,
+    __m256i v_quote,
+    __m256i v_bs,
+    bytes_view_t *raw_out,
+    size_t *dec_len_out,
+    bool *has_esc_out)
+{
+    const char *p = *pp;
+    if (__builtin_expect(p >= end || *p != '"', 0)) {
+        return false;
+    }
+    p++;
+    const char *start = p;
+
+    while ((size_t)(end - p) >= 32u) {
+        __m256i chunk;
+        (void)memcpy(&chunk, p, 32u);
+        __m256i bad = _mm256_or_si256(
+            _mm256_cmpgt_epi8(v_ctrl, chunk),
+            _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v_quote),
+                            _mm256_cmpeq_epi8(chunk, v_bs)));
+        unsigned int mask = (unsigned int)_mm256_movemask_epi8(bad);
+        if (mask != 0u) {
+            p += (size_t)(unsigned int)__builtin_ctz(mask);
+            if (__builtin_expect(*p == '"', 1)) {
+                size_t slen = (size_t)(p - start);
+                raw_out->data = start;
+                raw_out->len = slen;
+                *dec_len_out = slen;
+                *has_esc_out = false;
+                *pp = p + 1;
+                return true;
+            }
+            goto slow;
+        }
+        p += 32;
+    }
+
+    if ((size_t)(end - p) >= 16u) {
+        __m128i v_ctrl128 = _mm256_castsi256_si128(v_ctrl);
+        __m128i v_quote128 = _mm256_castsi256_si128(v_quote);
+        __m128i v_bs128 = _mm256_castsi256_si128(v_bs);
+        __m128i chunk;
+        (void)memcpy(&chunk, p, 16u);
+        __m128i bad = _mm_or_si128(
+            _mm_cmplt_epi8(chunk, v_ctrl128),
+            _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote128),
+                         _mm_cmpeq_epi8(chunk, v_bs128)));
+        unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
+        if (mask != 0u) {
+            p += (size_t)(unsigned int)__builtin_ctz(mask);
+            if (__builtin_expect(*p == '"', 1)) {
+                size_t slen = (size_t)(p - start);
+                raw_out->data = start;
+                raw_out->len = slen;
+                *dec_len_out = slen;
+                *has_esc_out = false;
+                *pp = p + 1;
+                return true;
+            }
+            goto slow;
+        }
+        p += 16;
+    }
+
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+        if (c == (unsigned char)'"') {
+            size_t slen = (size_t)(p - start);
+            raw_out->data = start;
+            raw_out->len = slen;
+            *dec_len_out = slen;
+            *has_esc_out = false;
+            *pp = p + 1;
+            return true;
+        }
+        if (__builtin_expect(c < 0x20u || c >= 0x80u || c == (unsigned char)'\\', 0)) {
+            goto slow;
+        }
+        p++;
+    }
+    return false;
+
+slow:
+    {
+        size_t pos_tmp = (size_t)(p - buf);
+        bool ok = scan_json_string_slow(buf, (size_t)(end - buf), &pos_tmp,
+                                        (size_t)(start - buf), (size_t)(p - buf),
+                                        (size_t)(p - start),
+                                        raw_out, dec_len_out, has_esc_out);
+        if (ok) {
+            *pp = buf + pos_tmp;
+        }
+        return ok;
+    }
+}
+
+static __attribute__((target("avx2"), noinline)) bool parse_infer_features_avx2(
+    const char *buf,
+    size_t len,
+    size_t *pos,
+    const manifest_t *manifest,
+    parsed_request_t *out,
+    bool *features_val_err)
+{
+    const char *p = buf + *pos + 1u;
+    const char *end = buf + len;
+    skip_json_ws_ptr(&p, end);
+    if (p < end && *p == '}') {
+        *pos = (size_t)(p - buf) + 1u;
+        return true;
+    }
+
+    const __m256i v_ctrl = _mm256_set1_epi8(0x20);
+    const __m256i v_quote = _mm256_set1_epi8('"');
+    const __m256i v_bs = _mm256_set1_epi8('\\');
+
+    int16_t rule_slot[MANIFEST_MAX_SINKS];
+    uint64_t matched_mask[2] = {0u, 0u};
+    bool check_sinks = (manifest != NULL && manifest->has_sinks != 0u);
+    double stub_sum = 0.0;
+
+    for (;;) {
+        skip_json_ws_ptr(&p, end);
+        bytes_view_t fkey_raw;
+        size_t fkey_dec_len = 0u;
+        bool fkey_has_esc = false;
+        if (!scan_json_string_avx2_ptr(buf, end, &p, v_ctrl, v_quote, v_bs,
+                                       &fkey_raw, &fkey_dec_len, &fkey_has_esc)) {
+            return false;
+        }
+
+        skip_json_ws_ptr(&p, end);
+        if (__builtin_expect(p >= end || *p != ':', 0)) {
+            return false;
+        }
+        p++;
+        skip_json_ws_ptr(&p, end);
+        if (__builtin_expect(p >= end, 0)) {
+            return false;
+        }
+
+        char vc = *p;
+        if (vc == '"') {
+            bytes_view_t dummy_raw;
+            size_t vdec_len = 0u;
+            bool dummy_esc = false;
+            if (!scan_json_string_avx2_ptr(buf, end, &p, v_ctrl, v_quote, v_bs,
+                                           &dummy_raw, &vdec_len, &dummy_esc)) {
+                return false;
+            }
+            stub_sum += (double)vdec_len;
+        } else if (vc == '-' || (vc >= '0' && vc <= '9')) {
+            const char *num_start = NULL;
+            double val = 0.0;
+            if (!scan_and_eval_json_number_ptr(&p, end, &num_start, &val)) {
+                return false;
+            }
+            if (__builtin_expect(!isfinite(val), 0)) {
+                *features_val_err = true;
+            } else {
+                stub_sum += val;
+                if (check_sinks &&
+                    (__builtin_expect(fkey_has_esc, 0) ||
+                     __builtin_expect(sink_bloom_test(manifest, fkey_raw.data, fkey_raw.len), 0))) {
+                    bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
+                    if (__builtin_expect(fkey_has_esc, 0)) {
+                        match_sink_rules_escaped(manifest, fkey_raw, fkey_dec_len,
+                                                 val, num_raw, out, rule_slot, matched_mask);
+                    } else {
+                        match_sink_rules_unescaped(manifest, fkey_raw.data, fkey_raw.len,
+                                                   val, num_raw, out, rule_slot, matched_mask);
+                    }
+                }
+            }
+        } else if (vc == 'n') {
+            if ((size_t)(end - p) < 4u || memcmp(p, "null", 4u) != 0) {
+                return false;
+            }
+            p += 4;
+        } else if (vc == 't' || vc == 'f') {
+            size_t pos_tmp = (size_t)(p - buf);
+            if (!scan_json_primitive(buf, len, &pos_tmp)) {
+                return false;
+            }
+            p = buf + pos_tmp;
+            *features_val_err = true;
+        } else if (vc == '{' || vc == '[') {
+            size_t pos_tmp = (size_t)(p - buf);
+            if (!json_skip_nested_request(buf, len, &pos_tmp)) {
+                return false;
+            }
+            p = buf + pos_tmp;
+            *features_val_err = true;
+        } else {
+            return false;
+        }
+
+        skip_json_ws_ptr(&p, end);
+        if (__builtin_expect(p >= end, 0)) {
+            return false;
+        }
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        if (*p == '}') {
+            p++;
+            break;
+        }
+        return false;
+    }
+
+    *pos = (size_t)(p - buf);
+    out->stub_output = stub_sum;
+    return true;
+}
+#endif
+
+static inline bool scan_json_string_ptr(const char *buf,
+                                        const char *end,
+                                        const char **pp,
+                                        bytes_view_t *raw_out,
+                                        size_t *dec_len_out,
+                                        bool *has_esc_out)
+{
+    const char *p = *pp;
+    if (__builtin_expect(p >= end || *p != '"', 0)) {
+        return false;
+    }
+    p++;
+    const char *start = p;
+
+#if defined(__SSE2__)
+    const __m128i v_ctrl = _mm_set1_epi8(0x20);
+    const __m128i v_quote = _mm_set1_epi8('"');
+    const __m128i v_bs = _mm_set1_epi8('\\');
+    while ((size_t)(end - p) >= 16u) {
+        __m128i chunk;
+        (void)memcpy(&chunk, p, 16u);
+        __m128i bad = _mm_or_si128(
+            _mm_cmplt_epi8(chunk, v_ctrl),
+            _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote),
+                         _mm_cmpeq_epi8(chunk, v_bs)));
+        unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
+        if (mask != 0u) {
+            p += (size_t)(unsigned int)__builtin_ctz(mask);
+            if (__builtin_expect(*p == '"', 1)) {
+                size_t slen = (size_t)(p - start);
+                raw_out->data = start;
+                raw_out->len = slen;
+                *dec_len_out = slen;
+                *has_esc_out = false;
+                *pp = p + 1;
+                return true;
+            }
+            goto slow;
+        }
+        p += 16;
+    }
+#endif
+
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+        if (c == (unsigned char)'"') {
+            size_t slen = (size_t)(p - start);
+            raw_out->data = start;
+            raw_out->len = slen;
+            *dec_len_out = slen;
+            *has_esc_out = false;
+            *pp = p + 1;
+            return true;
+        }
+        if (__builtin_expect(c < 0x20u || c >= 0x80u || c == (unsigned char)'\\', 0)) {
+            goto slow;
+        }
+        p++;
+    }
+    return false;
+
+slow:
+    {
+        size_t pos_tmp = (size_t)(p - buf);
+        bool ok = scan_json_string_slow(buf, (size_t)(end - buf), &pos_tmp,
+                                        (size_t)(start - buf), (size_t)(p - buf),
+                                        (size_t)(p - start),
+                                        raw_out, dec_len_out, has_esc_out);
+        if (ok) {
+            *pp = buf + pos_tmp;
+        }
+        return ok;
+    }
+}
+
+static __attribute__((noinline)) bool parse_infer_features_sse2(
+    const char *buf,
+    size_t len,
+    size_t *pos,
+    const manifest_t *manifest,
+    parsed_request_t *out,
+    bool *features_val_err)
+{
+    const char *p = buf + *pos + 1u;
+    const char *end = buf + len;
+    skip_json_ws_ptr(&p, end);
+    if (p < end && *p == '}') {
+        *pos = (size_t)(p - buf) + 1u;
+        return true;
+    }
+
+    int16_t rule_slot[MANIFEST_MAX_SINKS];
+    uint64_t matched_mask[2] = {0u, 0u};
+    bool check_sinks = (manifest != NULL && manifest->has_sinks != 0u);
+    double stub_sum = 0.0;
+
+    for (;;) {
+        skip_json_ws_ptr(&p, end);
+        bytes_view_t fkey_raw;
+        size_t fkey_dec_len = 0u;
+        bool fkey_has_esc = false;
+        if (!scan_json_string_ptr(buf, end, &p, &fkey_raw, &fkey_dec_len, &fkey_has_esc)) {
+            return false;
+        }
+
+        skip_json_ws_ptr(&p, end);
+        if (__builtin_expect(p >= end || *p != ':', 0)) {
+            return false;
+        }
+        p++;
+        skip_json_ws_ptr(&p, end);
+        if (__builtin_expect(p >= end, 0)) {
+            return false;
+        }
+
+        char vc = *p;
+        if (vc == '"') {
+            bytes_view_t dummy_raw;
+            size_t vdec_len = 0u;
+            bool dummy_esc = false;
+            if (!scan_json_string_ptr(buf, end, &p, &dummy_raw, &vdec_len, &dummy_esc)) {
+                return false;
+            }
+            stub_sum += (double)vdec_len;
+        } else if (vc == '-' || (vc >= '0' && vc <= '9')) {
+            const char *num_start = NULL;
+            double val = 0.0;
+            if (!scan_and_eval_json_number_ptr(&p, end, &num_start, &val)) {
+                return false;
+            }
+            if (__builtin_expect(!isfinite(val), 0)) {
+                *features_val_err = true;
+            } else {
+                stub_sum += val;
+                if (check_sinks &&
+                    (__builtin_expect(fkey_has_esc, 0) ||
+                     __builtin_expect(sink_bloom_test(manifest, fkey_raw.data, fkey_raw.len), 0))) {
+                    bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
+                    if (__builtin_expect(fkey_has_esc, 0)) {
+                        match_sink_rules_escaped(manifest, fkey_raw, fkey_dec_len,
+                                                 val, num_raw, out, rule_slot, matched_mask);
+                    } else {
+                        match_sink_rules_unescaped(manifest, fkey_raw.data, fkey_raw.len,
+                                                   val, num_raw, out, rule_slot, matched_mask);
+                    }
+                }
+            }
+        } else if (vc == 'n') {
+            if ((size_t)(end - p) < 4u || memcmp(p, "null", 4u) != 0) {
+                return false;
+            }
+            p += 4;
+        } else if (vc == 't' || vc == 'f') {
+            size_t pos_tmp = (size_t)(p - buf);
+            if (!scan_json_primitive(buf, len, &pos_tmp)) {
+                return false;
+            }
+            p = buf + pos_tmp;
+            *features_val_err = true;
+        } else if (vc == '{' || vc == '[') {
+            size_t pos_tmp = (size_t)(p - buf);
+            if (!json_skip_nested_request(buf, len, &pos_tmp)) {
+                return false;
+            }
+            p = buf + pos_tmp;
+            *features_val_err = true;
+        } else {
+            return false;
+        }
+
+        skip_json_ws_ptr(&p, end);
+        if (__builtin_expect(p >= end, 0)) {
+            return false;
+        }
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        if (*p == '}') {
+            p++;
+            break;
+        }
+        return false;
+    }
+
+    *pos = (size_t)(p - buf);
+    out->stub_output = stub_sum;
+    return true;
 }
 
 static bool parse_infer_features(const char *buf,
@@ -1753,111 +2213,20 @@ static bool parse_infer_features(const char *buf,
     }
 
     *features_is_obj = true;
-    (*pos)++;
-    skip_json_ws(buf, len, pos);
-    if (*pos < len && buf[*pos] == '}') {
-        (*pos)++;
-        return true;
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (manifest != NULL && manifest->use_avx2 != 0u) {
+        return parse_infer_features_avx2(buf, len, pos, manifest, out, features_val_err);
     }
-
-    int16_t rule_slot[MANIFEST_MAX_SINKS];
-    uint64_t matched_mask[2] = {0u, 0u};
-    bool check_sinks = (manifest != NULL && manifest->has_sinks != 0u);
-    double stub_sum = 0.0;
-
-    for (;;) {
-        skip_json_ws(buf, len, pos);
-        bytes_view_t fkey_raw;
-        size_t fkey_dec_len = 0u;
-        bool fkey_has_esc = false;
-        if (!scan_json_string(buf, len, pos, &fkey_raw, &fkey_dec_len, &fkey_has_esc)) {
-            return false;
-        }
-
-        skip_json_ws(buf, len, pos);
-        if (*pos >= len || buf[*pos] != ':') {
-            return false;
-        }
-        (*pos)++;
-        skip_json_ws(buf, len, pos);
-        if (*pos >= len) {
-            return false;
-        }
-
-        char vc = buf[*pos];
-        if (vc == '"') {
-            bytes_view_t fval_raw;
-            size_t fval_dec_len = 0u;
-            bool fval_has_esc = false;
-            if (!scan_json_string(buf, len, pos, &fval_raw, &fval_dec_len, &fval_has_esc)) {
-                return false;
-            }
-            stub_sum += (double)fval_dec_len;
-        } else if (vc == '-' || (vc >= '0' && vc <= '9')) {
-            bytes_view_t num_raw;
-            double val = 0.0;
-            if (!scan_and_eval_json_number(buf, len, pos, &num_raw, &val)) {
-                return false;
-            }
-            if (!isfinite(val)) {
-                *features_val_err = true;
-            } else {
-                stub_sum += val;
-                if (check_sinks &&
-                    (__builtin_expect(fkey_has_esc, 0) ||
-                     __builtin_expect(sink_bloom_test(manifest, fkey_raw.data, fkey_raw.len), 0))) {
-                    match_sink_rules(manifest, fkey_raw, fkey_dec_len, fkey_has_esc,
-                                     val, num_raw, out, rule_slot, matched_mask);
-                }
-            }
-        } else if (vc == 'n') {
-            if (*pos + 4u > len || memcmp(buf + *pos, "null", 4u) != 0) {
-                return false;
-            }
-            *pos += 4u;
-        } else if (vc == 't' || vc == 'f') {
-            if (!scan_json_primitive(buf, len, pos)) {
-                return false;
-            }
-            *features_val_err = true;
-        } else if (vc == '{' || vc == '[') {
-            if (!json_skip_nested_request(buf, len, pos)) {
-                return false;
-            }
-            *features_val_err = true;
-        } else {
-            return false;
-        }
-
-        skip_json_ws(buf, len, pos);
-        if (*pos >= len) {
-            return false;
-        }
-        if (buf[*pos] == ',') {
-            (*pos)++;
-            continue;
-        }
-        if (buf[*pos] == '}') {
-            (*pos)++;
-            break;
-        }
-        return false;
-    }
-
-    out->stub_output = stub_sum;
-    return true;
+#endif
+    return parse_infer_features_sse2(buf, len, pos, manifest, out, features_val_err);
 }
 
-static bool lookup_manifest_route(const manifest_t *manifest,
-                                  bytes_view_t fam_raw,
-                                  bool fam_has_esc,
-                                  bytes_view_t ver_raw,
-                                  bool ver_has_esc)
+static __attribute__((noinline)) bool lookup_manifest_route_escaped(const manifest_t *manifest,
+                                                                    bytes_view_t fam_raw,
+                                                                    bool fam_has_esc,
+                                                                    bytes_view_t ver_raw,
+                                                                    bool ver_has_esc)
 {
-    if (manifest == NULL) {
-        return false;
-    }
-
     char fam_dec[DECODE_STACK_CAP];
     char ver_dec[DECODE_STACK_CAP];
     bytes_view_t fam = fam_raw;
@@ -1882,6 +2251,22 @@ static bool lookup_manifest_route(const manifest_t *manifest,
 
     uint64_t h = hash_route(fam, ver);
     return manifest_has_route(manifest, fam, ver, h);
+}
+
+static bool lookup_manifest_route(const manifest_t *manifest,
+                                  bytes_view_t fam_raw,
+                                  bool fam_has_esc,
+                                  bytes_view_t ver_raw,
+                                  bool ver_has_esc)
+{
+    if (manifest == NULL) {
+        return false;
+    }
+    if (__builtin_expect(fam_has_esc || ver_has_esc, 0)) {
+        return lookup_manifest_route_escaped(manifest, fam_raw, fam_has_esc, ver_raw, ver_has_esc);
+    }
+    uint64_t h = hash_route(fam_raw, ver_raw);
+    return manifest_has_route(manifest, fam_raw, ver_raw, h);
 }
 
 infer_err_t parse_infer_request(const char *body,

@@ -8,13 +8,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #define STORE_SCORE_UNSET UINT64_C(0x7ff8000000000001)
-#define STORE_SCAN_BUF_BYTES ((size_t)65536u)
+#define STORE_SCAN_BUF_BYTES ((size_t)131072u)
 #define STORE_FADVISE_GRANULARITY ((uint64_t)1024u * 1024u)
 
 _Static_assert(sizeof(store_index_entry_t) == STORE_INDEX_ENTRY_BYTES,
@@ -245,7 +246,8 @@ static void store_drop_page_cache(int fd, uint64_t off, uint64_t len) {
 }
 
 static void store_pre_reduce_bytes(const entity_store_t *store, uint64_t budget_bytes, bool seed_cache) {
-    if (store == NULL || store->fd < 0 || store->bg == NULL || store->bg->done ||
+    if (store == NULL || store->fd < 0 || store->bg == NULL ||
+        __atomic_load_n(&store->bg->done, __ATOMIC_ACQUIRE) ||
         store->index_entries == NULL || store->precomputed_bits == NULL) {
         return;
     }
@@ -256,7 +258,9 @@ static void store_pre_reduce_bytes(const entity_store_t *store, uint64_t budget_
     size_t win_len = 0u;
     uint64_t processed = 0u;
 
-    while (processed < budget_bytes && bg->next_idx < store->count) {
+    while (processed < budget_bytes &&
+           bg->next_idx < store->count &&
+           !__atomic_load_n(&bg->stop, __ATOMIC_ACQUIRE)) {
         uint64_t idx = bg->next_idx;
         uint64_t key = store->index_entries[idx].key;
         uint64_t roff = store->index_entries[idx].record_offset;
@@ -272,7 +276,7 @@ static void store_pre_reduce_bytes(const entity_store_t *store, uint64_t budget_
             uint64_t remain = store->file_size - roff;
             size_t chunk_len = (remain > (uint64_t)sizeof(buf)) ? sizeof(buf) : (size_t)remain;
             if (pread_exact(store->fd, buf, chunk_len, roff) != 0) {
-                bg->done = true;
+                __atomic_store_n(&bg->done, true, __ATOMIC_RELEASE);
                 break;
             }
             win_off = roff;
@@ -319,15 +323,29 @@ static void store_pre_reduce_bytes(const entity_store_t *store, uint64_t budget_
     }
 
     if (bg->next_idx >= store->count) {
-        bg->done = true;
         if (store->file_size > bg->advise_pos) {
             store_drop_page_cache(store->fd, bg->advise_pos, store->file_size - bg->advise_pos);
             bg->advise_pos = store->file_size;
         }
+        __atomic_store_n(&bg->done, true, __ATOMIC_RELEASE);
     }
 }
 
+static void *store_bg_thread_main(void *arg) {
+    const entity_store_t *store = (const entity_store_t *)arg;
+    store_bg_state_t *bg = store->bg;
+    while (!__atomic_load_n(&bg->stop, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&bg->done, __ATOMIC_ACQUIRE)) {
+        store_pre_reduce_bytes(store, (uint64_t)4u * 1024u * 1024u, false);
+        (void)sched_yield();
+    }
+    return NULL;
+}
+
 void store_pre_reduce_step(const entity_store_t *store) {
+    if (store == NULL || store->bg == NULL || store->bg->thread_started) {
+        return;
+    }
     store_pre_reduce_bytes(store, (uint64_t)STORE_SCAN_BUF_BYTES, false);
 }
 
@@ -410,6 +428,8 @@ static int store_try_load_index(entity_store_t *store) {
                 }
                 bg->next_idx = 0u;
                 bg->advise_pos = store->records_offset;
+                bg->thread_started = false;
+                bg->stop = 0;
                 bg->done = false;
                 store->precomputed_bits = scores;
                 store->bg = bg;
@@ -498,10 +518,17 @@ int store_open(entity_store_t *store, const char *data_dir) {
         return -1;
     }
 
-    if (store->precomputed_bits != NULL && store->bg != NULL &&
-        store->count <= (uint64_t)STORE_SYNC_PREREDUCE_MAX_COUNT &&
-        store->file_size <= STORE_SYNC_PREREDUCE_MAX_BYTES) {
-        store_pre_reduce_bytes(store, UINT64_MAX, true);
+    if (store->precomputed_bits != NULL && store->bg != NULL) {
+        if (store->count <= (uint64_t)STORE_SYNC_PREREDUCE_MAX_COUNT &&
+            store->file_size <= STORE_SYNC_PREREDUCE_MAX_BYTES) {
+            store_pre_reduce_bytes(store, UINT64_MAX, true);
+        } else if (pthread_create(&store->bg->thread, NULL, store_bg_thread_main, store) == 0) {
+            store->bg->thread_started = true;
+        } else {
+#ifdef __linux__
+            (void)posix_fadvise(store->fd, (off_t)0, (off_t)0, POSIX_FADV_RANDOM);
+#endif
+        }
     } else {
 #ifdef __linux__
         (void)posix_fadvise(store->fd, (off_t)0, (off_t)0, POSIX_FADV_RANDOM);
@@ -514,6 +541,11 @@ int store_open(entity_store_t *store, const char *data_dir) {
 void store_close(entity_store_t *store) {
     if (store == NULL) {
         return;
+    }
+    if (store->bg != NULL && store->bg->thread_started) {
+        __atomic_store_n(&store->bg->stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(store->bg->thread, NULL);
+        store->bg->thread_started = false;
     }
     if (store->fd >= 0) {
         (void)close(store->fd);

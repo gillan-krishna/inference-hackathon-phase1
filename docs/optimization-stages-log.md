@@ -16,6 +16,7 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 | `S4` | `S4-sink-store-io` | `a348377` | `fast` | 14,408.8 | 19,015.7 | 20,116.9 | 34,955.7 | 156,625.6 | 6.27 | 9.09 | 76.47x | PASS |
 | `S5` | `S5-proto-infer-simd` | `f607078` | `fast` | 17,871.9 | 22,467.3 | 21,397.3 | 38,055.3 | 203,780.8 | 5.89 | 8.83 | 89.26x | PASS |
 | `S6` | `S6-pgo-lto-polish` | `c47611b` | `fast` | 18,455.3 | 22,153.2 | 18,877.2 | 36,605.9 | 218,883.2 | 6.66 | 9.86 | 86.73x | PASS |
+| `S7` | `S7-avx2-direct-aead-lto-store` | `77ad943` | `fast` | 18,817.4 | 22,976.2 | 18,798.4 | 35,399.1 | 235,128.8 | 6.66 | 10.37 | 89.55x | PASS |
 
 ---
 
@@ -30,6 +31,7 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 | `S4` | +46.2% (better) | -40.8% (better) | 0.2810 | 0.0000 | 0.1271 | 0.0000 | 0 | 1.0x | 22.89 |
 | `S5` | +6.4% (better) | -2.9% (better) | 0.2801 | 0.0000 | 0.1273 | 0.0000 | 0 | 1.1x | 23.41 |
 | `S6` | -11.8% (worse) | +11.7% (worse) | 0.3530 | 0.0000 | 0.1232 | 0.0000 | 0 | 1.4x | 23.21 |
+| `S7` | -0.4% (worse) | +5.2% (worse) | 0.3482 | 0.0000 | 0.1219 | 0.0000 | 0 | 1.1x | 47.51 |
 
 ---
 
@@ -39,44 +41,44 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 ```mermaid
 xychart-beta
     title "Fast-Mode Throughput by Stage (RPS)"
-    x-axis ["S0-nginx", "S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish"]
+    x-axis ["S0-nginx", "S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish", "S7-avx2-direct-aead-lto-store"]
     y-axis "Throughput RPS" 0 --> 30000
-    bar [516.4, 12765.0, 11213.5, 13759.0, 20116.9, 21397.3, 18877.2]
-    line [327.8, 7874.5, 6777.1, 12024.2, 19015.7, 22467.3, 22153.2]
-    line [195.9, 4507.1, 4144.0, 7593.2, 14408.8, 17871.9, 18455.3]
+    bar [516.4, 12765.0, 11213.5, 13759.0, 20116.9, 21397.3, 18877.2, 18798.4]
+    line [327.8, 7874.5, 6777.1, 12024.2, 19015.7, 22467.3, 22153.2, 22976.2]
+    line [195.9, 4507.1, 4144.0, 7593.2, 14408.8, 17871.9, 18455.3, 18817.4]
 ```
 
 ### Graph 2: Clean Zero-Slow 4-Core RPS vs. 8-Core Projection (C17 Stages)
 ```mermaid
 xychart-beta
     title "Clean 4c RPS vs. 8-Core Projected RPS"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish"]
-    y-axis "Throughput RPS" 0 --> 255000
-    bar [33740.8, 32826.4, 66892.8, 156625.6, 203780.8, 218883.2]
-    line [14936.3, 14182.8, 21427.6, 34955.7, 38055.3, 36605.9]
-    line [8435.2, 7863.3, 14703.2, 27270.3, 32463.5, 33052.0]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish", "S7-avx2-direct-aead-lto-store"]
+    y-axis "Throughput RPS" 0 --> 275000
+    bar [33740.8, 32826.4, 66892.8, 156625.6, 203780.8, 218883.2, 235128.8]
+    line [14936.3, 14182.8, 21427.6, 34955.7, 38055.3, 36605.9, 35399.1]
+    line [8435.2, 7863.3, 14703.2, 27270.3, 32463.5, 33052.0, 34067.4]
 ```
 
 ### Graph 3: 4-Core Latency Reduction (`p50` & `p99` ms, C17 Stages)
 ```mermaid
 xychart-beta
     title "4-Core Tail & Median Latency by Stage (ms)"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish"]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish", "S7-avx2-direct-aead-lto-store"]
     y-axis "Latency ms" 0 --> 70
-    bar [25.09, 38.91, 15.36, 9.09, 8.83, 9.86]
-    line [8.96, 8.58, 8.96, 6.27, 5.89, 6.66]
+    bar [25.09, 38.91, 15.36, 9.09, 8.83, 9.86, 10.37]
+    line [8.96, 8.58, 8.96, 6.27, 5.89, 6.66, 6.66]
 ```
 
 ### Graph 4: 4-Core Syscall Efficiency (`total`, `rng`, `write`, `pread64` per req)
 ```mermaid
 xychart-beta
     title "Syscalls per Request by Stage"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish"]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish", "S7-avx2-direct-aead-lto-store"]
     y-axis "Syscalls per Request" 0 --> 1.2
-    bar [0.9847, 0.4007, 0.3273, 0.281, 0.2801, 0.353]
-    line [0.4512, 0.0, 0.0, 0.0, 0.0, 0.0]
-    line [0.2034, 0.182, 0.1235, 0.1271, 0.1273, 0.1232]
-    line [0.0537, 0.0521, 0.0542, 0.0, 0.0, 0.0]
+    bar [0.9847, 0.4007, 0.3273, 0.281, 0.2801, 0.353, 0.3482]
+    line [0.4512, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    line [0.2034, 0.182, 0.1235, 0.1271, 0.1273, 0.1232, 0.1219]
+    line [0.0537, 0.0521, 0.0542, 0.0, 0.0, 0.0, 0.0]
 ```
 
 ---
@@ -127,3 +129,10 @@ xychart-beta
 - **What Was Modified:** Replaced 3-way sink pre-filter (~50% FP) with 2-probe 4096-bit (512 B) L1-hot sink_bloom (<0.3% FP); split scan_json_string into inline SSE2 ASCII fast path + noinline slow path eliminating ~76M calls; 1-compare compact-JSON skip_json_ws and unsigned digit loop; enabled -flto=auto in Makefile release target; added 64B-aligned per-sink pthread_mutex_t in src/sink.c fixing C18 SIGKILL concurrency on 9p/virtiofs/gVisor gofer mounts (0/41,022 errors). Clean tmpfs /sinks: 1c=42,538 RPS (+8.5%), 2c=91,848 RPS (+10.4%, p50=2.94ms, p99=4.74ms, ~367.4k proj @ 8c), 4c=56,874 RPS (2-CPU loadgen-capped). Full-gate (200k entities, C12+C18+60KiB): 9/9 PASS (run 20261207T191422Z-1179-full-gate). Cold-io (1M entities/1.63GB in 1GiB cgroup): ALL PASS, cgroup_peak=40.44MiB, pread64=0.0306/req (run 20261207T192459Z-1575-cold-io).
 - **Files Touched:** `include/protocol.h,src/protocol.c,src/sink.c,Makefile`
 - **Achieved Snapshot:** 4c fast `18,877.2` RPS (`p50=6.66 ms`, `p99=9.86 ms`), clean 4c `36,605.9` RPS, 8c proj `218,883.2` RPS, skew `1.4x`
+
+### `S7` — Stage 7: AVX2 Feature Dispatch, Direct wolfCrypt AEAD, Cross-Lib LTO/-DNDEBUG, and 1M Background Store Pre-Reducer
+- **Run ID:** `20261208T030506Z-1848-fast` (`mode=fast`, `sha=77ad943`)
+- **Binary Size:** `6,241,712` bytes (`5.95 MiB`)
+- **What Was Modified:** Added -DNDEBUG + cross-library -flto=auto -ffat-lto-objects for nghttp3/ngtcp2 (Dockerfile.build, Makefile); bypassed wolfSSL EVP wrapper in transport.c via direct wc_AesGcmEncrypt/Decrypt & wc_AesEcbEncrypt callbacks, exact application/json skip, common status literals, direct pending stream_idx lookup, and hoisted ngtcp2_path_storage; added runtime AVX2 JSON feature scanner (__builtin_cpu_supports), 1-word 2-bit blocked sink_bloom, unescaped/escaped split, lookup hex decoder, and branchless pointer scan_and_eval_json_number_ptr in protocol.c; raised STORE_SYNC_PREREDUCE_MAX_BYTES to 512MiB and added 1M-entity background pthread pre-reducer in store.c. Clean tmpfs /sinks: 1c=51,258 RPS (+20.5%), 2c=109,818 RPS (+19.6%, p50=2.40ms, p99=4.35ms, ~439.3k proj @ 8c). Clean host /sinks: 29,391 / 34,067 / 35,399 RPS. Full-gate (200k, C12+C18+60KiB): 9/9 KEEP (New Best) 101.66 (+108.3%), pread64=0.0/req, cgroup_peak=42.05MiB. Cold-io (1M in 1GiB cgroup): ALL PASS, 8,453 (+27.4%) / 10,876 (+12.9%) / 10,615 RPS, pgmajfault_delta=0, cgroup_peak=40.25MiB.
+- **Files Touched:** `Dockerfile.build,Makefile,include/quic_sys.h,include/protocol.h,include/store.h,src/transport.c,src/protocol.c,src/store.c`
+- **Achieved Snapshot:** 4c fast `18,798.4` RPS (`p50=6.66 ms`, `p99=10.37 ms`), clean 4c `35,399.1` RPS, 8c proj `235,128.8` RPS, skew `1.1x`

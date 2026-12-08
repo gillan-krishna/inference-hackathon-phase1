@@ -22,29 +22,31 @@ RUN set -eu; \
         --disable-ocsp --disable-ocspstapling --disable-ocspstapling2 \
         --disable-ocsp-responder --disable-crl --disable-crl-monitor \
         --disable-examples --disable-crypttests --disable-benchmark \
-        CFLAGS="-O3 -fPIC -ffunction-sections -fdata-sections -DWOLFSSL_NO_GETPID -DWC_RNG_SEED_CB"; \
+        CFLAGS="-O3 -DNDEBUG -fPIC -ffunction-sections -fdata-sections -DWOLFSSL_NO_GETPID -DWC_RNG_SEED_CB"; \
     make -j4; \
     make install
 
 RUN set -eu; \
     cd /src/dependencies/nghttp3; \
     autoreconf -fi; \
+    AR=gcc-ar RANLIB=gcc-ranlib NM=gcc-nm \
     ./configure --disable-dependency-tracking --prefix=/opt/deps \
         --enable-lib-only --enable-static --disable-shared \
-        CFLAGS="-O3 -ffunction-sections -fdata-sections"; \
+        CFLAGS="-O3 -DNDEBUG -flto=auto -ffat-lto-objects -ffunction-sections -fdata-sections"; \
     make -j4; \
     make install
 
 RUN set -eu; \
     cd /src/dependencies/ngtcp2; \
     autoreconf -fi; \
+    AR=gcc-ar RANLIB=gcc-ranlib NM=gcc-nm \
     PKG_CONFIG_PATH=/opt/deps/lib/pkgconfig \
     LIBS="-lm -pthread" \
     ./configure \
         --disable-dependency-tracking --prefix=/opt/deps \
         --enable-lib-only --enable-static --disable-shared \
         --with-wolfssl --without-openssl \
-        CFLAGS="-O3 -ffunction-sections -fdata-sections"; \
+        CFLAGS="-O3 -DNDEBUG -flto=auto -ffat-lto-objects -ffunction-sections -fdata-sections"; \
     make -j4; \
     make install
 

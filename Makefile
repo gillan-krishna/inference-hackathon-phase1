@@ -18,7 +18,7 @@ all: release
 
 release:
 	mkdir -p build
-	$(CC) -O3 -flto=auto -ffunction-sections -fdata-sections -static $(CFLAGS) $(CPPFLAGS) $(SRCS) -Wl,--gc-sections -o build/server $(LDLIBS)
+	$(CC) -O3 -DNDEBUG -flto=auto -ffunction-sections -fdata-sections -static $(CFLAGS) $(CPPFLAGS) $(SRCS) -Wl,--gc-sections -o build/server $(LDLIBS)
 
 release-prof:
 	mkdir -p build
