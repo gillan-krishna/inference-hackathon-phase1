@@ -14,6 +14,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #define STORE_SCORE_UNSET UINT64_C(0x7ff8000000000001)
 #define STORE_SCAN_BUF_BYTES ((size_t)131072u)
 #define STORE_FADVISE_GRANULARITY ((uint64_t)1024u * 1024u)
@@ -22,8 +29,8 @@ _Static_assert(sizeof(store_index_entry_t) == STORE_INDEX_ENTRY_BYTES,
                "store_index_entry_t must match on-disk 16-byte layout");
 _Static_assert((STORE_CACHE_SETS & (STORE_CACHE_SETS - 1u)) == 0u,
                "STORE_CACHE_SETS must be a power of 2");
-_Static_assert(sizeof(store_cache_set_t) == 128u,
-               "store_cache_set_t must be 128 bytes (2 cache lines)");
+_Static_assert(sizeof(store_cache_set_t) == 64u,
+               "store_cache_set_t must be 64 bytes (1 cache line)");
 
 static uint32_t read_le_u32(const unsigned char *p) {
     return ((uint32_t)p[0]) |
@@ -57,7 +64,23 @@ static double bits_to_double(uint64_t bits) {
 
 static double sum_f32_le(const unsigned char *p, size_t count) {
     double sum = 0.0;
-    for (size_t i = 0u; i < count; i++) {
+    size_t i = 0u;
+#if defined(__SSE2__) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    __m128d acc0 = _mm_setzero_pd();
+    __m128d acc1 = _mm_setzero_pd();
+    for (; i + 4u <= count; i += 4u) {
+        float tmp[4];
+        (void)memcpy(tmp, p + (i * (size_t)4u), sizeof(tmp));
+        __m128 vf = _mm_loadu_ps(tmp);
+        acc0 = _mm_add_pd(acc0, _mm_cvtps_pd(vf));
+        acc1 = _mm_add_pd(acc1, _mm_cvtps_pd(_mm_movehl_ps(vf, vf)));
+    }
+    __m128d acc = _mm_add_pd(acc0, acc1);
+    double pair[2];
+    _mm_storeu_pd(pair, acc);
+    sum = pair[0] + pair[1];
+#endif
+    for (; i < count; i++) {
         float f = 0.0f;
         uint32_t bits = read_le_u32(p + (i * (size_t)4u));
         (void)memcpy(&f, &bits, sizeof(f));
@@ -92,7 +115,7 @@ static int pread_exact(int fd, unsigned char *buf, size_t len, uint64_t offset) 
 }
 
 static size_t store_cache_set_index(uint64_t key) {
-    uint64_t h = (key * UINT64_C(11400714819323198485)) >> 48u;
+    uint64_t h = (key * UINT64_C(11400714819323198485)) >> 47u;
     return (size_t)(h & (uint64_t)(STORE_CACHE_SETS - 1u));
 }
 
@@ -101,11 +124,11 @@ static bool store_cache_probe(const entity_store_t *store, uint64_t key, double 
         return false;
     }
     store_cache_set_t *set = &store->cache[store_cache_set_index(key)];
-    uint64_t s1 = __atomic_load_n(&set->seq, __ATOMIC_ACQUIRE);
-    if ((s1 & 1ull) != 0ull || s1 == 0ull) {
+    uint32_t s1 = __atomic_load_n(&set->seq, __ATOMIC_ACQUIRE);
+    if ((s1 & 1u) != 0u || s1 == 0u) {
         return false;
     }
-    uint32_t valid_mask = __atomic_load_n(&set->meta, __ATOMIC_RELAXED) & 0xfu;
+    uint32_t valid_mask = __atomic_load_n(&set->meta, __ATOMIC_RELAXED) & 0x7u;
     for (unsigned int w = 0u; w < STORE_CACHE_WAYS; w++) {
         if ((valid_mask & (1u << w)) == 0u) {
             continue;
@@ -114,7 +137,7 @@ static bool store_cache_probe(const entity_store_t *store, uint64_t key, double 
             double c_score = 0.0;
             __atomic_load(&set->scores[w], &c_score, __ATOMIC_RELAXED);
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            uint64_t s2 = __atomic_load_n(&set->seq, __ATOMIC_RELAXED);
+            uint32_t s2 = __atomic_load_n(&set->seq, __ATOMIC_RELAXED);
             if (s1 == s2) {
                 *out_score = c_score;
                 return true;
@@ -130,13 +153,13 @@ static void store_cache_insert(const entity_store_t *store, uint64_t key, double
         return;
     }
     store_cache_set_t *set = &store->cache[store_cache_set_index(key)];
-    uint64_t s1 = __atomic_load_n(&set->seq, __ATOMIC_RELAXED);
-    if ((s1 & 1ull) != 0ull) {
+    uint32_t s1 = __atomic_load_n(&set->seq, __ATOMIC_RELAXED);
+    if ((s1 & 1u) != 0u) {
         return;
     }
     if (!__atomic_compare_exchange_n(&set->seq,
                                      &s1,
-                                     s1 + 1ull,
+                                     s1 + 1u,
                                      false,
                                      __ATOMIC_ACQUIRE,
                                      __ATOMIC_RELAXED)) {
@@ -145,8 +168,11 @@ static void store_cache_insert(const entity_store_t *store, uint64_t key, double
     __atomic_thread_fence(__ATOMIC_RELEASE);
 
     uint32_t meta = set->meta;
-    uint32_t valid_mask = meta & 0xfu;
+    uint32_t valid_mask = meta & 0x7u;
     uint32_t rr = (meta >> 4u) & 3u;
+    if (rr >= STORE_CACHE_WAYS) {
+        rr = 0u;
+    }
     unsigned int target = STORE_CACHE_WAYS;
 
     for (unsigned int w = 0u; w < STORE_CACHE_WAYS; w++) {
@@ -165,14 +191,17 @@ static void store_cache_insert(const entity_store_t *store, uint64_t key, double
     }
     if (target == STORE_CACHE_WAYS) {
         target = rr;
-        rr = (rr + 1u) & 3u;
+        rr = (rr + 1u);
+        if (rr >= STORE_CACHE_WAYS) {
+            rr = 0u;
+        }
     }
 
     __atomic_store_n(&set->keys[target], key, __ATOMIC_RELAXED);
     __atomic_store(&set->scores[target], &score, __ATOMIC_RELAXED);
     valid_mask |= (1u << target);
     __atomic_store_n(&set->meta, valid_mask | (rr << 4u), __ATOMIC_RELAXED);
-    __atomic_store_n(&set->seq, s1 + 2ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&set->seq, s1 + 2u, __ATOMIC_RELEASE);
 }
 
 static int store_find_index(const entity_store_t *store,
@@ -334,9 +363,15 @@ static void store_pre_reduce_bytes(const entity_store_t *store, uint64_t budget_
 static void *store_bg_thread_main(void *arg) {
     const entity_store_t *store = (const entity_store_t *)arg;
     store_bg_state_t *bg = store->bg;
+#ifdef __linux__
+    (void)setpriority(PRIO_PROCESS, 0, 19);
+#endif
+    uint64_t chunk_budget = (bg->worker_count == 1u)
+                                ? ((uint64_t)1u * 1024u * 1024u)
+                                : ((uint64_t)4u * 1024u * 1024u);
     while (!__atomic_load_n(&bg->stop, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&bg->done, __ATOMIC_ACQUIRE)) {
-        store_pre_reduce_bytes(store, (uint64_t)4u * 1024u * 1024u, false);
+        store_pre_reduce_bytes(store, chunk_budget, false);
         (void)sched_yield();
     }
     return NULL;
@@ -386,6 +421,7 @@ static int store_try_load_index(entity_store_t *store) {
     }
     store_drop_page_cache(store->fd, store->index_offset, (uint64_t)index_bytes);
 
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
     for (uint64_t i = 0u; i < store->count; i++) {
         const unsigned char *raw = (const unsigned char *)&entries[i];
         uint64_t k = read_le_u64(raw);
@@ -393,6 +429,7 @@ static int store_try_load_index(entity_store_t *store) {
         entries[i].key = k;
         entries[i].record_offset = roff;
     }
+#endif
     store->index_entries = entries;
 
     if (store->count <= (uint64_t)UINT32_MAX) {
@@ -440,7 +477,7 @@ static int store_try_load_index(entity_store_t *store) {
     return 0;
 }
 
-int store_open(entity_store_t *store, const char *data_dir) {
+int store_open(entity_store_t *store, const char *data_dir, uint32_t worker_count) {
     if (store == NULL || data_dir == NULL) {
         return -1;
     }
@@ -519,6 +556,7 @@ int store_open(entity_store_t *store, const char *data_dir) {
     }
 
     if (store->precomputed_bits != NULL && store->bg != NULL) {
+        store->bg->worker_count = worker_count;
         if (store->count <= (uint64_t)STORE_SYNC_PREREDUCE_MAX_COUNT &&
             store->file_size <= STORE_SYNC_PREREDUCE_MAX_BYTES) {
             store_pre_reduce_bytes(store, UINT64_MAX, true);
@@ -650,12 +688,7 @@ int store_lookup_score(const entity_store_t *store,
             return -1;
         }
         size_t tail_count = (size_t)n - in_first_count;
-        for (size_t i = 0u; i < tail_count; i++) {
-            float f = 0.0f;
-            uint32_t bits = read_le_u32(tail + (i * (size_t)4u));
-            (void)memcpy(&f, &bits, sizeof(f));
-            sum += (double)f;
-        }
+        sum += sum_f32_le(tail, tail_count);
     }
 
     if (store->precomputed_bits != NULL) {

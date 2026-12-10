@@ -146,6 +146,8 @@ int main(void)
     server_config_t cfg;
     cfg.port = parse_port(getenv("PORT"));
     cfg.worker_count = detect_cpus(cpu_ids, MAIN_MAX_CPUS);
+    cfg.cpu_ids = cpu_ids;
+    cfg.cpu_count = cfg.worker_count;
     cfg.models_dir = env_or_default("MODELS_DIR", "/models");
     cfg.data_dir = env_or_default("DATA_DIR", "/data");
     cfg.sink_dir = env_or_default("SINK_DIR", "/sinks");
@@ -169,7 +171,7 @@ int main(void)
         return EXIT_FAILURE;
     }
 
-    if (store_open(store, cfg.data_dir) != 0) {
+    if (store_open(store, cfg.data_dir, cfg.worker_count) != 0) {
         (void)fprintf(stderr, "main: failed to open entity store from %s\n", cfg.data_dir);
         alloc_shutdown();
         return EXIT_FAILURE;

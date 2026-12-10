@@ -328,6 +328,81 @@ static __attribute__((noinline)) bool scan_json_string_slow(const char *buf,
     return false;
 }
 
+static inline bool scan_json_string_ptr(const char *buf,
+                                        const char *end,
+                                        const char **pp,
+                                        bytes_view_t *raw_out,
+                                        size_t *dec_len_out,
+                                        bool *has_esc_out)
+{
+    const char *p = *pp;
+    if (__builtin_expect(p >= end || *p != '"', 0)) {
+        return false;
+    }
+    p++;
+    const char *start = p;
+
+#if defined(__SSE2__)
+    const __m128i v_ctrl = _mm_set1_epi8(0x20);
+    const __m128i v_quote = _mm_set1_epi8('"');
+    const __m128i v_bs = _mm_set1_epi8('\\');
+    while ((size_t)(end - p) >= 16u) {
+        __m128i chunk;
+        (void)memcpy(&chunk, p, 16u);
+        __m128i bad = _mm_or_si128(
+            _mm_cmplt_epi8(chunk, v_ctrl),
+            _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote),
+                         _mm_cmpeq_epi8(chunk, v_bs)));
+        unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
+        if (mask != 0u) {
+            p += (size_t)(unsigned int)__builtin_ctz(mask);
+            if (__builtin_expect(*p == '"', 1)) {
+                size_t slen = (size_t)(p - start);
+                raw_out->data = start;
+                raw_out->len = slen;
+                *dec_len_out = slen;
+                *has_esc_out = false;
+                *pp = p + 1;
+                return true;
+            }
+            goto slow;
+        }
+        p += 16;
+    }
+#endif
+
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+        if (c == (unsigned char)'"') {
+            size_t slen = (size_t)(p - start);
+            raw_out->data = start;
+            raw_out->len = slen;
+            *dec_len_out = slen;
+            *has_esc_out = false;
+            *pp = p + 1;
+            return true;
+        }
+        if (__builtin_expect(c < 0x20u || c >= 0x80u || c == (unsigned char)'\\', 0)) {
+            goto slow;
+        }
+        p++;
+    }
+    return false;
+
+slow:
+    {
+        size_t pos_tmp = (size_t)(p - buf);
+        bool ok = scan_json_string_slow(buf, (size_t)(end - buf), &pos_tmp,
+                                        (size_t)(start - buf), (size_t)(p - buf),
+                                        (size_t)(p - start),
+                                        raw_out, dec_len_out, has_esc_out);
+        if (ok) {
+            *pp = buf + pos_tmp;
+        }
+        return ok;
+    }
+}
+
 static inline bool scan_json_string(const char *buf,
                                     size_t len,
                                     size_t *pos,
@@ -335,61 +410,12 @@ static inline bool scan_json_string(const char *buf,
                                     size_t *decoded_len_out,
                                     bool *has_escapes_out)
 {
-    size_t i = *pos;
-    if (__builtin_expect(i >= len || buf[i] != '"', 0)) {
+    const char *p = buf + *pos;
+    if (!scan_json_string_ptr(buf, buf + len, &p, raw_out, decoded_len_out, has_escapes_out)) {
         return false;
     }
-    i++;
-    size_t start = i;
-
-#if defined(__SSE2__)
-    const __m128i v_ctrl = _mm_set1_epi8(0x20);
-    const __m128i v_quote = _mm_set1_epi8('"');
-    const __m128i v_bs = _mm_set1_epi8('\\');
-    while (i + 16u <= len) {
-        __m128i chunk;
-        (void)memcpy(&chunk, buf + i, 16u);
-        __m128i bad = _mm_or_si128(
-            _mm_cmplt_epi8(chunk, v_ctrl),
-            _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote),
-                         _mm_cmpeq_epi8(chunk, v_bs)));
-        unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
-        if (mask != 0u) {
-            i += (size_t)__builtin_ctz(mask);
-            if (__builtin_expect(buf[i] == '"', 1)) {
-                size_t slen = i - start;
-                raw_out->data = buf + start;
-                raw_out->len = slen;
-                *decoded_len_out = slen;
-                *has_escapes_out = false;
-                *pos = i + 1u;
-                return true;
-            }
-            return scan_json_string_slow(buf, len, pos, start, i, i - start,
-                                         raw_out, decoded_len_out, has_escapes_out);
-        }
-        i += 16u;
-    }
-#endif
-
-    while (i < len) {
-        unsigned char c = (unsigned char)buf[i];
-        if (c == (unsigned char)'"') {
-            size_t slen = i - start;
-            raw_out->data = buf + start;
-            raw_out->len = slen;
-            *decoded_len_out = slen;
-            *has_escapes_out = false;
-            *pos = i + 1u;
-            return true;
-        }
-        if (__builtin_expect(c < 0x20u || c >= 0x80u || c == (unsigned char)'\\', 0)) {
-            return scan_json_string_slow(buf, len, pos, start, i, i - start,
-                                         raw_out, decoded_len_out, has_escapes_out);
-        }
-        i++;
-    }
-    return false;
+    *pos = (size_t)(p - buf);
+    return true;
 }
 
 static bool decode_json_string(const char *raw,
@@ -560,7 +586,7 @@ static bool scan_json_number(const char *buf, size_t len, size_t *pos, bytes_vie
     return true;
 }
 
-static double eval_long_json_number(const char *s, size_t n)
+static __attribute__((noinline)) double eval_long_json_number(const char *s, size_t n)
 {
     size_t i = 0u;
     bool neg = false;
@@ -701,23 +727,6 @@ static const double k_exact_pow10[23] = {
 };
 
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-static inline bool is_8_ascii_digits(uint64_t v)
-{
-    return (((v + UINT64_C(0x4646464646464646)) |
-             (v - UINT64_C(0x3030303030303030))) &
-            UINT64_C(0x8080808080808080)) == 0u;
-}
-
-static inline uint64_t parse_8_ascii_digits(uint64_t v)
-{
-    v -= UINT64_C(0x3030303030303030);
-    v = ((v & UINT64_C(0x00ff00ff00ff00ff)) * UINT64_C(2560) +
-         (v & UINT64_C(0xff00ff00ff00ff00))) >> 8u;
-    v = ((v & UINT64_C(0x0000ffff0000ffff)) * UINT64_C(6553600) +
-         (v & UINT64_C(0xffff0000ffff0000))) >> 16u;
-    return (v & UINT64_C(0xffffffff)) * UINT64_C(10000) + (v >> 32u);
-}
-
 static inline bool is_4_ascii_digits(uint32_t v)
 {
     return (((v + 0x46464646u) | (v - 0x30303030u)) & 0x80808080u) == 0u;
@@ -731,7 +740,7 @@ static inline uint32_t parse_4_ascii_digits(uint32_t v)
 }
 #endif
 
-static inline __attribute__((always_inline)) bool scan_and_eval_json_number_ptr(
+static inline bool scan_and_eval_json_number_ptr(
     const char **pp,
     const char *end,
     const char **raw_start_out,
@@ -761,19 +770,11 @@ static inline __attribute__((always_inline)) bool scan_and_eval_json_number_ptr(
     } else if ((unsigned int)((unsigned char)*p - (unsigned char)'1') <= 8u) {
         const char *int_start = p;
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-        if ((size_t)(end - p) >= 8u) {
-            uint64_t w8 = 0u;
-            (void)memcpy(&w8, p, 8u);
-            if (is_8_ascii_digits(w8)) {
-                sig = parse_8_ascii_digits(w8);
-                p += 8;
-            }
-        }
         if ((size_t)(end - p) >= 4u) {
             uint32_t w4 = 0u;
             (void)memcpy(&w4, p, 4u);
             if (is_4_ascii_digits(w4)) {
-                sig = sig * 10000u + (uint64_t)parse_4_ascii_digits(w4);
+                sig = (uint64_t)parse_4_ascii_digits(w4);
                 p += 4;
             }
         }
@@ -811,14 +812,6 @@ static inline __attribute__((always_inline)) bool scan_and_eval_json_number_ptr(
             sig_start = frac_start;
         }
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-        if ((size_t)(end - p) >= 8u) {
-            uint64_t w8 = 0u;
-            (void)memcpy(&w8, p, 8u);
-            if (is_8_ascii_digits(w8)) {
-                sig = sig * UINT64_C(100000000) + parse_8_ascii_digits(w8);
-                p += 8;
-            }
-        }
         if ((size_t)(end - p) >= 4u) {
             uint32_t w4 = 0u;
             (void)memcpy(&w4, p, 4u);
@@ -2133,81 +2126,6 @@ static __attribute__((target("avx2"), noinline)) bool parse_infer_features_avx2(
 }
 #endif
 
-static inline bool scan_json_string_ptr(const char *buf,
-                                        const char *end,
-                                        const char **pp,
-                                        bytes_view_t *raw_out,
-                                        size_t *dec_len_out,
-                                        bool *has_esc_out)
-{
-    const char *p = *pp;
-    if (__builtin_expect(p >= end || *p != '"', 0)) {
-        return false;
-    }
-    p++;
-    const char *start = p;
-
-#if defined(__SSE2__)
-    const __m128i v_ctrl = _mm_set1_epi8(0x20);
-    const __m128i v_quote = _mm_set1_epi8('"');
-    const __m128i v_bs = _mm_set1_epi8('\\');
-    while ((size_t)(end - p) >= 16u) {
-        __m128i chunk;
-        (void)memcpy(&chunk, p, 16u);
-        __m128i bad = _mm_or_si128(
-            _mm_cmplt_epi8(chunk, v_ctrl),
-            _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote),
-                         _mm_cmpeq_epi8(chunk, v_bs)));
-        unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
-        if (mask != 0u) {
-            p += (size_t)(unsigned int)__builtin_ctz(mask);
-            if (__builtin_expect(*p == '"', 1)) {
-                size_t slen = (size_t)(p - start);
-                raw_out->data = start;
-                raw_out->len = slen;
-                *dec_len_out = slen;
-                *has_esc_out = false;
-                *pp = p + 1;
-                return true;
-            }
-            goto slow;
-        }
-        p += 16;
-    }
-#endif
-
-    while (p < end) {
-        unsigned char c = (unsigned char)*p;
-        if (c == (unsigned char)'"') {
-            size_t slen = (size_t)(p - start);
-            raw_out->data = start;
-            raw_out->len = slen;
-            *dec_len_out = slen;
-            *has_esc_out = false;
-            *pp = p + 1;
-            return true;
-        }
-        if (__builtin_expect(c < 0x20u || c >= 0x80u || c == (unsigned char)'\\', 0)) {
-            goto slow;
-        }
-        p++;
-    }
-    return false;
-
-slow:
-    {
-        size_t pos_tmp = (size_t)(p - buf);
-        bool ok = scan_json_string_slow(buf, (size_t)(end - buf), &pos_tmp,
-                                        (size_t)(start - buf), (size_t)(p - buf),
-                                        (size_t)(p - start),
-                                        raw_out, dec_len_out, has_esc_out);
-        if (ok) {
-            *pp = buf + pos_tmp;
-        }
-        return ok;
-    }
-}
-
 static __attribute__((noinline)) bool parse_infer_features_sse2(
     const char *buf,
     size_t len,
@@ -2418,6 +2336,21 @@ static bool lookup_manifest_route(const manifest_t *manifest,
     return manifest_has_route(manifest, fam_raw, ver_raw, h);
 }
 
+static inline void sort_sink_matches(parsed_request_t *out)
+{
+    if (out->match_count > 1u) {
+        for (size_t i = 1u; i < out->match_count; i++) {
+            sink_match_t key_m = out->matches[i];
+            size_t j = i;
+            while (j > 0u && out->matches[j - 1u].rule_idx > key_m.rule_idx) {
+                out->matches[j] = out->matches[j - 1u];
+                j--;
+            }
+            out->matches[j] = key_m;
+        }
+    }
+}
+
 infer_err_t parse_infer_request(const char *body,
                                 size_t body_len,
                                 const char *content_type,
@@ -2448,6 +2381,68 @@ infer_err_t parse_infer_request(const char *body,
     }
     if (body == NULL || body_len == 0u) {
         return INFER_ERR_MALFORMED;
+    }
+
+    /* Spec §4.2 compact key-order fast path (falls back on any deviation). */
+    const char *end = body + body_len;
+    if (__builtin_expect(body_len >= 80u && memcmp(body, "{\"request_id\":\"", 15u) == 0, 1)) {
+        const char *p = body + 14;
+        bytes_view_t rid_raw = {NULL, 0u};
+        size_t rid_dec = 0u;
+        bool rid_esc = false;
+        bytes_view_t fam_raw = {NULL, 0u};
+        size_t fam_dec = 0u;
+        bool fam_esc = false;
+        bytes_view_t ver_raw = {NULL, 0u};
+        size_t ver_dec = 0u;
+        bool ver_esc = false;
+        uint64_t eid_key = 0u;
+
+        if (scan_json_string_ptr(body, end, &p, &rid_raw, &rid_dec, &rid_esc) &&
+            (size_t)(end - p) >= 17u && memcmp(p, ",\"model_family\":\"", 17u) == 0) {
+            p += 16;
+            if (scan_json_string_ptr(body, end, &p, &fam_raw, &fam_dec, &fam_esc) &&
+                (size_t)(end - p) >= 18u && memcmp(p, ",\"model_version\":\"", 18u) == 0) {
+                p += 17;
+                if (scan_json_string_ptr(body, end, &p, &ver_raw, &ver_dec, &ver_esc) &&
+                    (size_t)(end - p) >= 31u && memcmp(p, ",\"entity_id\":\"", 14u) == 0) {
+                    p += 14;
+                    bytes_view_t eid_v = {p, 16u};
+                    if (p[16] == '"' && parse_entity_hex(eid_v, 16u, false, &eid_key)) {
+                        p += 17;
+                        if ((size_t)(end - p) >= 13u && memcmp(p, ",\"features\":{", 13u) == 0) {
+                            p += 12;
+                            size_t fpos = (size_t)(p - body);
+                            bool features_is_obj = false;
+                            bool features_val_err = false;
+                            if (!parse_infer_features(body, body_len, &fpos, manifest, out,
+                                                      &features_is_obj, &features_val_err)) {
+                                out->has_request_id = false;
+                                return INFER_ERR_MALFORMED;
+                            }
+                            if (fpos + 1u == body_len && body[fpos] == '}') {
+                                out->has_request_id = true;
+                                out->request_id_raw = rid_raw;
+                                out->model_family_raw = fam_raw;
+                                out->model_version_raw = ver_raw;
+                                out->entity_key = eid_key;
+                                if (features_val_err) {
+                                    return INFER_ERR_FEATURE_VALUE;
+                                }
+                                if (!lookup_manifest_route(manifest, fam_raw, fam_esc,
+                                                           ver_raw, ver_esc)) {
+                                    return INFER_ERR_MODEL;
+                                }
+                                sort_sink_matches(out);
+                                return INFER_OK;
+                            }
+                            out->stub_output = 0.0;
+                            out->match_count = 0u;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     size_t pos = 0u;
@@ -2653,17 +2648,7 @@ infer_err_t parse_infer_request(const char *body,
         return INFER_ERR_MODEL;
     }
 
-    if (out->match_count > 1u) {
-        for (size_t i = 1u; i < out->match_count; i++) {
-            sink_match_t key_m = out->matches[i];
-            size_t j = i;
-            while (j > 0u && out->matches[j - 1u].rule_idx > key_m.rule_idx) {
-                out->matches[j] = out->matches[j - 1u];
-                j--;
-            }
-            out->matches[j] = key_m;
-        }
-    }
+    sort_sink_matches(out);
 
     return INFER_OK;
 }
@@ -2796,8 +2781,9 @@ static void grisu_cached_pow(int e, grisu_fp_t *out_pow, int *out_k)
           641,   667,   694,   720,   747,   774,   800,   827,   853,   880,
           907,   933,   960,   986,  1013,  1039,  1066
     };
-    /* index = ceil(((-61 - e) * log10(2) + 347) / 8) */
-    int dk = (int)ceil((-61.0 - (double)e) * 0.30102999566398114) + 347;
+    /* index = ceil(((-61 - e) * log10(2) + 347) / 8), log10(2) ~ 78913 / 262144 */
+    int scaled = (-61 - e) * 78913;
+    int dk = ((scaled >= 0) ? ((scaled + 262143) / 262144) : (scaled / 262144)) + 347;
     int idx = (dk + 7) / 8;
     if (idx < 0) {
         idx = 0;
@@ -3020,6 +3006,41 @@ static size_t format_double_fast(char *dst, size_t cap, double val)
     return (n > 0 && (size_t)n < cap) ? (size_t)n : 0u;
 }
 
+static inline size_t copy_ok_prefix(char *dst, const parsed_request_t *req)
+{
+    static const char k_p1[] = "{\"request_id\":\"";
+    static const char k_p2[] = "\",\"model_family\":\"";
+    static const char k_p3[] = "\",\"model_version\":\"";
+    static const char k_p4[] = "\",\"output\":";
+
+    size_t rid_len = (req->request_id_raw.data != NULL) ? req->request_id_raw.len : 0u;
+    size_t fam_len = (req->model_family_raw.data != NULL) ? req->model_family_raw.len : 0u;
+    size_t ver_len = (req->model_version_raw.data != NULL) ? req->model_version_raw.len : 0u;
+
+    size_t pos = 0u;
+    (void)memcpy(dst + pos, k_p1, sizeof(k_p1) - 1u);
+    pos += sizeof(k_p1) - 1u;
+    if (rid_len > 0u) {
+        (void)memcpy(dst + pos, req->request_id_raw.data, rid_len);
+        pos += rid_len;
+    }
+    (void)memcpy(dst + pos, k_p2, sizeof(k_p2) - 1u);
+    pos += sizeof(k_p2) - 1u;
+    if (fam_len > 0u) {
+        (void)memcpy(dst + pos, req->model_family_raw.data, fam_len);
+        pos += fam_len;
+    }
+    (void)memcpy(dst + pos, k_p3, sizeof(k_p3) - 1u);
+    pos += sizeof(k_p3) - 1u;
+    if (ver_len > 0u) {
+        (void)memcpy(dst + pos, req->model_version_raw.data, ver_len);
+        pos += ver_len;
+    }
+    (void)memcpy(dst + pos, k_p4, sizeof(k_p4) - 1u);
+    pos += sizeof(k_p4) - 1u;
+    return pos;
+}
+
 size_t format_infer_ok_json(char *dst, size_t cap, const parsed_request_t *req, double entity_score)
 {
     if (dst == NULL || cap == 0u || req == NULL) {
@@ -3029,42 +3050,14 @@ size_t format_infer_ok_json(char *dst, size_t cap, const parsed_request_t *req, 
     double out_val = (req->stub_output == 0.0) ? 0.0 : req->stub_output;
     double ent_val = (entity_score == 0.0) ? 0.0 : entity_score;
 
-    static const char k_p1[] = "{\"request_id\":\"";
-    static const char k_p2[] = "\",\"model_family\":\"";
-    static const char k_p3[] = "\",\"model_version\":\"";
-    static const char k_p4[] = "\",\"output\":";
     static const char k_p5[] = ",\"entity_score\":";
-    static const char k_p6[] = "}";
-
     size_t rid_len = (req->request_id_raw.data != NULL) ? req->request_id_raw.len : 0u;
     size_t fam_len = (req->model_family_raw.data != NULL) ? req->model_family_raw.len : 0u;
     size_t ver_len = (req->model_version_raw.data != NULL) ? req->model_version_raw.len : 0u;
-
-    size_t fixed = (sizeof(k_p1) - 1u) + (sizeof(k_p2) - 1u) + (sizeof(k_p3) - 1u) +
-                   (sizeof(k_p4) - 1u) + (sizeof(k_p5) - 1u) + (sizeof(k_p6) - 1u);
+    size_t fixed = 67u; /* len(prefix) + len(",\"entity_score\":") + len("}") */
 
     if (__builtin_expect(cap >= fixed + rid_len + fam_len + ver_len + 128u, 1)) {
-        size_t pos = 0u;
-        (void)memcpy(dst + pos, k_p1, sizeof(k_p1) - 1u);
-        pos += sizeof(k_p1) - 1u;
-        if (rid_len > 0u) {
-            (void)memcpy(dst + pos, req->request_id_raw.data, rid_len);
-            pos += rid_len;
-        }
-        (void)memcpy(dst + pos, k_p2, sizeof(k_p2) - 1u);
-        pos += sizeof(k_p2) - 1u;
-        if (fam_len > 0u) {
-            (void)memcpy(dst + pos, req->model_family_raw.data, fam_len);
-            pos += fam_len;
-        }
-        (void)memcpy(dst + pos, k_p3, sizeof(k_p3) - 1u);
-        pos += sizeof(k_p3) - 1u;
-        if (ver_len > 0u) {
-            (void)memcpy(dst + pos, req->model_version_raw.data, ver_len);
-            pos += ver_len;
-        }
-        (void)memcpy(dst + pos, k_p4, sizeof(k_p4) - 1u);
-        pos += sizeof(k_p4) - 1u;
+        size_t pos = copy_ok_prefix(dst, req);
         size_t out_len = format_double_fast(dst + pos, cap - pos, out_val);
         if (out_len == 0u) {
             return 0u;
@@ -3091,42 +3084,19 @@ size_t format_infer_ok_json(char *dst, size_t cap, const parsed_request_t *req, 
     }
 
     size_t total = fixed + rid_len + fam_len + ver_len + out_len + ent_len;
-
     if (total + 1u > cap) {
         return 0u;
     }
 
-    size_t pos = 0u;
-    (void)memcpy(dst + pos, k_p1, sizeof(k_p1) - 1u);
-    pos += sizeof(k_p1) - 1u;
-    if (rid_len > 0u) {
-        (void)memcpy(dst + pos, req->request_id_raw.data, rid_len);
-        pos += rid_len;
-    }
-    (void)memcpy(dst + pos, k_p2, sizeof(k_p2) - 1u);
-    pos += sizeof(k_p2) - 1u;
-    if (fam_len > 0u) {
-        (void)memcpy(dst + pos, req->model_family_raw.data, fam_len);
-        pos += fam_len;
-    }
-    (void)memcpy(dst + pos, k_p3, sizeof(k_p3) - 1u);
-    pos += sizeof(k_p3) - 1u;
-    if (ver_len > 0u) {
-        (void)memcpy(dst + pos, req->model_version_raw.data, ver_len);
-        pos += ver_len;
-    }
-    (void)memcpy(dst + pos, k_p4, sizeof(k_p4) - 1u);
-    pos += sizeof(k_p4) - 1u;
+    size_t pos = copy_ok_prefix(dst, req);
     (void)memcpy(dst + pos, out_buf, out_len);
     pos += out_len;
     (void)memcpy(dst + pos, k_p5, sizeof(k_p5) - 1u);
     pos += sizeof(k_p5) - 1u;
     (void)memcpy(dst + pos, ent_buf, ent_len);
     pos += ent_len;
-    (void)memcpy(dst + pos, k_p6, sizeof(k_p6) - 1u);
-    pos += sizeof(k_p6) - 1u;
+    dst[pos++] = '}';
     dst[pos] = '\0';
-
     return pos;
 }
 

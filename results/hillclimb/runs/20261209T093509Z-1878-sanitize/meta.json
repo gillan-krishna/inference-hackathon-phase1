@@ -1,0 +1,14 @@
+{
+  "run_id": "20261209T093509Z-1878",
+  "mode": "sanitize",
+  "git_sha": "4b45456",
+  "git_dirty": true,
+  "entities": 50000,
+  "server_memory": "2g",
+  "server_mem_mb": 256,
+  "duration_s": 10,
+  "warmup_s": 2,
+  "connections": 128,
+  "slow_clients": 16,
+  "legacy_per_sec": 10
+}

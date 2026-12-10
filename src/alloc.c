@@ -25,7 +25,7 @@
 #define ALLOC_ASAN_UNPOISON(addr, sz) ((void)(addr), (void)(sz))
 #endif
 
-#define ALLOC_DEFAULT_MEM_MB 512u
+#define ALLOC_DEFAULT_MEM_MB 1024u
 #define ALLOC_MIN_MEM_MB 16u
 #define ALLOC_MAX_MEM_MB 2048u
 #define ALLOC_BYTES_PER_MIB ((size_t)1024u * (size_t)1024u)
@@ -48,8 +48,8 @@ _Static_assert(sizeof(alloc_hdr_t) == ALLOC_HDR_SIZE, "alloc_hdr_t must be 16 by
 _Static_assert(offsetof(alloc_hdr_t, req_size) == 8u, "alloc_hdr_t req_size offset must be 8 bytes");
 
 typedef struct alloc_pool {
-    unsigned char *local_free[ALLOC_NUM_CLASSES];
-    unsigned char *remote_free[ALLOC_NUM_CLASSES];
+    _Alignas(64) unsigned char *local_free[ALLOC_NUM_CLASSES];
+    _Alignas(64) unsigned char *remote_free[ALLOC_NUM_CLASSES];
 } alloc_pool_t;
 
 static const size_t k_class_caps[ALLOC_NUM_CLASSES] = {
@@ -307,7 +307,7 @@ static void store_next_ptr(unsigned char *payload, unsigned char *next) {
 
 static int32_t get_thread_pool_id(void) {
     uint32_t cur_gen = __atomic_load_n(&g_pool_gen, __ATOMIC_RELAXED);
-    if (tls_pool_gen != cur_gen) {
+    if (__builtin_expect(tls_pool_gen != cur_gen, 0)) {
         tls_pool_gen = cur_gen;
         uint32_t id = __atomic_fetch_add(&g_pool_count, 1u, __ATOMIC_RELAXED);
         tls_pool_id = (id < ALLOC_MAX_POOLS) ? (int32_t)id : -1;
@@ -388,8 +388,10 @@ void *alloc_pool_malloc(size_t size) {
 
     if (payload == NULL) {
         /* Drain any cross-thread remote frees in one atomic exchange (ABA-free). */
-        unsigned char *remote =
-            __atomic_exchange_n(&pool->remote_free[cidx], NULL, __ATOMIC_ACQ_REL);
+        unsigned char *remote = NULL;
+        if (__builtin_expect(__atomic_load_n(&pool->remote_free[cidx], __ATOMIC_RELAXED) != NULL, 0)) {
+            remote = __atomic_exchange_n(&pool->remote_free[cidx], NULL, __ATOMIC_ACQ_REL);
+        }
         if (remote != NULL) {
             payload = remote;
             pool->local_free[cidx] = load_next_ptr(remote);

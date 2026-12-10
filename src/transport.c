@@ -21,7 +21,6 @@
 #include <sys/epoll.h>
 #include <sys/random.h>
 #include <sys/socket.h>
-#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -147,6 +146,7 @@ struct tr_conn_slot {
     uint32_t closing_prev;
     uint32_t closing_next;
     int32_t close_buf_idx;
+    uint16_t close_pkt_len;
 
     uint8_t state;
     uint8_t scid_seq;
@@ -180,6 +180,7 @@ struct tr_worker {
     uint32_t cpu_id;
     uint16_t scid_xor;
     bool gso_enabled;
+    bool tx_has_gso_cand;
     uint64_t rng_state;
 
     const server_config_t *cfg;
@@ -190,9 +191,7 @@ struct tr_worker {
     WOLFSSL_CTX *ssl_ctx;
     int udp_fd;
     int epoll_fd;
-    int timer_fd;
     struct sockaddr_in local_addr;
-    uint64_t armed_expiry_ns;
 
     uint8_t static_secret[TR_STATIC_SECRET_LEN];
     sink_writer_t sinks;
@@ -827,9 +826,10 @@ static void flush_tx_batch(tr_worker_t *w)
         return;
     }
 
-    if (!w->gso_enabled || w->tx_count < 4u) {
+    if (!w->gso_enabled || !w->tx_has_gso_cand || w->tx_count < 4u) {
         send_mmsg_range(w, 0u, w->tx_count);
         w->tx_count = 0u;
+        w->tx_has_gso_cand = false;
         return;
     }
 
@@ -898,6 +898,7 @@ static void flush_tx_batch(tr_worker_t *w)
                 w->gso_enabled = false;
                 send_mmsg_range(w, i, w->tx_count - i);
                 w->tx_count = 0u;
+                w->tx_has_gso_cand = false;
                 return;
             }
         }
@@ -910,6 +911,7 @@ static void flush_tx_batch(tr_worker_t *w)
         send_mmsg_range(w, span_start, w->tx_count - span_start);
     }
     w->tx_count = 0u;
+    w->tx_has_gso_cand = false;
 }
 
 static void commit_tx_slot(tr_worker_t *w, const struct sockaddr *dst,
@@ -920,6 +922,9 @@ static void commit_tx_slot(tr_worker_t *w, const struct sockaddr *dst,
     w->tx_iovs[idx].iov_len = len;
     w->tx_msgs[idx].msg_hdr.msg_namelen = dstlen;
     w->tx_msgs[idx].msg_len = 0u;
+    if (len >= 1200u) {
+        w->tx_has_gso_cand = true;
+    }
     w->tx_count++;
 }
 
@@ -1068,6 +1073,7 @@ static tr_conn_slot_t *acquire_conn_slot(tr_worker_t *w)
     slot->closing_prev = UINT32_MAX;
     slot->closing_next = UINT32_MAX;
     slot->close_buf_idx = -1;
+    slot->close_pkt_len = 0u;
     slot->state = TR_CONN_ACTIVE;
     slot->scid_seq = 0u;
     slot->has_odcid = false;
@@ -1152,6 +1158,7 @@ static void enter_closing_period(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t 
     }
 
     slot->close_buf_idx = cbuf_idx;
+    slot->close_pkt_len = (uint16_t)n;
     slot->close_bytes_sent = (uint64_t)n;
     slot->close_bytes_recv = 0u;
     slot->close_pkts_recv = 0u;
@@ -1171,7 +1178,7 @@ static void handle_closing_rx(tr_worker_t *w, tr_conn_slot_t *slot,
                               const struct sockaddr *remote_addr,
                               socklen_t remote_addrlen, size_t pktlen)
 {
-    if (slot->close_buf_idx < 0) {
+    if (slot->close_buf_idx < 0 || slot->close_pkt_len == 0u) {
         return;
     }
     slot->close_bytes_recv += pktlen;
@@ -1181,8 +1188,8 @@ static void handle_closing_rx(tr_worker_t *w, tr_conn_slot_t *slot,
         return;
     }
     const uint8_t *cbuf = close_buf_ptr(w, slot->close_buf_idx);
-    queue_tx_packet(w, remote_addr, remote_addrlen, cbuf, slot->close_bytes_sent);
-    slot->close_bytes_sent += slot->close_bytes_sent;
+    queue_tx_packet(w, remote_addr, remote_addrlen, cbuf, (size_t)slot->close_pkt_len);
+    slot->close_bytes_sent += (uint64_t)slot->close_pkt_len;
     slot->close_next_pkts *= 2u;
 }
 
@@ -1261,22 +1268,6 @@ static nghttp3_nv make_nv(const char *name, size_t namelen,
     nv.valuelen = vallen;
     nv.flags = flags;
     return nv;
-}
-
-static size_t format_u16_dec(char *dst, uint16_t v)
-{
-    char tmp[8];
-    size_t n = 0u;
-    unsigned int cur = (unsigned int)v;
-    do {
-        tmp[n++] = (char)('0' + (int)(cur % 10u));
-        cur /= 10u;
-    } while (cur > 0u);
-    for (size_t i = 0u; i < n; i++) {
-        dst[i] = tmp[n - 1u - i];
-    }
-    dst[n] = '\0';
-    return n;
 }
 
 static size_t format_size_dec(char *dst, size_t v)
@@ -1365,7 +1356,7 @@ static int submit_stream_response(tr_conn_slot_t *slot, tr_stream_ctx_t *st)
             status_p = "503";
             break;
         default:
-            slen = format_u16_dec(st->status_str, st->resp_status);
+            slen = format_size_dec(st->status_str, (size_t)st->resp_status);
             break;
     }
     size_t cllen = format_size_dec(st->cl_str, st->resp_len);
@@ -1437,7 +1428,8 @@ static void flush_pending_responses(tr_worker_t *w)
         return;
     }
 
-    if (sink_flush_all(&w->sinks) != 0) {
+    bool sink_ok = (sink_flush_all(&w->sinks) == 0);
+    if (!sink_ok) {
         (void)fprintf(stderr, "transport: sink_flush_all failed\n");
     }
 
@@ -1454,6 +1446,14 @@ static void flush_pending_responses(tr_worker_t *w)
         if (st == NULL || !st->in_use || st->owner != slot ||
             st->stream_id != pr->stream_id || st->resp_submitted) {
             continue;
+        }
+        if (!sink_ok) {
+            static const char msg_500[] = "{\"request_id\":null,\"error\":\"sink error\"}";
+            if (st->resp_large_slab_idx >= 0) {
+                release_large_slab(w, st->resp_large_slab_idx);
+                st->resp_large_slab_idx = -1;
+            }
+            prepare_static_json(st, 500u, msg_500, sizeof(msg_500) - 1u);
         }
         if (submit_stream_response(slot, st) != 0) {
             ngtcp2_ccerr_set_application_error(&slot->last_error,
@@ -2327,7 +2327,7 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
     settings.initial_ts = now;
-    settings.initial_rtt = 15u * NGTCP2_MILLISECONDS;
+    settings.initial_rtt = 2u * NGTCP2_MILLISECONDS;
     settings.cc_algo = NGTCP2_CC_ALGO_CUBIC;
     settings.no_pmtud = 1u;
     settings.max_tx_udp_payload_size = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
@@ -2343,9 +2343,9 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
     params.initial_max_streams_bidi = 256u;
     params.initial_max_streams_uni = 16u;
     params.max_idle_timeout = 60u * NGTCP2_SECONDS;
-    params.max_ack_delay = 5u * NGTCP2_MILLISECONDS;
-    params.active_connection_id_limit = 4u;
-    params.grease_quic_bit = 1u;
+    params.max_ack_delay = 1u * NGTCP2_MILLISECONDS;
+    params.active_connection_id_limit = 2u;
+    params.grease_quic_bit = 0u;
     params.original_dcid = hd->dcid;
     params.original_dcid_present = 1u;
     params.stateless_reset_token_present = 1u;
@@ -2383,9 +2383,6 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
         return NULL;
     }
     wolfSSL_set_accept_state(slot->ssl);
-#ifdef WOLFSSL_EARLY_DATA
-    wolfSSL_set_quic_early_data_enabled(slot->ssl, 1);
-#endif
     wolfSSL_set_quic_transport_version(slot->ssl, 0x39);
     ngtcp2_conn_set_tls_native_handle(slot->conn, slot->ssl);
 
@@ -2645,43 +2642,25 @@ static void process_expired_timers(tr_worker_t *w, uint64_t now)
     }
 }
 
-static void update_kernel_timer(tr_worker_t *w, uint64_t now)
+static int compute_epoll_timeout_ms(const tr_worker_t *w, uint64_t now)
 {
-    uint64_t target = UINT64_MAX;
-    if (w->timer_heap_len > 0u) {
-        target = w->timer_heap[0].expiry_ns;
-        if (target != UINT64_MAX && target <= now) {
-            target = now + 100000ULL;
-        }
+    if (w->timer_heap_len == 0u) {
+        return 25;
     }
-
-    if (target == w->armed_expiry_ns) {
-        return;
+    uint64_t target = w->timer_heap[0].expiry_ns;
+    if (target <= now) {
+        return 0;
     }
-
-    struct itimerspec its;
-    (void)memset(&its, 0, sizeof(its));
-    if (target != UINT64_MAX) {
-        its.it_value.tv_sec = (time_t)(target / NGTCP2_SECONDS);
-        its.it_value.tv_nsec = (long)(target % NGTCP2_SECONDS);
-        if (its.it_value.tv_sec == 0 && its.it_value.tv_nsec == 0) {
-            its.it_value.tv_nsec = 1L;
-        }
+    uint64_t ms = (target - now + 999999ULL) / 1000000ULL;
+    if (ms > 25ULL) {
+        ms = 25ULL;
     }
-    (void)timerfd_settime(w->timer_fd, TFD_TIMER_ABSTIME, &its, NULL);
-    w->armed_expiry_ns = target;
+    return (int)ms;
 }
 
 static void drain_rx_socket(tr_worker_t *w, uint64_t now)
 {
     for (int round = 0; round < 8; round++) {
-        for (uint32_t i = 0u; i < TR_IO_BATCH; i++) {
-            w->rx_iovs[i].iov_len = TR_RX_PKT_CAP;
-            w->rx_msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(w->rx_addrs[i]);
-            w->rx_msgs[i].msg_hdr.msg_controllen = 0u;
-            w->rx_msgs[i].msg_len = 0u;
-        }
-
         int nmsgs = recvmmsg(w->udp_fd, w->rx_msgs, (unsigned int)TR_IO_BATCH, MSG_DONTWAIT, NULL);
         if (nmsgs < 0) {
             if (errno == EINTR) {
@@ -2699,6 +2678,11 @@ static void drain_rx_socket(tr_worker_t *w, uint64_t now)
             const struct sockaddr *ra = (const struct sockaddr *)&w->rx_addrs[i];
             socklen_t rlen = w->rx_msgs[i].msg_hdr.msg_namelen;
             process_rx_packet(w, ra, rlen, pkt, pktlen, now);
+
+            w->rx_iovs[i].iov_len = TR_RX_PKT_CAP;
+            w->rx_msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(w->rx_addrs[i]);
+            w->rx_msgs[i].msg_hdr.msg_controllen = 0u;
+            w->rx_msgs[i].msg_len = 0u;
         }
 
         if (w->pending_resp_count >= (TR_PENDING_RESP_CAP / 2u)) {
@@ -2736,10 +2720,6 @@ static WOLFSSL_CTX *create_ssl_ctx(const server_config_t *cfg)
         wolfSSL_CTX_free(ctx);
         return NULL;
     }
-
-#ifdef WOLFSSL_EARLY_DATA
-    wolfSSL_CTX_set_max_early_data(ctx, UINT32_MAX);
-#endif
 
     long opts = (long)WOLFSSL_OP_ALL;
 #ifdef WOLFSSL_OP_DONT_INSERT_EMPTY_FRAGMENTS
@@ -2821,11 +2801,9 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
     if (budget_bytes < 10u * 1024u * 1024u) {
         sink_cap = 65536u;
     }
-    if (budget_bytes < 3u * 1024u * 1024u) {
-        sink_cap = 16384u;
-    }
 
-    if (sink_writer_init(&w->sinks, w->cfg->sink_dir, sink_cap) != 0) {
+    if (sink_writer_init(&w->sinks, w->cfg->sink_dir, sink_cap,
+                         w->worker_id, w->worker_count) != 0) {
         return -1;
     }
 
@@ -2833,7 +2811,7 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
                    (sink_cap * SINK_FILE_COUNT);
     size_t rem = (budget_bytes > fixed) ? (budget_bytes - fixed) : 0u;
 
-    uint32_t target_conns = (w->cfg->worker_count == 1u) ? 2560u : 2048u;
+    uint32_t target_conns = (w->cfg->worker_count == 1u) ? 8192u : 4096u;
     size_t per_conn_bytes = sizeof(tr_conn_slot_t) + sizeof(tr_heap_node_t) + sizeof(uint32_t) +
                             (2u * sizeof(tr_odcid_bucket_t));
     while (target_conns > 64u && (size_t)target_conns * per_conn_bytes > rem / 5u) {
@@ -2958,16 +2936,17 @@ static void *worker_thread_main(void *arg)
     (void)pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
 #endif
 
-    struct epoll_event events[8];
-    w->armed_expiry_ns = UINT64_MAX;
+    struct epoll_event events[4];
 
     while (*w->stop_flag == 0) {
         uint64_t now = monotonic_ns();
         process_expired_timers(w, now);
-        flush_all_dirty(w, now);
-        update_kernel_timer(w, now);
+        if (w->dirty_count > 0u) {
+            flush_all_dirty(w, now);
+        }
 
-        int nfds = epoll_wait(w->epoll_fd, events, 8, 25);
+        int timeout_ms = compute_epoll_timeout_ms(w, now);
+        int nfds = epoll_wait(w->epoll_fd, events, 4, timeout_ms);
         if (nfds < 0) {
             if (errno == EINTR) {
                 continue;
@@ -2982,26 +2961,7 @@ static void *worker_thread_main(void *arg)
         }
 
         now = monotonic_ns();
-        bool do_rx = false;
-        bool do_timer = false;
-        for (int i = 0; i < nfds; i++) {
-            if (events[i].data.fd == w->udp_fd) {
-                do_rx = true;
-            } else if (events[i].data.fd == w->timer_fd) {
-                do_timer = true;
-            }
-        }
-
-        if (do_rx) {
-            drain_rx_socket(w, now);
-        }
-        if (do_timer) {
-            uint64_t expirations = 0u;
-            (void)read(w->timer_fd, &expirations, sizeof(expirations));
-            w->armed_expiry_ns = UINT64_MAX;
-            process_expired_timers(w, now);
-            flush_all_dirty(w, now);
-        }
+        drain_rx_socket(w, now);
     }
 
     (void)sink_flush_all(&w->sinks);
@@ -3017,10 +2977,6 @@ static void *worker_thread_main(void *arg)
         wolfSSL_CTX_free(w->ssl_ctx);
         w->ssl_ctx = NULL;
     }
-    if (w->timer_fd >= 0) {
-        (void)close(w->timer_fd);
-        w->timer_fd = -1;
-    }
     if (w->epoll_fd >= 0) {
         (void)close(w->epoll_fd);
         w->epoll_fd = -1;
@@ -3031,34 +2987,6 @@ static void *worker_thread_main(void *arg)
     }
 
     return NULL;
-}
-
-static uint32_t collect_affinity_cpus(uint32_t *cpu_ids, uint32_t max_cpus)
-{
-    uint32_t count = 0u;
-#ifdef __linux__
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-        for (size_t cpu = 0u; cpu < (size_t)CPU_SETSIZE && count < max_cpus; cpu++) {
-            if (CPU_ISSET(cpu, &set)) {
-                cpu_ids[count] = (uint32_t)cpu;
-                count++;
-            }
-        }
-    }
-    long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
-    if (nprocs > 0L && count > (uint32_t)nprocs) {
-        count = (uint32_t)nprocs;
-    }
-#else
-    (void)max_cpus;
-#endif
-    if (count == 0u) {
-        cpu_ids[0] = 0u;
-        count = 1u;
-    }
-    return count;
 }
 
 static bool probe_udp_gso(int fd)
@@ -3120,10 +3048,6 @@ static void cleanup_workers_before_run(tr_worker_t *workers, uint32_t count)
             wolfSSL_CTX_free(w->ssl_ctx);
             w->ssl_ctx = NULL;
         }
-        if (w->timer_fd >= 0) {
-            (void)close(w->timer_fd);
-            w->timer_fd = -1;
-        }
         if (w->epoll_fd >= 0) {
             (void)close(w->epoll_fd);
             w->epoll_fd = -1;
@@ -3160,8 +3084,13 @@ int transport_run(const transport_deps_t *deps)
     (void)wc_SetSeed_Cb(tr_wolfssl_seed_cb);
 #endif
 
-    uint32_t cpu_ids[TR_MAX_WORKERS];
-    uint32_t cpu_count = collect_affinity_cpus(cpu_ids, TR_MAX_WORKERS);
+    uint32_t fallback_cpu = 0u;
+    const uint32_t *cpu_ids = (cfg->cpu_ids != NULL && cfg->cpu_count > 0u)
+                                  ? cfg->cpu_ids
+                                  : &fallback_cpu;
+    uint32_t cpu_count = (cfg->cpu_ids != NULL && cfg->cpu_count > 0u)
+                             ? cfg->cpu_count
+                             : 1u;
 
     tr_worker_t *workers = (tr_worker_t *)alloc_aligned(
         (size_t)worker_count * sizeof(tr_worker_t), 64u);
@@ -3190,7 +3119,6 @@ int transport_run(const transport_deps_t *deps)
         w->stop_flag = deps->stop_flag;
         w->udp_fd = -1;
         w->epoll_fd = -1;
-        w->timer_fd = -1;
 
         uint8_t seed_bytes[16];
         if (fill_secure_random(seed_bytes, sizeof(seed_bytes)) != 0 ||
@@ -3215,8 +3143,7 @@ int transport_run(const transport_deps_t *deps)
 
         w->udp_fd = create_udp_socket(cfg->port, &w->local_addr);
         w->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
-        w->timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-        if (w->udp_fd < 0 || w->epoll_fd < 0 || w->timer_fd < 0) {
+        if (w->udp_fd < 0 || w->epoll_fd < 0) {
             cleanup_workers_before_run(workers, i + 1u);
             (void)wolfSSL_Cleanup();
             return -1;
@@ -3228,14 +3155,6 @@ int transport_run(const transport_deps_t *deps)
         ev.events = EPOLLIN;
         ev.data.fd = w->udp_fd;
         if (epoll_ctl(w->epoll_fd, EPOLL_CTL_ADD, w->udp_fd, &ev) != 0) {
-            cleanup_workers_before_run(workers, i + 1u);
-            (void)wolfSSL_Cleanup();
-            return -1;
-        }
-
-        ev.events = EPOLLIN;
-        ev.data.fd = w->timer_fd;
-        if (epoll_ctl(w->epoll_fd, EPOLL_CTL_ADD, w->timer_fd, &ev) != 0) {
             cleanup_workers_before_run(workers, i + 1u);
             (void)wolfSSL_Cleanup();
             return -1;
