@@ -50,15 +50,14 @@
 #define TR_IO_BATCH 128u
 #define TR_RX_PKT_CAP 2048u
 #define TR_TX_PKT_CAP 1536u
-#define TR_SMALL_REQ_CAP 8192u
-#define TR_SMALL_RESP_CAP 1024u
+#define TR_SMALL_REQ_CAP 2048u
+#define TR_SMALL_RESP_CAP 512u
 #define TR_LARGE_SLAB_CAP 67584u
 #define TR_CLOSE_BUF_CAP ((size_t)NGTCP2_MAX_UDP_PAYLOAD_SIZE)
 #define TR_PENDING_RESP_CAP 512u
 #define TR_MAX_TX_PER_CONN 256u
-#define TR_SOCK_BUF_BYTES (4 * 1024 * 1024)
+#define TR_SOCK_BUF_BYTES (16 * 1024 * 1024)
 #define TR_STATIC_SECRET_LEN 32u
-#define TR_TIMER_HYSTERESIS_NS 1000000ULL
 
 enum {
     TR_CONN_FREE = 0,
@@ -147,6 +146,7 @@ struct tr_conn_slot {
     uint32_t closing_next;
     int32_t close_buf_idx;
     uint16_t close_pkt_len;
+    uint16_t closed_bidi_streams;
 
     uint8_t state;
     uint8_t scid_seq;
@@ -199,6 +199,7 @@ struct tr_worker {
 
     tr_conn_slot_t *conns;
     uint32_t max_conns;
+    uint32_t conn_alloc_count;
     uint32_t conn_free_head;
     uint32_t active_conn_count;
     uint32_t closing_head;
@@ -209,6 +210,7 @@ struct tr_worker {
 
     tr_stream_ctx_t *streams;
     uint32_t max_streams;
+    uint32_t stream_alloc_count;
     uint32_t stream_free_head;
 
     uint8_t *large_slabs;
@@ -636,14 +638,13 @@ static void timer_heap_update(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t exp
     }
 
     uint64_t old = w->timer_heap[pos].expiry_ns;
-    if (expiry_ns >= old && (expiry_ns - old) < TR_TIMER_HYSTERESIS_NS) {
-        slot->expiry_ns = old;
+    if (expiry_ns == old) {
         return;
     }
     w->timer_heap[pos].expiry_ns = expiry_ns;
     if (expiry_ns < old) {
         heap_sift_up(w, pos);
-    } else if (expiry_ns > old) {
+    } else {
         heap_sift_down(w, pos);
     }
 }
@@ -709,12 +710,18 @@ static uint8_t *close_buf_ptr(tr_worker_t *w, int32_t idx)
 
 static tr_stream_ctx_t *acquire_stream(tr_worker_t *w, tr_conn_slot_t *slot, int64_t stream_id)
 {
-    if (w->stream_free_head == UINT32_MAX) {
+    uint32_t idx;
+    if (w->stream_free_head != UINT32_MAX) {
+        idx = w->stream_free_head;
+        w->stream_free_head = w->streams[idx].next_free;
+    } else if (w->stream_alloc_count < w->max_streams) {
+        idx = w->stream_alloc_count;
+        w->stream_alloc_count++;
+        w->streams[idx].stream_idx = idx;
+    } else {
         return NULL;
     }
-    uint32_t idx = w->stream_free_head;
     tr_stream_ctx_t *st = &w->streams[idx];
-    w->stream_free_head = st->next_free;
 
     st->stream_id = stream_id;
     st->owner = slot;
@@ -1047,16 +1054,27 @@ static void evict_one_closing_slot(tr_worker_t *w)
 
 static tr_conn_slot_t *acquire_conn_slot(tr_worker_t *w)
 {
-    if (w->conn_free_head == UINT32_MAX) {
+    uint32_t idx;
+    if (w->conn_free_head != UINT32_MAX) {
+        idx = w->conn_free_head;
+        w->conn_free_head = w->conns[idx].next_free;
+    } else if (w->conn_alloc_count < w->max_conns) {
+        idx = w->conn_alloc_count;
+        w->conn_alloc_count++;
+        tr_conn_slot_t *fresh = &w->conns[idx];
+        fresh->worker = w;
+        fresh->slot_idx = idx;
+        fresh->gen = 1u;
+    } else {
         evict_one_closing_slot(w);
         if (w->conn_free_head == UINT32_MAX) {
             return NULL;
         }
+        idx = w->conn_free_head;
+        w->conn_free_head = w->conns[idx].next_free;
     }
 
-    uint32_t idx = w->conn_free_head;
     tr_conn_slot_t *slot = &w->conns[idx];
-    w->conn_free_head = slot->next_free;
 
     slot->conn = NULL;
     slot->httpconn = NULL;
@@ -1074,6 +1092,7 @@ static tr_conn_slot_t *acquire_conn_slot(tr_worker_t *w)
     slot->closing_next = UINT32_MAX;
     slot->close_buf_idx = -1;
     slot->close_pkt_len = 0u;
+    slot->closed_bidi_streams = 0u;
     slot->state = TR_CONN_ACTIVE;
     slot->scid_seq = 0u;
     slot->has_odcid = false;
@@ -1239,7 +1258,7 @@ static tr_conn_slot_t *lookup_slot_by_scid(tr_worker_t *w, const uint8_t *dcid, 
     }
     uint32_t obf = (uint32_t)dcid[1] | ((uint32_t)dcid[2] << 8);
     uint32_t slot_idx = obf ^ (uint32_t)w->scid_xor;
-    if (slot_idx >= w->max_conns) {
+    if (slot_idx >= w->conn_alloc_count) {
         return NULL;
     }
     tr_conn_slot_t *slot = &w->conns[slot_idx];
@@ -1435,14 +1454,16 @@ static void flush_pending_responses(tr_worker_t *w)
 
     for (uint32_t i = 0u; i < w->pending_resp_count; i++) {
         const tr_pending_resp_t *pr = &w->pending_resps[i];
-        if (pr->slot_idx >= w->max_conns) {
+        if (pr->slot_idx >= w->conn_alloc_count) {
             continue;
         }
         tr_conn_slot_t *slot = &w->conns[pr->slot_idx];
         if (slot->state != TR_CONN_ACTIVE || slot->gen != pr->gen || slot->httpconn == NULL) {
             continue;
         }
-        tr_stream_ctx_t *st = (pr->stream_idx < w->max_streams) ? &w->streams[pr->stream_idx] : NULL;
+        tr_stream_ctx_t *st = (pr->stream_idx < w->stream_alloc_count)
+                                  ? &w->streams[pr->stream_idx]
+                                  : NULL;
         if (st == NULL || !st->in_use || st->owner != slot ||
             st->stream_id != pr->stream_id || st->resp_submitted) {
             continue;
@@ -1908,44 +1929,6 @@ static ngtcp2_conn *get_conn_from_ref(ngtcp2_crypto_conn_ref *conn_ref)
     return slot->conn;
 }
 
-static int alpn_select_cb(WOLFSSL *ssl, const unsigned char **out,
-                          unsigned char *outlen, const unsigned char *in,
-                          unsigned int inlen, void *arg)
-{
-    (void)arg;
-    const ngtcp2_crypto_conn_ref *conn_ref =
-        (const ngtcp2_crypto_conn_ref *)wolfSSL_get_app_data(ssl);
-    if (conn_ref == NULL) {
-        return SSL_TLSEXT_ERR_ALERT_FATAL;
-    }
-    const tr_conn_slot_t *slot = (const tr_conn_slot_t *)conn_ref->user_data;
-    if (slot == NULL || slot->conn == NULL) {
-        return SSL_TLSEXT_ERR_ALERT_FATAL;
-    }
-
-    uint32_t ver = ngtcp2_conn_get_client_chosen_version2(slot->conn);
-    if (ver != NGTCP2_PROTO_VER_V1) {
-        return SSL_TLSEXT_ERR_ALERT_FATAL;
-    }
-
-    unsigned int pos = 0u;
-    while (pos < inlen) {
-        unsigned int plen = (unsigned int)in[pos];
-        if (pos + 1u + plen > inlen) {
-            break;
-        }
-        if (plen == 2u && in[pos + 1u] == (unsigned char)'h' &&
-            in[pos + 2u] == (unsigned char)'3') {
-            *out = &in[pos + 1u];
-            *outlen = (unsigned char)plen;
-            return SSL_TLSEXT_ERR_OK;
-        }
-        pos += 1u + plen;
-    }
-
-    return SSL_TLSEXT_ERR_ALERT_FATAL;
-}
-
 static int q_handshake_completed_cb(ngtcp2_conn *conn, void *user_data)
 {
     (void)conn;
@@ -2042,7 +2025,11 @@ static int q_stream_close2_cb(ngtcp2_conn *conn, uint32_t flags,
 
     if (ngtcp2_conn_is_local_stream2(conn, stream_id) == 0 &&
         ngtcp2_is_bidi_stream(stream_id) != 0) {
-        ngtcp2_conn_extend_max_streams_bidi(conn, 1u);
+        slot->closed_bidi_streams++;
+        if (slot->closed_bidi_streams >= 64u) {
+            ngtcp2_conn_extend_max_streams_bidi(conn, (size_t)slot->closed_bidi_streams);
+            slot->closed_bidi_streams = 0u;
+        }
     }
 
     tr_stream_ctx_t *st = (tr_stream_ctx_t *)stream_user_data;
@@ -2257,16 +2244,31 @@ static int q_hp_mask_cb(uint8_t *dest, const ngtcp2_crypto_cipher *hp,
         (hp_ctx != NULL) ? (WOLFSSL_EVP_CIPHER_CTX *)hp_ctx->native_handle : NULL;
     if (ctx != NULL &&
         (ctx->cipherType == WC_AES_128_ECB_TYPE || ctx->cipherType == WC_AES_256_ECB_TYPE)) {
-        int rc = wc_AesEcbEncrypt(&ctx->cipher.aes, dest, sample, (word32)NGTCP2_HP_SAMPLELEN);
+        int rc = wc_AesEncryptDirect(&ctx->cipher.aes, dest, sample);
         return (rc == 0) ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
     }
 #endif
     return ngtcp2_crypto_hp_mask_cb(dest, hp, hp_ctx, sample);
 }
 
+static int q_recv_crypto_data_cb(ngtcp2_conn *conn,
+                                 ngtcp2_encryption_level encryption_level,
+                                 uint64_t offset, const uint8_t *data,
+                                 size_t datalen, void *user_data)
+{
+    tr_conn_slot_t *slot = (tr_conn_slot_t *)user_data;
+    if (slot == NULL || slot->ssl == NULL) {
+        /* Unexpected post-handshake client CRYPTO data after TLS teardown (RFC 9001). */
+        ngtcp2_conn_set_tls_alert(conn, 10u);
+        return NGTCP2_ERR_CRYPTO;
+    }
+    return ngtcp2_crypto_recv_crypto_data_cb(conn, encryption_level, offset,
+                                              data, datalen, user_data);
+}
+
 static const ngtcp2_callbacks g_q_callbacks = {
     .recv_client_initial = ngtcp2_crypto_recv_client_initial_cb,
-    .recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb,
+    .recv_crypto_data = q_recv_crypto_data_cb,
     .handshake_completed = q_handshake_completed_cb,
     .encrypt = q_encrypt_cb,
     .decrypt = q_decrypt_cb,
@@ -2327,7 +2329,7 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
     settings.initial_ts = now;
-    settings.initial_rtt = 2u * NGTCP2_MILLISECONDS;
+    settings.initial_rtt = 50u * NGTCP2_MILLISECONDS;
     settings.cc_algo = NGTCP2_CC_ALGO_CUBIC;
     settings.no_pmtud = 1u;
     settings.max_tx_udp_payload_size = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
@@ -2343,7 +2345,7 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
     params.initial_max_streams_bidi = 256u;
     params.initial_max_streams_uni = 16u;
     params.max_idle_timeout = 60u * NGTCP2_SECONDS;
-    params.max_ack_delay = 1u * NGTCP2_MILLISECONDS;
+    params.max_ack_delay = 25u * NGTCP2_MILLISECONDS;
     params.active_connection_id_limit = 2u;
     params.grease_quic_bit = 0u;
     params.original_dcid = hd->dcid;
@@ -2383,6 +2385,12 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
         return NULL;
     }
     wolfSSL_set_accept_state(slot->ssl);
+    char alpn_h3[] = "h3";
+    if (wolfSSL_UseALPN(slot->ssl, alpn_h3, 2u, (unsigned char)WOLFSSL_ALPN_FAILED_ON_MISMATCH) !=
+        WOLFSSL_SUCCESS) {
+        destroy_conn_slot(w, slot);
+        return NULL;
+    }
     wolfSSL_set_quic_transport_version(slot->ssl, 0x39);
     ngtcp2_conn_set_tls_native_handle(slot->conn, slot->ssl);
 
@@ -2438,6 +2446,12 @@ static void feed_packet_to_conn(tr_worker_t *w, tr_conn_slot_t *slot,
         }
         enter_closing_period(w, slot, now);
         return;
+    }
+
+    if (slot->ssl != NULL && ngtcp2_conn_get_handshake_completed2(slot->conn) != 0) {
+        ngtcp2_conn_set_tls_native_handle(slot->conn, NULL);
+        wolfSSL_free(slot->ssl);
+        slot->ssl = NULL;
     }
 
     mark_conn_dirty(w, slot);
@@ -2597,7 +2611,6 @@ static void flush_dirty_conn(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t now)
         }
     }
 
-    ngtcp2_conn_update_pkt_tx_time(slot->conn, now);
     slot->dirty = false;
     timer_heap_update(w, slot, ngtcp2_conn_get_expiry2(slot->conn));
 }
@@ -2617,7 +2630,7 @@ static void flush_all_dirty(tr_worker_t *w, uint64_t now)
 static void process_expired_timers(tr_worker_t *w, uint64_t now)
 {
     uint32_t processed = 0u;
-    while (w->timer_heap_len > 0u && w->timer_heap[0].expiry_ns <= now && processed < 256u) {
+    while (w->timer_heap_len > 0u && w->timer_heap[0].expiry_ns <= now && processed < 512u) {
         processed++;
         tr_conn_slot_t *slot = &w->conns[w->timer_heap[0].slot_idx];
         if (slot->state == TR_CONN_FREE) {
@@ -2688,6 +2701,11 @@ static void drain_rx_socket(tr_worker_t *w, uint64_t now)
         if (w->pending_resp_count >= (TR_PENDING_RESP_CAP / 2u)) {
             flush_pending_responses(w);
             flush_all_dirty(w, now);
+            now = monotonic_ns();
+        } else if (w->pending_resp_count == 0u && w->dirty_count >= 128u) {
+            /* Pure handshake/ACK burst: flush ServerHello/ACKs without touching sinks. */
+            flush_all_dirty(w, now);
+            now = monotonic_ns();
         }
 
         if (nmsgs < (int)TR_IO_BATCH) {
@@ -2725,8 +2743,13 @@ static WOLFSSL_CTX *create_ssl_ctx(const server_config_t *cfg)
 #ifdef WOLFSSL_OP_DONT_INSERT_EMPTY_FRAGMENTS
     opts &= ~(long)WOLFSSL_OP_DONT_INSERT_EMPTY_FRAGMENTS;
 #endif
-    opts |= (long)WOLFSSL_OP_SINGLE_ECDH_USE | (long)WOLFSSL_OP_CIPHER_SERVER_PREFERENCE;
+    opts |= (long)WOLFSSL_OP_SINGLE_ECDH_USE | (long)WOLFSSL_OP_CIPHER_SERVER_PREFERENCE |
+            (long)WOLFSSL_OP_NO_TICKET;
     (void)wolfSSL_CTX_set_options(ctx, opts);
+    (void)wolfSSL_CTX_set_session_cache_mode(ctx, WOLFSSL_SESS_CACHE_OFF);
+#ifdef HAVE_SESSION_TICKET
+    (void)wolfSSL_CTX_set_num_tickets(ctx, 0u);
+#endif
 
     if (wolfSSL_CTX_set_cipher_list(ctx, ciphers) != 1) {
         wolfSSL_CTX_free(ctx);
@@ -2737,7 +2760,6 @@ static WOLFSSL_CTX *create_ssl_ctx(const server_config_t *cfg)
         return NULL;
     }
     (void)wolfSSL_CTX_set_mode(ctx, (long)SSL_MODE_RELEASE_BUFFERS);
-    wolfSSL_CTX_set_alpn_select_cb(ctx, alpn_select_cb, NULL);
 
     if (wolfSSL_CTX_use_certificate_chain_file(ctx, cfg->tls_cert_file) != 1) {
         (void)fprintf(stderr, "transport: failed to load cert %s\n", cfg->tls_cert_file);
@@ -2827,7 +2849,7 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
     size_t close_bytes = (size_t)w->max_close_bufs * (TR_CLOSE_BUF_CAP + sizeof(int32_t));
     rem = (rem > close_bytes) ? (rem - close_bytes) : 0u;
 
-    uint32_t target_streams = (w->cfg->worker_count == 1u) ? 2048u : 1024u;
+    uint32_t target_streams = (w->cfg->worker_count == 1u) ? 4096u : 2048u;
     size_t per_stream_bytes = sizeof(tr_stream_ctx_t);
     while (target_streams > 64u && (size_t)target_streams * per_stream_bytes > (rem * 4u) / 10u) {
         target_streams /= 2u;
@@ -2868,31 +2890,15 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
         return -1;
     }
 
-    (void)memset(w->conns, 0, (size_t)w->max_conns * sizeof(tr_conn_slot_t));
     (void)memset(w->odcid_ht, 0, (size_t)w->odcid_ht_cap * sizeof(tr_odcid_bucket_t));
-    (void)memset(w->streams, 0, (size_t)w->max_streams * sizeof(tr_stream_ctx_t));
 
-    for (uint32_t i = 0u; i < w->max_conns; i++) {
-        w->conns[i].worker = w;
-        w->conns[i].slot_idx = i;
-        w->conns[i].gen = 1u;
-        w->conns[i].heap_idx = UINT32_MAX;
-        w->conns[i].closing_prev = UINT32_MAX;
-        w->conns[i].closing_next = UINT32_MAX;
-        w->conns[i].close_buf_idx = -1;
-        w->conns[i].next_free = (i + 1u < w->max_conns) ? (i + 1u) : UINT32_MAX;
-    }
-    w->conn_free_head = 0u;
+    w->conn_alloc_count = 0u;
+    w->conn_free_head = UINT32_MAX;
     w->closing_head = UINT32_MAX;
     w->closing_tail = UINT32_MAX;
 
-    for (uint32_t i = 0u; i < w->max_streams; i++) {
-        w->streams[i].stream_idx = i;
-        w->streams[i].req_large_slab_idx = -1;
-        w->streams[i].resp_large_slab_idx = -1;
-        w->streams[i].next_free = (i + 1u < w->max_streams) ? (i + 1u) : UINT32_MAX;
-    }
-    w->stream_free_head = 0u;
+    w->stream_alloc_count = 0u;
+    w->stream_free_head = UINT32_MAX;
 
     for (uint32_t i = 0u; i < w->max_large_slabs; i++) {
         w->large_slab_next[i] = (i + 1u < w->max_large_slabs) ? (int32_t)(i + 1u) : -1;
@@ -2967,7 +2973,7 @@ static void *worker_thread_main(void *arg)
     (void)sink_flush_all(&w->sinks);
     sink_writer_close(&w->sinks);
 
-    for (uint32_t i = 0u; i < w->max_conns; i++) {
+    for (uint32_t i = 0u; i < w->conn_alloc_count; i++) {
         if (w->conns[i].state != TR_CONN_FREE) {
             destroy_conn_slot(w, &w->conns[i]);
         }

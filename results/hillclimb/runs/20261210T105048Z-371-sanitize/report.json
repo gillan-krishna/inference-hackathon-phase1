@@ -1,0 +1,69 @@
+{
+  "timestamp": "2026-12-10T10:55:02Z",
+  "run_dir": "/work/results/hillclimb/runs/20261210T105048Z-371-sanitize",
+  "meta": {
+    "run_id": "20261210T105048Z-371",
+    "mode": "sanitize",
+    "git_sha": "e456fa5",
+    "git_dirty": true,
+    "entities": 50000,
+    "server_memory": "2g",
+    "server_mem_mb": 256,
+    "duration_s": 10,
+    "warmup_s": 2,
+    "connections": 128,
+    "slow_clients": 16,
+    "legacy_per_sec": 10
+  },
+  "verdict": "KEEP (Gate Progress)",
+  "gates": {
+    "rulecheck_pass": true,
+    "fanalyzer_pass": true,
+    "asan_pass": true,
+    "conformance_must_pass": true,
+    "error_rate_pass": null,
+    "legacy_pass": null,
+    "slow_pass": null,
+    "sigkill_pass": null,
+    "nginx_20pct_gate": null
+  },
+  "conformance": {
+    "must_fail": [],
+    "should_passed": 10,
+    "should_total": 10
+  },
+  "slow_client_ratio": null,
+  "sigkill_sinkcheck": null,
+  "per_core": {},
+  "scores": {
+    "avg_thr_ratio": 0.0,
+    "avg_p50_ratio": 0.0,
+    "avg_p99_ratio": 0.0,
+    "avg_cap_ratio": 0.0,
+    "min_ratio": 0.0,
+    "phase1_composite": 0.0,
+    "phase2_estimate": 0.0,
+    "scaling_2c": null,
+    "scaling_4c": null
+  },
+  "syscalls": null,
+  "telemetry": {},
+  "perf_stat": {},
+  "hotspots": [],
+  "diagnostic_flags": [],
+  "comparison": {
+    "best_file": "/work/results/hillclimb/best-sanitize.json",
+    "previous_best_score": null,
+    "score_delta_pct": "n/a"
+  },
+  "rulecheck": {
+    "language": "c",
+    "status": {
+      "R3": "PASS",
+      "R9": "PASS",
+      "R10": "MANUAL"
+    },
+    "findings": [],
+    "notes": []
+  }
+}

@@ -14,10 +14,14 @@ RUN set -eu; \
     autoreconf -fi; \
     ./configure --disable-dependency-tracking --prefix=/opt/deps \
         --enable-static --disable-shared --enable-quic --enable-tls13 \
-        --enable-all-crypto --enable-opensslextra --enable-opensslall \
-        --enable-session-ticket --enable-earlydata --enable-alpn --enable-sni \
-        --enable-savesession --enable-savecert --enable-harden \
-        --enable-aesni --enable-intelasm --enable-sp --enable-sp-asm --disable-ech \
+        --enable-opensslextra --enable-alpn --enable-sni --enable-harden \
+        --enable-aesgcm --enable-aesccm --enable-aesecb --enable-chacha --enable-poly1305 \
+        --enable-curve25519 --enable-ecc --enable-sha384 --enable-sha512 \
+        --enable-hkdf --enable-aesni --enable-intelasm --enable-sp --enable-sp-asm \
+        --disable-oldtls --disable-dh --disable-dsa --disable-des3 --disable-md5 \
+        --disable-arc4 --disable-ech \
+        --enable-session-ticket --disable-earlydata \
+        --disable-savesession --disable-savecert \
         --disable-jobserver --disable-rng-autofork --disable-webclient \
         --disable-ocsp --disable-ocspstapling --disable-ocspstapling2 \
         --disable-ocsp-responder --disable-crl --disable-crl-monitor \

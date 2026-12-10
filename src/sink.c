@@ -13,6 +13,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/vfs.h>
+#endif
 
 #define SINK_MIN_BATCH_CAP ((size_t)65536u)
 #define SINK_DEFAULT_BATCH_CAP ((size_t)262144u)
@@ -111,6 +114,25 @@ static size_t format_line_into(char *dst,
     return pos;
 }
 
+static bool sink_dir_has_atomic_append(const char *sink_dir) {
+#ifdef __linux__
+    struct statfs st;
+    if (statfs(sink_dir, &st) != 0) {
+        return false;
+    }
+    unsigned long ftype = (unsigned long)st.f_type;
+    /* Local Linux filesystems serialize O_APPEND writes via kernel inode_lock. */
+    return (ftype == 0x01021994ul /* TMPFS_MAGIC */ ||
+            ftype == 0xEF53ul     /* EXT4_SUPER_MAGIC */ ||
+            ftype == 0x58465342ul /* XFS_SUPER_MAGIC */ ||
+            ftype == 0x9123683Eul /* BTRFS_SUPER_MAGIC */ ||
+            ftype == 0x794C7630ul /* OVERLAYFS_SUPER_MAGIC */);
+#else
+    (void)sink_dir;
+    return false;
+#endif
+}
+
 int sink_writer_init(sink_writer_t *w, const char *sink_dir, size_t batch_cap,
                      uint32_t worker_id, uint32_t worker_count) {
     if (w == NULL || sink_dir == NULL) {
@@ -124,7 +146,7 @@ int sink_writer_init(sink_writer_t *w, const char *sink_dir, size_t batch_cap,
     }
     w->dirty_mask = 0u;
     w->flush_start = (uint8_t)(worker_id & 3u);
-    w->use_lock = (worker_count > 1u);
+    w->use_lock = (worker_count > 1u) && !sink_dir_has_atomic_append(sink_dir);
 
     size_t cap = (batch_cap == 0u) ? SINK_DEFAULT_BATCH_CAP : batch_cap;
     if (cap < SINK_MIN_BATCH_CAP) {
