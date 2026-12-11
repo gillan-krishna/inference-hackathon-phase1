@@ -1146,6 +1146,8 @@ static bool parse_manifest_models(const char *buf,
         bool has_ver = false;
         bytes_view_t fam_v = {NULL, 0u};
         bytes_view_t ver_v = {NULL, 0u};
+        bytes_view_t lib_v = {NULL, 0u};
+        bytes_view_t path_v = {NULL, 0u};
 
         if (*pos < len && buf[*pos] != '}') {
             for (;;) {
@@ -1206,6 +1208,28 @@ static bool parse_manifest_models(const char *buf,
                         return false;
                     }
                     has_ver = true;
+                } else if (key_v.data != NULL && key_v.len == 7u &&
+                           memcmp(key_v.data, "library", 7u) == 0) {
+                    bytes_view_t vraw;
+                    size_t vdec = 0u;
+                    bool vesc = false;
+                    if (!scan_json_string(buf, len, pos, &vraw, &vdec, &vesc)) {
+                        return false;
+                    }
+                    if (!arena_store_string(vraw, vdec, vesc, arena, arena_cap, arena_off, &lib_v)) {
+                        return false;
+                    }
+                } else if (key_v.data != NULL && key_v.len == 4u &&
+                           memcmp(key_v.data, "path", 4u) == 0) {
+                    bytes_view_t vraw;
+                    size_t vdec = 0u;
+                    bool vesc = false;
+                    if (!scan_json_string(buf, len, pos, &vraw, &vdec, &vesc)) {
+                        return false;
+                    }
+                    if (!arena_store_string(vraw, vdec, vesc, arena, arena_cap, arena_off, &path_v)) {
+                        return false;
+                    }
                 } else {
                     if (!json_skip_value_iter(buf, len, pos, jstack, jstack_cap)) {
                         return false;
@@ -1245,6 +1269,8 @@ static bool parse_manifest_models(const char *buf,
             size_t idx = out->model_count++;
             out->models[idx].family = fam_v;
             out->models[idx].version = ver_v;
+            out->models[idx].library = lib_v;
+            out->models[idx].path = path_v;
             out->models[idx].model_index = (uint32_t)idx;
             out->route_hashes[idx] = h;
             size_t bucket = (size_t)(h & (MANIFEST_HASH_BUCKETS - 1u));

@@ -509,5 +509,8 @@ size_t gbdt_format_response_json(char *dst,
         }
     }
 
+    if (pos < cap) {
+        dst[pos] = '\0';
+    }
     return pos;
 }

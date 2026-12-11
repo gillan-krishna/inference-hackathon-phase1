@@ -32,6 +32,8 @@ typedef enum infer_err {
 typedef struct model_route {
     bytes_view_t family;
     bytes_view_t version;
+    bytes_view_t library;
+    bytes_view_t path;
     uint32_t model_index;
 } model_route_t;
 

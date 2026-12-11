@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1862,4 +1863,101 @@ int gbdt_model_load(gbdt_model_t *out, const char *model_path, gbdt_library_t li
         return load_lightgbm_txt(out, buf, len);
     }
     return load_xgboost_json(out, buf, len);
+}
+
+typedef struct gbdt_load_pool {
+    const gbdt_model_spec_t *specs;
+    gbdt_model_t *models;
+    uint8_t *loaded;
+    uint32_t count;
+    uint32_t next_idx;
+} gbdt_load_pool_t;
+
+static void *gbdt_load_worker_fn(void *arg)
+{
+    gbdt_load_pool_t *pool = (gbdt_load_pool_t *)arg;
+    for (;;) {
+        uint32_t idx = __atomic_fetch_add(&pool->next_idx, 1u, __ATOMIC_RELAXED);
+        if (idx >= pool->count) {
+            break;
+        }
+        const gbdt_model_spec_t *sp = &pool->specs[idx];
+        if (sp->path != NULL &&
+            gbdt_model_load(&pool->models[idx], sp->path, sp->library) == 0) {
+            pool->loaded[idx] = 1u;
+        } else {
+            pool->loaded[idx] = 0u;
+        }
+    }
+    return NULL;
+}
+
+int gbdt_model_set_load(gbdt_model_set_t *out,
+                        const gbdt_model_spec_t *specs,
+                        uint32_t count,
+                        uint32_t num_threads)
+{
+    if (out == NULL || (count > 0u && specs == NULL)) {
+        return -1;
+    }
+    (void)memset(out, 0, sizeof(*out));
+    if (count == 0u) {
+        return 0;
+    }
+
+    gbdt_model_t *models = (gbdt_model_t *)alloc_aligned((size_t)count * sizeof(gbdt_model_t), 64u);
+    uint8_t *loaded = (uint8_t *)alloc_aligned((size_t)count, 64u);
+    if (models == NULL || loaded == NULL) {
+        return -1;
+    }
+    (void)memset(models, 0, (size_t)count * sizeof(gbdt_model_t));
+    (void)memset(loaded, 0, (size_t)count);
+
+    gbdt_load_pool_t pool;
+    pool.specs = specs;
+    pool.models = models;
+    pool.loaded = loaded;
+    pool.count = count;
+    pool.next_idx = 0u;
+
+    uint32_t nthreads = (num_threads == 0u) ? 1u : num_threads;
+    if (nthreads > count) {
+        nthreads = count;
+    }
+    if (nthreads > 64u) {
+        nthreads = 64u;
+    }
+
+    if (nthreads == 1u) {
+        (void)gbdt_load_worker_fn(&pool);
+    } else {
+        pthread_t tids[64];
+        uint32_t spawned = 0u;
+        for (uint32_t i = 0u; i < nthreads; i++) {
+            if (pthread_create(&tids[i], NULL, gbdt_load_worker_fn, &pool) != 0) {
+                break;
+            }
+            spawned++;
+        }
+        if (spawned == 0u) {
+            (void)gbdt_load_worker_fn(&pool);
+        } else {
+            for (uint32_t i = 0u; i < spawned; i++) {
+                (void)pthread_join(tids[i], NULL);
+            }
+        }
+    }
+
+    uint32_t ok_cnt = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (loaded[i] != 0u) {
+            ok_cnt++;
+        }
+    }
+
+    out->models = models;
+    out->loaded = loaded;
+    out->count = count;
+    out->loaded_count = ok_cnt;
+    return 0;
 }

@@ -421,6 +421,44 @@ static int test_xgboost_file_load(void)
     return 0;
 }
 
+static int test_parallel_model_set_load(void)
+{
+    gbdt_model_spec_t specs[2];
+    specs[0].path = "/tmp/test_lgb.txt";
+    specs[0].library = GBDT_LIB_LIGHTGBM;
+    specs[1].path = "/tmp/test_xgb.json";
+    specs[1].library = GBDT_LIB_XGBOOST;
+
+    gbdt_model_set_t set;
+    if (gbdt_model_set_load(&set, specs, 2u, 4u) != 0 ||
+        set.count != 2u || set.loaded_count != 2u ||
+        set.loaded[0] != 1u || set.loaded[1] != 1u) {
+        (void)fprintf(stderr, "FAIL: parallel gbdt_model_set_load failed\n");
+        return -1;
+    }
+
+    double f0[2] = { 200.0, 2.0 };
+    double p0 = 0.0;
+    gbdt_predict(&set.models[0], f0, &p0);
+    double e0 = 1.0 / (1.0 + exp(-(0.8 + 0.6)));
+    if (fabs(p0 - e0) > 1e-12) {
+        (void)fprintf(stderr, "FAIL: parallel model 0 mismatch\n");
+        return -1;
+    }
+
+    double f1[2] = { 100.0, 2.0 };
+    double p1 = 0.0;
+    gbdt_predict(&set.models[1], f1, &p1);
+    double e1 = 1.0 / (1.0 + exp(-(log(0.25 / 0.75) + 0.9 - 0.7)));
+    if (fabs(p1 - e1) > 1e-12) {
+        (void)fprintf(stderr, "FAIL: parallel model 1 mismatch\n");
+        return -1;
+    }
+
+    (void)printf("PASS parallel gbdt_model_set_load (2 models, 4 threads, exact parity)\n");
+    return 0;
+}
+
 int main(void)
 {
     alloc_init();
@@ -435,6 +473,7 @@ int main(void)
     rc |= run_parity_suite(GBDT_LIB_LIGHTGBM, GBDT_OBJ_POISSON, 1u, false);
     rc |= test_lightgbm_file_load();
     rc |= test_xgboost_file_load();
+    rc |= test_parallel_model_set_load();
     alloc_shutdown();
     return (rc == 0) ? 0 : 1;
 }

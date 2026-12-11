@@ -198,4 +198,27 @@ size_t gbdt_format_response_json(char *dst,
                                  const gbdt_model_t *m,
                                  const double *preds);
 
+typedef struct gbdt_model_spec {
+    const char *path;
+    gbdt_library_t library;
+} gbdt_model_spec_t;
+
+typedef struct gbdt_model_set {
+    gbdt_model_t *models;
+    uint8_t *loaded;
+    uint32_t count;
+    uint32_t loaded_count;
+} gbdt_model_set_t;
+
+/*
+ * Load and compile an array of models in parallel across up to `num_threads`
+ * pthreads (using atomic dynamic work stealing across models).
+ * All allocations go through alloc_aligned() (R3 compliant).
+ * Returns 0 on success (models that fail to parse have loaded[i] == 0).
+ */
+int gbdt_model_set_load(gbdt_model_set_t *out,
+                        const gbdt_model_spec_t *specs,
+                        uint32_t count,
+                        uint32_t num_threads);
+
 #endif /* INFER_GBDT_H */
