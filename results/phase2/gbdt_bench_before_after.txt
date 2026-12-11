@@ -1,0 +1,23 @@
+# Phase 2 GBDT Inference Microbenchmark (Before vs After)
+# Command:
+#   gcc -O3 -march=x86-64-v3 -DNDEBUG -std=c17 -Wall -Wextra -Werror -Iinclude \
+#       src/alloc.c src/gbdt_eval.c src/gbdt_parse.c tests/bench_gbdt.c -pthread -lm -o /tmp/bench_gbdt && /tmp/bench_gbdt
+# All 11 parity suites in tests/test_gbdt.c PASS with max error < 1e-11.
+
+== Baseline (BlockWise QuickScorer <=64 leaves + 32B scalar fallback) ==
+xgb-small-100t-d5-qs          trees= 100 depth=5  qs_blk= 2 fb=   0  compile=  0.75 ms  lat=   2.66 us  1c_rps=   375927  (sink=9163.252)
+xgb-med-500t-d6-qs            trees= 500 depth=6  qs_blk= 8 fb=   0  compile=  8.53 ms  lat=  27.21 us  1c_rps=    36756  (sink=2190.091)
+xgb-heavy-3000t-d6-qs         trees=3000 depth=6  qs_blk=47 fb=   0  compile= 54.57 ms  lat= 314.98 us  1c_rps=     3175  (sink=214.321)
+lgb-med-500t-d6-qs            trees= 500 depth=6  qs_blk= 8 fb=   0  compile=  9.02 ms  lat=  26.99 us  1c_rps=    37055  (sink=3072.695)
+lgb-heavy-3000t-d6-qs         trees=3000 depth=6  qs_blk=47 fb=   0  compile= 53.54 ms  lat= 299.93 us  1c_rps=     3334  (sink=98.423)
+lgb-deep-500t-d8-fb           trees= 500 depth=8  qs_blk= 0 fb= 500  compile=  0.37 ms  lat=  32.64 us  1c_rps=    30637  (sink=2197.425)
+lgb-zero-500t-d6-fb           trees= 500 depth=6  qs_blk= 0 fb= 500  compile=  0.00 ms  lat=  27.43 us  1c_rps=    36458  (sink=2504.061)
+
+== After (Tri-Backend: QuickScorer <=32 leaves + 16B BFS 8-way Interleaved cmov + 32B Categorical Fallback) ==
+xgb-small-100t-d5-qs          trees= 100 depth=5  qs_blk= 2 fb=   0  compile=  0.77 ms  lat=   2.41 us  1c_rps=   414425  (sink=9163.252)
+xgb-med-500t-d6-qs            trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  0.45 ms  lat=  10.70 us  1c_rps=    93449  (sink=2190.091)
+xgb-heavy-3000t-d6-qs         trees=3000 depth=6  qs_blk= 0 fb=   0  compile=  5.81 ms  lat= 141.36 us  1c_rps=     7074  (sink=214.321)
+lgb-med-500t-d6-qs            trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  1.19 ms  lat=  12.27 us  1c_rps=    81472  (sink=3072.695)
+lgb-heavy-3000t-d6-qs         trees=3000 depth=6  qs_blk= 0 fb=   0  compile=  5.88 ms  lat= 154.70 us  1c_rps=     6464  (sink=98.423)
+lgb-deep-500t-d8-fb           trees= 500 depth=8  qs_blk= 0 fb=   0  compile=  4.58 ms  lat=  17.99 us  1c_rps=    55579  (sink=2197.425)
+lgb-zero-500t-d6-fb           trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  0.46 ms  lat=  16.48 us  1c_rps=    60670  (sink=2504.061)

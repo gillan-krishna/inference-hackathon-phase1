@@ -210,6 +210,148 @@ static double eval_fallback_tree(const gbdt_tree_t *tree,
     }
 }
 
+static inline uint16_t step_num_node_xgb(const gbdt_num_node_t *nd, const double *features)
+{
+    double val = features[nd->feature_idx];
+    bool go_left = __builtin_expect(isnan(val), 0)
+                       ? ((nd->flags & GBDT_NODE_DEFAULT_LEFT) != 0u)
+                       : ((float)val < (float)nd->threshold);
+    return go_left ? nd->left_child : nd->right_child;
+}
+
+static inline uint16_t step_num_node_lgb(const gbdt_num_node_t *nd, const double *features)
+{
+    double val = features[nd->feature_idx];
+    bool is_miss = __builtin_expect(isnan(val), 0);
+    if (nd->missing_type == (uint8_t)GBDT_MISS_NONE) {
+        if (is_miss) {
+            val = 0.0;
+            is_miss = false;
+        }
+    } else if (nd->missing_type == (uint8_t)GBDT_MISS_ZERO) {
+        if (!is_miss && val == 0.0) {
+            is_miss = true;
+        }
+    }
+    bool go_left = is_miss ? ((nd->flags & GBDT_NODE_DEFAULT_LEFT) != 0u)
+                           : (val <= nd->threshold);
+    return go_left ? nd->left_child : nd->right_child;
+}
+
+static void eval_num_trees(const gbdt_num_tree_t *trees,
+                           uint32_t count,
+                           const double *features,
+                           bool use_f32_cmp,
+                           double *margins)
+{
+    uint32_t t = 0u;
+    if (use_f32_cmp) {
+        for (; t + 8u <= count; t += 8u) {
+            const gbdt_num_node_t *n0 = trees[t + 0u].nodes;
+            const gbdt_num_node_t *n1 = trees[t + 1u].nodes;
+            const gbdt_num_node_t *n2 = trees[t + 2u].nodes;
+            const gbdt_num_node_t *n3 = trees[t + 3u].nodes;
+            const gbdt_num_node_t *n4 = trees[t + 4u].nodes;
+            const gbdt_num_node_t *n5 = trees[t + 5u].nodes;
+            const gbdt_num_node_t *n6 = trees[t + 6u].nodes;
+            const gbdt_num_node_t *n7 = trees[t + 7u].nodes;
+            if (t + 15u < count) {
+                __builtin_prefetch(trees[t + 8u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 9u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 10u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 11u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 12u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 13u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 14u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 15u].nodes, 0, 3);
+            }
+            uint16_t i0 = 0u, i1 = 0u, i2 = 0u, i3 = 0u;
+            uint16_t i4 = 0u, i5 = 0u, i6 = 0u, i7 = 0u;
+            while ((n0[i0].left_child | n1[i1].left_child |
+                    n2[i2].left_child | n3[i3].left_child |
+                    n4[i4].left_child | n5[i5].left_child |
+                    n6[i6].left_child | n7[i7].left_child) != 0u) {
+                if (n0[i0].left_child != 0u) { i0 = step_num_node_xgb(&n0[i0], features); }
+                if (n1[i1].left_child != 0u) { i1 = step_num_node_xgb(&n1[i1], features); }
+                if (n2[i2].left_child != 0u) { i2 = step_num_node_xgb(&n2[i2], features); }
+                if (n3[i3].left_child != 0u) { i3 = step_num_node_xgb(&n3[i3], features); }
+                if (n4[i4].left_child != 0u) { i4 = step_num_node_xgb(&n4[i4], features); }
+                if (n5[i5].left_child != 0u) { i5 = step_num_node_xgb(&n5[i5], features); }
+                if (n6[i6].left_child != 0u) { i6 = step_num_node_xgb(&n6[i6], features); }
+                if (n7[i7].left_child != 0u) { i7 = step_num_node_xgb(&n7[i7], features); }
+            }
+            margins[trees[t + 0u].class_idx] += n0[i0].threshold;
+            margins[trees[t + 1u].class_idx] += n1[i1].threshold;
+            margins[trees[t + 2u].class_idx] += n2[i2].threshold;
+            margins[trees[t + 3u].class_idx] += n3[i3].threshold;
+            margins[trees[t + 4u].class_idx] += n4[i4].threshold;
+            margins[trees[t + 5u].class_idx] += n5[i5].threshold;
+            margins[trees[t + 6u].class_idx] += n6[i6].threshold;
+            margins[trees[t + 7u].class_idx] += n7[i7].threshold;
+        }
+        for (; t < count; t++) {
+            const gbdt_num_node_t *n0 = trees[t].nodes;
+            uint16_t i0 = 0u;
+            while (n0[i0].left_child != 0u) {
+                i0 = step_num_node_xgb(&n0[i0], features);
+            }
+            margins[trees[t].class_idx] += n0[i0].threshold;
+        }
+    } else {
+        for (; t + 8u <= count; t += 8u) {
+            const gbdt_num_node_t *n0 = trees[t + 0u].nodes;
+            const gbdt_num_node_t *n1 = trees[t + 1u].nodes;
+            const gbdt_num_node_t *n2 = trees[t + 2u].nodes;
+            const gbdt_num_node_t *n3 = trees[t + 3u].nodes;
+            const gbdt_num_node_t *n4 = trees[t + 4u].nodes;
+            const gbdt_num_node_t *n5 = trees[t + 5u].nodes;
+            const gbdt_num_node_t *n6 = trees[t + 6u].nodes;
+            const gbdt_num_node_t *n7 = trees[t + 7u].nodes;
+            if (t + 15u < count) {
+                __builtin_prefetch(trees[t + 8u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 9u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 10u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 11u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 12u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 13u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 14u].nodes, 0, 3);
+                __builtin_prefetch(trees[t + 15u].nodes, 0, 3);
+            }
+            uint16_t i0 = 0u, i1 = 0u, i2 = 0u, i3 = 0u;
+            uint16_t i4 = 0u, i5 = 0u, i6 = 0u, i7 = 0u;
+            while ((n0[i0].left_child | n1[i1].left_child |
+                    n2[i2].left_child | n3[i3].left_child |
+                    n4[i4].left_child | n5[i5].left_child |
+                    n6[i6].left_child | n7[i7].left_child) != 0u) {
+                if (n0[i0].left_child != 0u) { i0 = step_num_node_lgb(&n0[i0], features); }
+                if (n1[i1].left_child != 0u) { i1 = step_num_node_lgb(&n1[i1], features); }
+                if (n2[i2].left_child != 0u) { i2 = step_num_node_lgb(&n2[i2], features); }
+                if (n3[i3].left_child != 0u) { i3 = step_num_node_lgb(&n3[i3], features); }
+                if (n4[i4].left_child != 0u) { i4 = step_num_node_lgb(&n4[i4], features); }
+                if (n5[i5].left_child != 0u) { i5 = step_num_node_lgb(&n5[i5], features); }
+                if (n6[i6].left_child != 0u) { i6 = step_num_node_lgb(&n6[i6], features); }
+                if (n7[i7].left_child != 0u) { i7 = step_num_node_lgb(&n7[i7], features); }
+            }
+            margins[trees[t + 0u].class_idx] += n0[i0].threshold;
+            margins[trees[t + 1u].class_idx] += n1[i1].threshold;
+            margins[trees[t + 2u].class_idx] += n2[i2].threshold;
+            margins[trees[t + 3u].class_idx] += n3[i3].threshold;
+            margins[trees[t + 4u].class_idx] += n4[i4].threshold;
+            margins[trees[t + 5u].class_idx] += n5[i5].threshold;
+            margins[trees[t + 6u].class_idx] += n6[i6].threshold;
+            margins[trees[t + 7u].class_idx] += n7[i7].threshold;
+        }
+        for (; t < count; t++) {
+            const gbdt_num_node_t *n0 = trees[t].nodes;
+            uint16_t i0 = 0u;
+            while (n0[i0].left_child != 0u) {
+                i0 = step_num_node_lgb(&n0[i0], features);
+            }
+            margins[trees[t].class_idx] += n0[i0].threshold;
+        }
+    }
+}
+
 void gbdt_predict(const gbdt_model_t *m, const double *features, double *out_preds)
 {
     if (m == NULL || features == NULL || out_preds == NULL || m->num_classes == 0u) {
@@ -228,6 +370,10 @@ void gbdt_predict(const gbdt_model_t *m, const double *features, double *out_pre
 
     for (uint32_t b = 0u; b < m->num_qs_blocks; b++) {
         eval_qs_block(&m->qs_blocks[b], features, m->use_f32_cmp, margins);
+    }
+
+    if (m->num_num_trees > 0u) {
+        eval_num_trees(m->num_trees, m->num_num_trees, features, m->use_f32_cmp, margins);
     }
 
     for (uint32_t t = 0u; t < m->num_fallback_trees; t++) {

@@ -230,6 +230,83 @@ static int emit_qs_tree(const gbdt_tree_t *tree,
     return 0;
 }
 
+static bool tree_is_num_eligible(const gbdt_tree_t *tree, uint32_t num_features)
+{
+    if (tree == NULL || tree->nodes == NULL || tree->num_nodes == 0u ||
+        tree->num_nodes > 65535u || num_features > 65535u) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < tree->num_nodes; i++) {
+        const gbdt_node_t *nd = &tree->nodes[i];
+        if ((nd->flags & GBDT_NODE_LEAF) == 0u) {
+            if ((nd->flags & GBDT_NODE_CAT) != 0u) {
+                return false;
+            }
+            if (nd->left_child == 0u || nd->left_child >= tree->num_nodes ||
+                nd->right_child == 0u || nd->right_child >= tree->num_nodes) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static int compile_bfs_num_tree(const gbdt_tree_t *src, gbdt_num_tree_t *dst)
+{
+    uint32_t n = src->num_nodes;
+    gbdt_num_node_t *out = (gbdt_num_node_t *)alloc_aligned((size_t)n * sizeof(gbdt_num_node_t), 64u);
+    uint32_t *bfs_q = (uint32_t *)alloc_aligned((size_t)n * sizeof(uint32_t), 64u);
+    uint16_t *old_to_new = (uint16_t *)alloc_aligned((size_t)n * sizeof(uint16_t), 64u);
+    if (out == NULL || bfs_q == NULL || old_to_new == NULL) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        old_to_new[i] = 0u;
+    }
+
+    uint32_t qh = 0u;
+    uint32_t qt = 0u;
+    bfs_q[qt++] = 0u;
+    old_to_new[0] = 0u;
+
+    while (qh < qt) {
+        uint32_t u = bfs_q[qh++];
+        const gbdt_node_t *nd = &src->nodes[u];
+        if ((nd->flags & GBDT_NODE_LEAF) == 0u) {
+            if (qt + 2u > n) {
+                return -1;
+            }
+            old_to_new[nd->left_child] = (uint16_t)qt;
+            bfs_q[qt++] = nd->left_child;
+            old_to_new[nd->right_child] = (uint16_t)qt;
+            bfs_q[qt++] = nd->right_child;
+        }
+    }
+
+    for (uint32_t new_i = 0u; new_i < qt; new_i++) {
+        const gbdt_node_t *nd = &src->nodes[bfs_q[new_i]];
+        out[new_i].threshold = nd->threshold;
+        if ((nd->flags & GBDT_NODE_LEAF) != 0u) {
+            out[new_i].left_child = 0u;
+            out[new_i].right_child = 0u;
+            out[new_i].feature_idx = 0u;
+            out[new_i].flags = 0u;
+            out[new_i].missing_type = 0u;
+        } else {
+            out[new_i].left_child = old_to_new[nd->left_child];
+            out[new_i].right_child = old_to_new[nd->right_child];
+            out[new_i].feature_idx = (uint16_t)nd->feature_idx;
+            out[new_i].flags = nd->flags;
+            out[new_i].missing_type = nd->missing_type;
+        }
+    }
+
+    dst->nodes = out;
+    dst->num_nodes = qt;
+    dst->class_idx = src->class_idx;
+    return 0;
+}
+
 int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_trees)
 {
     if (m == NULL || (num_trees > 0u && trees == NULL)) {
@@ -238,6 +315,8 @@ int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_t
 
     m->qs_blocks = NULL;
     m->num_qs_blocks = 0u;
+    m->num_trees = NULL;
+    m->num_num_trees = 0u;
     m->fallback_trees = NULL;
     m->num_fallback_trees = 0u;
     m->total_trees = num_trees;
@@ -247,20 +326,38 @@ int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_t
     }
 
     uint32_t *qs_indices = (uint32_t *)alloc_aligned((size_t)num_trees * sizeof(uint32_t), 64u);
+    uint32_t *num_indices = (uint32_t *)alloc_aligned((size_t)num_trees * sizeof(uint32_t), 64u);
     uint32_t *fb_indices = (uint32_t *)alloc_aligned((size_t)num_trees * sizeof(uint32_t), 64u);
-    if (qs_indices == NULL || fb_indices == NULL) {
+    if (qs_indices == NULL || num_indices == NULL || fb_indices == NULL) {
         return -1;
     }
 
     uint32_t qs_cnt = 0u;
+    uint32_t num_cnt = 0u;
     uint32_t fb_cnt = 0u;
     for (uint32_t i = 0u; i < num_trees; i++) {
         uint32_t leaves = 0u;
         if (tree_is_qs_eligible(&trees[i], m->use_f32_cmp, &leaves)) {
             qs_indices[qs_cnt++] = i;
+        } else if (tree_is_num_eligible(&trees[i], m->num_features)) {
+            num_indices[num_cnt++] = i;
         } else {
             fb_indices[fb_cnt++] = i;
         }
+    }
+
+    if (num_cnt > 0u) {
+        gbdt_num_tree_t *nt = (gbdt_num_tree_t *)alloc_aligned((size_t)num_cnt * sizeof(gbdt_num_tree_t), 64u);
+        if (nt == NULL) {
+            return -1;
+        }
+        for (uint32_t i = 0u; i < num_cnt; i++) {
+            if (compile_bfs_num_tree(&trees[num_indices[i]], &nt[i]) != 0) {
+                return -1;
+            }
+        }
+        m->num_trees = nt;
+        m->num_num_trees = num_cnt;
     }
 
     if (fb_cnt > 0u) {

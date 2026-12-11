@@ -7,7 +7,7 @@
 
 #define GBDT_MAX_CLASSES 256u
 #define GBDT_QS_BLOCK_TREES 64u
-#define GBDT_QS_MAX_LEAVES 64u
+#define GBDT_QS_MAX_LEAVES 32u
 
 typedef enum gbdt_library {
     GBDT_LIB_XGBOOST = 0,
@@ -45,6 +45,24 @@ _Static_assert(sizeof(gbdt_node_t) == 32u, "gbdt_node_t must be 32 bytes (2 per 
 #define GBDT_NODE_CAT             ((uint8_t)0x02u)
 #define GBDT_NODE_DEFAULT_LEFT    ((uint8_t)0x04u)
 #define GBDT_NODE_CAT_MATCH_RIGHT ((uint8_t)0x08u)
+
+/* Compact 16-byte numeric-only node (4 nodes per 64-byte cache line) for 4-way MLP cmov traversal. */
+typedef struct gbdt_num_node {
+    double threshold;       /* exact f64 threshold (or leaf value when left_child == 0) */
+    uint16_t left_child;    /* 0 means leaf (root is 0 and internal nodes always have left_child > 0) */
+    uint16_t right_child;   /* right child index */
+    uint16_t feature_idx;   /* dense feature index 0..65535 */
+    uint8_t flags;          /* GBDT_NODE_DEFAULT_LEFT */
+    uint8_t missing_type;   /* gbdt_missing_type_t */
+} gbdt_num_node_t;
+
+_Static_assert(sizeof(gbdt_num_node_t) == 16u, "gbdt_num_node_t must be 16 bytes (4 per cache line)");
+
+typedef struct gbdt_num_tree {
+    const gbdt_num_node_t *nodes;
+    uint32_t num_nodes;
+    uint32_t class_idx;
+} gbdt_num_tree_t;
 
 typedef struct gbdt_tree {
     const gbdt_node_t *nodes;
@@ -125,11 +143,15 @@ typedef struct gbdt_model {
     const uint32_t *cat_bitsets;
     uint32_t cat_bitsets_len;
 
-    /* Backend A: BlockWise QuickScorer (<=64 leaves, numeric splits, no Zero-missing). */
+    /* Backend A: BlockWise QuickScorer (<=32 leaves, numeric splits, L1/L2-hot). */
     const gbdt_qs_block_t *qs_blocks;
     uint32_t num_qs_blocks;
 
-    /* Backend B: Cache-line-aligned tree traversal (>64 leaves, categorical, or Zero-missing). */
+    /* Backend B: 16-byte 4-way interleaved branchless cmov numeric trees (>32 leaves, <=65535 nodes). */
+    const gbdt_num_tree_t *num_trees;
+    uint32_t num_num_trees;
+
+    /* Backend C: Full 32-byte fallback trees (categorical splits or >65535 nodes/features). */
     const gbdt_tree_t *fallback_trees;
     uint32_t num_fallback_trees;
 } gbdt_model_t;
