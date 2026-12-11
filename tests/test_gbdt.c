@@ -308,6 +308,7 @@ static int test_xgboost_file_load(void)
         "{\"learner\":{"
         "\"feature_names\":[\"amount\",\"merchant_cat\"],"
         "\"feature_types\":[\"float\",\"c\"],"
+        "\"attributes\":{\"categories\":\"{\\\"merchant_cat\\\":[\\\"grocery\\\",\\\"travel\\\",\\\"fuel\\\"]}\"},"
         "\"learner_model_param\":{\"base_score\":\"[0.25]\",\"num_class\":\"0\",\"num_feature\":\"2\"},"
         "\"objective\":{\"name\":\"binary:logistic\"},"
         "\"gradient_booster\":{\"model\":{\"tree_info\":[0,0],\"trees\":["
@@ -335,8 +336,61 @@ static int test_xgboost_file_load(void)
 
     if (gbdt_lookup_feature(&m, "amount", 6u) != 0u ||
         gbdt_lookup_feature(&m, "merchant_cat", 12u) != 1u ||
-        gbdt_lookup_feature(&m, "unused", 6u) != UINT32_MAX) {
-        (void)fprintf(stderr, "FAIL: xgboost feature lookup mismatch\n");
+        gbdt_lookup_feature(&m, "unused", 6u) != UINT32_MAX ||
+        gbdt_lookup_category(&m, 1u, "grocery", 7u) != 0 ||
+        gbdt_lookup_category(&m, 1u, "travel", 6u) != 1 ||
+        gbdt_lookup_category(&m, 1u, "fuel", 4u) != 2 ||
+        gbdt_lookup_category(&m, 1u, "oov", 3u) != -1) {
+        (void)fprintf(stderr, "FAIL: xgboost feature/category lookup mismatch\n");
+        return -1;
+    }
+
+    /* Test selective JSON extraction + end-to-end prediction + response formatting. */
+    static const char k_req_feats[] =
+        "{\"unused_a\":999999.123456,\"amount\":100.0,\"unused_b\":\"skip_me\",\"merchant_cat\":\"fuel\"}";
+    double jfeats[2];
+    if (gbdt_extract_json_features(&m, k_req_feats, sizeof(k_req_feats) - 1u, jfeats, 2u) != GBDT_JSON_OK ||
+        jfeats[0] != 100.0 || jfeats[1] != 2.0) {
+        (void)fprintf(stderr, "FAIL: selective JSON extraction mismatch\n");
+        return -1;
+    }
+
+    /* Type validation: number where categorical string is required -> GBDT_JSON_ERR_FEATURE_VALUE. */
+    static const char k_bad_cat[] = "{\"amount\":10.0,\"merchant_cat\":123}";
+    if (gbdt_extract_json_features(&m, k_bad_cat, sizeof(k_bad_cat) - 1u, jfeats, 2u) != GBDT_JSON_ERR_FEATURE_VALUE) {
+        (void)fprintf(stderr, "FAIL: expected GBDT_JSON_ERR_FEATURE_VALUE for numeric cat\n");
+        return -1;
+    }
+    /* Type validation: string where numeric is required -> GBDT_JSON_ERR_FEATURE_VALUE. */
+    static const char k_bad_num[] = "{\"amount\":\"oops\",\"merchant_cat\":\"fuel\"}";
+    if (gbdt_extract_json_features(&m, k_bad_num, sizeof(k_bad_num) - 1u, jfeats, 2u) != GBDT_JSON_ERR_FEATURE_VALUE) {
+        (void)fprintf(stderr, "FAIL: expected GBDT_JSON_ERR_FEATURE_VALUE for string num\n");
+        return -1;
+    }
+    /* OOV category -> NAN, null -> NAN. */
+    static const char k_oov_null[] = "{\"amount\":null,\"merchant_cat\":\"unseen\"}";
+    if (gbdt_extract_json_features(&m, k_oov_null, sizeof(k_oov_null) - 1u, jfeats, 2u) != GBDT_JSON_OK ||
+        !isnan(jfeats[0]) || !isnan(jfeats[1])) {
+        (void)fprintf(stderr, "FAIL: expected NAN for null/OOV\n");
+        return -1;
+    }
+
+    char resp[256];
+    double dummy_pred = 0.5;
+    size_t rlen = gbdt_format_response_json(resp, sizeof(resp), "r1", 2u, "fraud", 5u, "v3", 2u, &m, &dummy_pred);
+    if (rlen == 0u || strcmp(resp, "{\"request_id\":\"r1\",\"model_family\":\"fraud\",\"model_version\":\"v3\",\"output\":0.5}") != 0) {
+        (void)fprintf(stderr, "FAIL: scalar response format got=%s\n", resp);
+        return -1;
+    }
+
+    gbdt_model_t mc_dummy;
+    (void)memset(&mc_dummy, 0, sizeof(mc_dummy));
+    mc_dummy.objective = GBDT_OBJ_MULTICLASS;
+    mc_dummy.num_classes = 3u;
+    double mc_preds[3] = { 0.25, 0.5, 0.25 };
+    size_t mlen = gbdt_format_response_json(resp, sizeof(resp), "r2", 2u, "clf", 3u, "v1", 2u, &mc_dummy, mc_preds);
+    if (mlen == 0u || strcmp(resp, "{\"request_id\":\"r2\",\"model_family\":\"clf\",\"model_version\":\"v1\",\"output\":[0.25,0.5,0.25]}") != 0) {
+        (void)fprintf(stderr, "FAIL: multiclass response format got=%s\n", resp);
         return -1;
     }
 

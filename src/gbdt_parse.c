@@ -1287,6 +1287,108 @@ static int parse_xgb_tree(jcursor_t *c,
     return 0;
 }
 
+static int parse_xgb_attr_categories(const gbdt_model_t *m,
+                                     const char *raw_escaped,
+                                     uint32_t raw_len,
+                                     uint8_t *feat_is_cat,
+                                     gbdt_cat_map_t *cat_maps)
+{
+    if (raw_escaped == NULL || raw_len == 0u) {
+        return 0;
+    }
+    char *unesc = (char *)alloc_aligned((size_t)raw_len + 1u, 64u);
+    if (unesc == NULL) {
+        return -1;
+    }
+    size_t ulen = 0u;
+    for (uint32_t i = 0u; i < raw_len; i++) {
+        if (raw_escaped[i] == '\\' && i + 1u < raw_len) {
+            i++;
+            char e = raw_escaped[i];
+            switch (e) {
+                case '"':  unesc[ulen++] = '"'; break;
+                case '\\': unesc[ulen++] = '\\'; break;
+                case '/':  unesc[ulen++] = '/'; break;
+                case 'n':  unesc[ulen++] = '\n'; break;
+                case 'r':  unesc[ulen++] = '\r'; break;
+                case 't':  unesc[ulen++] = '\t'; break;
+                default:   unesc[ulen++] = e; break;
+            }
+        } else {
+            unesc[ulen++] = raw_escaped[i];
+        }
+    }
+    unesc[ulen] = '\0';
+
+    jcursor_t cur = { unesc, unesc + ulen };
+    j_ws(&cur);
+    if (cur.p >= cur.end || *cur.p != '{') {
+        return 0;
+    }
+    cur.p++;
+
+    while (cur.p < cur.end) {
+        j_ws(&cur);
+        if (cur.p < cur.end && *cur.p == '}') {
+            break;
+        }
+        const char *fname = NULL;
+        uint32_t flen = 0u;
+        if (!j_read_str(&cur, &fname, &flen)) {
+            return -1;
+        }
+        j_ws(&cur);
+        if (cur.p >= cur.end || *cur.p != ':') {
+            return -1;
+        }
+        cur.p++;
+
+        uint32_t fidx = gbdt_lookup_feature(m, fname, (size_t)flen);
+        uint32_t lcnt = j_count_array(cur);
+        if (fidx < m->num_features && lcnt > 0u) {
+            const char **keys = (const char **)alloc_aligned((size_t)lcnt * sizeof(const char *), 64u);
+            uint32_t *lens = (uint32_t *)alloc_aligned((size_t)lcnt * sizeof(uint32_t), 64u);
+            if (keys == NULL || lens == NULL) {
+                return -1;
+            }
+            j_ws(&cur);
+            if (cur.p < cur.end && *cur.p == '[') {
+                cur.p++;
+            }
+            uint32_t li = 0u;
+            while (cur.p < cur.end && *cur.p != ']' && li < lcnt) {
+                if (!j_read_str(&cur, &keys[li], &lens[li])) {
+                    break;
+                }
+                li++;
+                j_ws(&cur);
+                if (cur.p < cur.end && *cur.p == ',') {
+                    cur.p++;
+                }
+            }
+            j_ws(&cur);
+            if (cur.p < cur.end && *cur.p == ']') {
+                cur.p++;
+            }
+            if (build_str_ht(keys, lens, li, &cat_maps[fidx].slots, &cat_maps[fidx].mask) != 0) {
+                return -1;
+            }
+            cat_maps[fidx].num_categories = li;
+            feat_is_cat[fidx] = 1u;
+        } else {
+            if (!j_skip_val(&cur)) {
+                return -1;
+            }
+        }
+
+        j_ws(&cur);
+        if (cur.p < cur.end && *cur.p == ',') {
+            cur.p++;
+        }
+    }
+    return 0;
+}
+
 static int load_xgboost_json(gbdt_model_t *m, const char *buf, size_t len)
 {
     jcursor_t root = { buf, buf + len };
@@ -1342,6 +1444,8 @@ static int load_xgboost_json(gbdt_model_t *m, const char *buf, size_t len)
     jcursor_t fnames_cur = { NULL, NULL };
     jcursor_t ftypes_cur = { NULL, NULL };
     jcursor_t gbm_cur = { NULL, NULL };
+    const char *attr_cats_raw = NULL;
+    uint32_t attr_cats_len = 0u;
 
     while (learner.p < learner.end) {
         j_ws(&learner);
@@ -1446,6 +1550,40 @@ static int load_xgboost_json(gbdt_model_t *m, const char *buf, size_t len)
                         } else {
                             obj = GBDT_OBJ_REGRESSION;
                         }
+                    }
+                } else if (!j_skip_val(&learner)) {
+                    return -1;
+                }
+                j_ws(&learner);
+                if (learner.p < learner.end && *learner.p == ',') {
+                    learner.p++;
+                }
+            }
+        } else if (j_key_eq(k, klen, "attributes")) {
+            j_ws(&learner);
+            if (learner.p >= learner.end || *learner.p != '{') {
+                return -1;
+            }
+            learner.p++;
+            while (learner.p < learner.end) {
+                j_ws(&learner);
+                if (learner.p < learner.end && *learner.p == '}') {
+                    learner.p++;
+                    break;
+                }
+                const char *ak = NULL;
+                uint32_t aklen = 0u;
+                if (!j_read_str(&learner, &ak, &aklen)) {
+                    return -1;
+                }
+                j_ws(&learner);
+                if (learner.p >= learner.end || *learner.p != ':') {
+                    return -1;
+                }
+                learner.p++;
+                if (j_key_eq(ak, aklen, "categories")) {
+                    if (!j_read_str(&learner, &attr_cats_raw, &attr_cats_len)) {
+                        return -1;
                     }
                 } else if (!j_skip_val(&learner)) {
                     return -1;
@@ -1572,6 +1710,12 @@ static int load_xgboost_json(gbdt_model_t *m, const char *buf, size_t len)
                     ftypes_cur.p++;
                 }
             }
+        }
+    }
+
+    if (attr_cats_raw != NULL && attr_cats_len > 0u) {
+        if (parse_xgb_attr_categories(m, attr_cats_raw, attr_cats_len, feat_is_cat, cat_maps) != 0) {
+            return -1;
         }
     }
 

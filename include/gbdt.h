@@ -164,4 +164,38 @@ int gbdt_model_load(gbdt_model_t *out, const char *model_path, gbdt_library_t li
  */
 void gbdt_predict(const gbdt_model_t *m, const double *features, double *out_preds);
 
+typedef enum gbdt_json_rc {
+    GBDT_JSON_OK = 0,
+    GBDT_JSON_ERR_MALFORMED = 1,
+    GBDT_JSON_ERR_FEATURE_VALUE = 2
+} gbdt_json_rc_t;
+
+/*
+ * Selective single-pass JSON feature extractor for a Phase 2 `features` object `{...}`.
+ * Initializes `out_features[0..m->num_features-1]` to NAN, skips unused features without
+ * float parsing, enforces declared numeric vs categorical types, and maps categorical
+ * strings to integer codes (OOV -> NAN). Zero heap allocation (R3 compliant).
+ */
+gbdt_json_rc_t gbdt_extract_json_features(const gbdt_model_t *m,
+                                          const char *features_obj,
+                                          size_t features_len,
+                                          double *out_features,
+                                          uint32_t out_cap);
+
+/*
+ * Format a Phase 2 200 OK JSON response with byte-identical echoed routing fields
+ * and either a scalar `output` (regression/binary/poisson) or K-element array (multiclass).
+ * Returns written byte length, or 0 on buffer overflow.
+ */
+size_t gbdt_format_response_json(char *dst,
+                                 size_t cap,
+                                 const char *req_id,
+                                 size_t req_id_len,
+                                 const char *family,
+                                 size_t family_len,
+                                 const char *version,
+                                 size_t version_len,
+                                 const gbdt_model_t *m,
+                                 const double *preds);
+
 #endif /* INFER_GBDT_H */
