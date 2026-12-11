@@ -5,6 +5,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__SSE4_2__)
+#include <nmmintrin.h>
+#endif
 
 #define GBDT_MAX_CLASSES 256u
 #define GBDT_QS_BLOCK_TREES 64u
@@ -92,22 +95,6 @@ typedef struct gbdt_tree {
     uint32_t class_idx;
 } gbdt_tree_t;
 
-/* QuickScorer threshold entry (24 bytes): sorted ascending by threshold per feature. */
-typedef struct gbdt_qs_entry {
-    double threshold;       /* split threshold */
-    uint64_t mask;          /* bitmask clearing leaves in the left subtree */
-    uint16_t local_tree;    /* 0..GBDT_QS_BLOCK_TREES-1 within block */
-    uint16_t pad0;
-    uint32_t pad1;
-} gbdt_qs_entry_t;
-
-typedef struct gbdt_qs_miss_entry {
-    uint64_t mask;          /* bitmask clearing left subtree when feature is missing & !default_left */
-    uint16_t local_tree;
-    uint16_t pad0;
-    uint32_t pad1;
-} gbdt_qs_miss_entry_t;
-
 typedef struct gbdt_qs_feat_slice {
     uint32_t feature_idx;
     uint32_t entry_start;
@@ -116,14 +103,23 @@ typedef struct gbdt_qs_feat_slice {
     uint32_t miss_count;
 } gbdt_qs_feat_slice_t;
 
-/* BlockWise QuickScorer block: up to 64 trees (<=64 leaves each), L1/L2 cache-resident. */
+/*
+ * BlockWise QuickScorer block (SoA, <=32 leaves per tree, up to 64 trees/block):
+ * - XGBoost:  4B f32 threshold + 4B u32 mask + 1B u8 local_tree = 9B/entry
+ * - LightGBM: 8B f64 threshold + 4B u32 mask + 1B u8 local_tree = 13B/entry
+ * Threshold arrays are padded with +INFINITY sentinels (8 f32 / 4 f64) for safe AVX2 loads.
+ */
 typedef struct gbdt_qs_block {
     uint32_t num_trees;
     uint32_t num_feat_slices;
     const gbdt_qs_feat_slice_t *feat_slices;
-    const gbdt_qs_entry_t *entries;
-    const gbdt_qs_miss_entry_t *miss_entries;
-    const double *leaf_values;      /* flat [num_trees * 64] leaf value table */
+    const float *thresholds_f32;    /* XGBoost: [e_cnt + 8] */
+    const double *thresholds_f64;   /* LightGBM: [e_cnt + 4] */
+    const uint32_t *masks;          /* [e_cnt] bitmask clearing left subtree leaves */
+    const uint8_t *local_trees;     /* [e_cnt] 0..GBDT_QS_BLOCK_TREES-1 */
+    const uint32_t *miss_masks;     /* [m_cnt] */
+    const uint8_t *miss_trees;      /* [m_cnt] */
+    const double *leaf_values;      /* flat [num_trees * GBDT_QS_MAX_LEAVES] */
     const uint32_t *tree_classes;   /* [num_trees] class index per tree */
 } gbdt_qs_block_t;
 
@@ -227,7 +223,37 @@ static inline bool gbdt_feat_bloom_may_contain(const gbdt_model_t *m,
     return (m->feat_bloom[w] & bmask) == bmask;
 }
 
-/* Feature lookup helper (O(1) open-addressed FNV-1a). Returns UINT32_MAX if unused. */
+/* Hardware CRC32 string hash (SSE4.2) with FNV-1a fallback. */
+static inline uint64_t gbdt_hash_str(const char *data, size_t len)
+{
+#if defined(__SSE4_2__)
+    uint64_t h1 = UINT64_C(0x9E3779B97F4A7C15) ^ (uint64_t)len;
+    uint64_t h2 = UINT64_C(0xBF58476D1CE4E5B9);
+    size_t i = 0u;
+    while (i + 8u <= len) {
+        uint64_t w;
+        (void)memcpy(&w, data + i, 8u);
+        h1 = _mm_crc32_u64(h1, w);
+        h2 = _mm_crc32_u64(h2, w ^ UINT64_C(0x5555555555555555));
+        i += 8u;
+    }
+    while (i < len) {
+        unsigned char b = (unsigned char)data[i++];
+        h1 = _mm_crc32_u8((uint32_t)h1, b);
+        h2 = _mm_crc32_u8((uint32_t)h2, (unsigned char)(b ^ 0x5Au));
+    }
+    return (h1 & UINT64_C(0xFFFFFFFF)) | (h2 << 32u);
+#else
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)(unsigned char)data[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+#endif
+}
+
+/* Feature lookup helper (O(1) open-addressed hash). Returns UINT32_MAX if unused. */
 uint32_t gbdt_lookup_feature(const gbdt_model_t *m, const char *name, size_t len);
 
 /* Categorical label lookup helper. Returns -1 (missing) if label not in model schema. */
@@ -256,6 +282,21 @@ int gbdt_model_load(gbdt_model_t *out, const char *model_path, gbdt_library_t li
  * Writes `m->num_classes` output values (post objective transform) into `out_preds`.
  */
 void gbdt_predict(const gbdt_model_t *m, const double *features, double *out_preds);
+
+/*
+ * Adaptive lock-free intra-request tree-sharding pool (R3 compliant).
+ * Automatically shards heavy models (>= 1024 numeric trees) across up to
+ * (1 + num_helpers) threads when idle, and bypasses with 0 overhead under
+ * high concurrency or for small/medium models.
+ */
+typedef struct gbdt_shard_pool gbdt_shard_pool_t;
+
+gbdt_shard_pool_t *gbdt_shard_pool_create(uint32_t num_helpers);
+void gbdt_shard_pool_destroy(gbdt_shard_pool_t *pool);
+void gbdt_predict_sharded(const gbdt_model_t *m,
+                          const double *features,
+                          double *out_preds,
+                          gbdt_shard_pool_t *pool);
 
 typedef enum gbdt_json_rc {
     GBDT_JSON_OK = 0,

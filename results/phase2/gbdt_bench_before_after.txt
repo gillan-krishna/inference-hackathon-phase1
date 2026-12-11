@@ -30,3 +30,16 @@ lgb-med-500t-d6-qs            trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  0
 lgb-heavy-3000t-d6-qs         trees=3000 depth=6  qs_blk= 0 fb=   0  compile=  4.91 ms  lat= 132.51 us  1c_rps=     7546  (sink=98.423)
 lgb-deep-500t-d8-fb           trees= 500 depth=8  qs_blk= 0 fb=   0  compile=  4.86 ms  lat=  11.80 us  1c_rps=    84770  (sink=2197.425)
 lgb-zero-500t-d6-fb           trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  2.16 ms  lat=   7.14 us  1c_rps=   139984  (sink=2504.061)
+json-2000f-90pct-unused       bytes=50555 feats= 200/2000  extract= 60.54 us  fmt32c= 1.50 us
+
+== Iter 3 (Sprint 2: 9B/13B SoA AVX2 QuickScorer + AVX2/CRC32/Clinger JSON + 4-Thread Adaptive Tree Sharding) ==
+xgb-small-100t-d5-qs          trees= 100 depth=5  qs_blk= 2 fb=   0  compile=  0.86 ms  lat=   1.86 us  1c_rps=   536589  (sink=9163.252)
+xgb-med-500t-d6-qs            trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  0.63 ms  lat=   7.64 us  1c_rps=   130949  (sink=2190.091)
+xgb-heavy-3000t-d6-qs         trees=3000 depth=6  qs_blk= 0 fb=   0  compile=  9.70 ms  lat=  93.44 us  1c_rps=    10702  (sink=214.321)
+xgb-heavy-3000t-d6-4t         trees=3000 depth=6  qs_blk= 0 fb=   0  compile=  9.83 ms  lat=  14.92 us  1c_rps=    67039  (sink=349.422)
+lgb-med-500t-d6-qs            trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  0.58 ms  lat=   8.26 us  1c_rps=   121058  (sink=1905.467)
+lgb-heavy-3000t-d6-qs         trees=3000 depth=6  qs_blk= 0 fb=   0  compile=  9.74 ms  lat= 117.76 us  1c_rps=     8492  (sink=162.154)
+lgb-heavy-3000t-d6-4t         trees=3000 depth=6  qs_blk= 0 fb=   0  compile=  9.33 ms  lat=  12.62 us  1c_rps=    79258  (sink=141.621)
+lgb-deep-500t-d8-fb           trees= 500 depth=8  qs_blk= 0 fb=   0  compile=  4.25 ms  lat=  10.53 us  1c_rps=    94949  (sink=2835.405)
+lgb-zero-500t-d6-fb           trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  1.59 ms  lat=   6.80 us  1c_rps=   147058  (sink=1941.772)
+json-2000f-90pct-unused       bytes=50568 feats= 200/2000  extract= 38.27 us  fmt32c= 1.39 us  (sink=1436203.50, r=6980000)

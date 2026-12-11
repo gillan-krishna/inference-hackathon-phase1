@@ -459,6 +459,117 @@ static int test_parallel_model_set_load(void)
     return 0;
 }
 
+static int test_sharded_and_nested_json(void)
+{
+    gbdt_shard_pool_t *pool = gbdt_shard_pool_create(3u);
+    if (pool == NULL) {
+        (void)fprintf(stderr, "FAIL: gbdt_shard_pool_create returned NULL\n");
+        return -1;
+    }
+
+    const uint32_t n_trees = 1200u;
+    const uint32_t n_feats = 64u;
+    const uint32_t n_classes = 5u;
+
+    for (int lib_i = 0; lib_i < 2; lib_i++) {
+        gbdt_library_t lib = (lib_i == 0) ? GBDT_LIB_XGBOOST : GBDT_LIB_LIGHTGBM;
+        gbdt_model_t m;
+        (void)memset(&m, 0, sizeof(m));
+        m.library = lib;
+        m.objective = GBDT_OBJ_MULTICLASS;
+        m.num_classes = n_classes;
+        m.num_features = n_feats;
+        m.use_f32_cmp = (lib == GBDT_LIB_XGBOOST);
+        double bm[5] = { 0.1, -0.2, 0.3, -0.1, 0.05 };
+        m.base_margins = bm;
+
+        gbdt_tree_t *trees = (gbdt_tree_t *)alloc_aligned((size_t)n_trees * sizeof(gbdt_tree_t), 64u);
+        for (uint32_t t = 0u; t < n_trees; t++) {
+            uint32_t n_nodes = 127u; /* depth 6 -> 64 leaves (>32 -> xgb_trees/num_trees) */
+            gbdt_node_t *nodes = (gbdt_node_t *)alloc_aligned((size_t)n_nodes * sizeof(gbdt_node_t), 64u);
+            for (uint32_t i = 0u; i < n_nodes; i++) {
+                (void)memset(&nodes[i], 0, sizeof(nodes[i]));
+                if (i < 63u) {
+                    nodes[i].left_child = (2u * i) + 1u;
+                    nodes[i].right_child = (2u * i) + 2u;
+                    nodes[i].feature_idx = (uint32_t)(xorshift64() % n_feats);
+                    nodes[i].threshold = (lib == GBDT_LIB_XGBOOST)
+                                             ? (double)(float)rand_uniform(-2.0, 2.0)
+                                             : rand_uniform(-2.0, 2.0);
+                    nodes[i].flags = ((xorshift64() & 1u) != 0u) ? GBDT_NODE_DEFAULT_LEFT : 0u;
+                    nodes[i].missing_type = (lib == GBDT_LIB_XGBOOST)
+                                                ? (uint8_t)GBDT_MISS_NAN
+                                                : (uint8_t)GBDT_MISS_NONE;
+                } else {
+                    nodes[i].flags = GBDT_NODE_LEAF;
+                    nodes[i].threshold = (lib == GBDT_LIB_XGBOOST)
+                                             ? (double)(float)rand_uniform(-0.1, 0.1)
+                                             : rand_uniform(-0.1, 0.1);
+                }
+            }
+            trees[t].nodes = nodes;
+            trees[t].num_nodes = n_nodes;
+            trees[t].class_idx = t % n_classes;
+        }
+
+        if (gbdt_compile_trees(&m, trees, n_trees) != 0) {
+            (void)fprintf(stderr, "FAIL: compile sharded model lib=%d\n", lib_i);
+            gbdt_shard_pool_destroy(pool);
+            return -1;
+        }
+
+        double max_diff = 0.0;
+        double feats[64];
+        for (uint32_t s = 0u; s < 32u; s++) {
+            for (uint32_t f = 0u; f < n_feats; f++) {
+                feats[f] = ((xorshift64() % 10u) == 0u) ? (double)NAN : rand_uniform(-3.0, 3.0);
+            }
+            double p_ref[5] = {0};
+            double p_shd[5] = {0};
+            gbdt_predict(&m, feats, p_ref);
+            gbdt_predict_sharded(&m, feats, p_shd, pool);
+            for (uint32_t c = 0u; c < n_classes; c++) {
+                double d = fabs(p_ref[c] - p_shd[c]);
+                if (d > max_diff) { max_diff = d; }
+            }
+        }
+        if (max_diff > 1e-12) {
+            (void)fprintf(stderr, "FAIL: sharded parity lib=%d max_diff=%.3e\n", lib_i, max_diff);
+            gbdt_shard_pool_destroy(pool);
+            return -1;
+        }
+    }
+    gbdt_shard_pool_destroy(pool);
+
+    /* Strict RFC 8259 nested JSON validation. */
+    gbdt_model_t jm;
+    (void)memset(&jm, 0, sizeof(jm));
+    jm.num_features = 1u;
+    double out_f[1] = {0.0};
+
+    const char *valid_nested = "{\"x\":{\"a\":[1,true,false,null,\"ok\"]}}";
+    if (gbdt_extract_json_features(&jm, valid_nested, strlen(valid_nested), out_f, 1u) !=
+        GBDT_JSON_ERR_FEATURE_VALUE) {
+        (void)fprintf(stderr, "FAIL: valid nested JSON should return FEATURE_VALUE\n");
+        return -1;
+    }
+    const char *bad_nested1 = "{\"x\":{\"a\":tru}}";
+    if (gbdt_extract_json_features(&jm, bad_nested1, strlen(bad_nested1), out_f, 1u) !=
+        GBDT_JSON_ERR_MALFORMED) {
+        (void)fprintf(stderr, "FAIL: malformed nested token should return MALFORMED\n");
+        return -1;
+    }
+    const char *bad_nested2 = "{\"x\":[1,]}";
+    if (gbdt_extract_json_features(&jm, bad_nested2, strlen(bad_nested2), out_f, 1u) !=
+        GBDT_JSON_ERR_MALFORMED) {
+        (void)fprintf(stderr, "FAIL: malformed nested trailing comma should return MALFORMED\n");
+        return -1;
+    }
+
+    (void)printf("PASS sharded 1200-tree parity (XGB+LGB, <1e-12) + RFC 8259 nested JSON\n");
+    return 0;
+}
+
 int main(void)
 {
     alloc_init();
@@ -474,6 +585,7 @@ int main(void)
     rc |= test_lightgbm_file_load();
     rc |= test_xgboost_file_load();
     rc |= test_parallel_model_set_load();
+    rc |= test_sharded_and_nested_json();
     alloc_shutdown();
     return (rc == 0) ? 0 : 1;
 }

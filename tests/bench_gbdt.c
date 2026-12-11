@@ -73,7 +73,8 @@ static void bench_workload(const char *label,
                            uint32_t depth,
                            uint32_t nfeat,
                            bool force_fb,
-                           uint32_t iters)
+                           uint32_t iters,
+                           gbdt_shard_pool_t *pool)
 {
     bool use_f32 = (lib == GBDT_LIB_XGBOOST);
     gbdt_tree_t *trees = (gbdt_tree_t *)alloc_aligned((size_t)ntrees * sizeof(gbdt_tree_t), 64u);
@@ -110,14 +111,22 @@ static void bench_workload(const char *label,
     /* Warmup */
     for (uint32_t i = 0u; i < 200u; i++) {
         feats[i % nfeat] = rand_u(-10.0, 10.0);
-        gbdt_predict(&m, feats, out);
+        if (pool != NULL) {
+            gbdt_predict_sharded(&m, feats, out, pool);
+        } else {
+            gbdt_predict(&m, feats, out);
+        }
     }
 
     double sink = 0.0;
     uint64_t t0 = now_ns();
     for (uint32_t i = 0u; i < iters; i++) {
         feats[i % nfeat] = rand_u(-10.0, 10.0);
-        gbdt_predict(&m, feats, out);
+        if (pool != NULL) {
+            gbdt_predict_sharded(&m, feats, out, pool);
+        } else {
+            gbdt_predict(&m, feats, out);
+        }
         sink += out[0];
     }
     uint64_t t1 = now_ns();
@@ -130,16 +139,104 @@ static void bench_workload(const char *label,
                  compile_ms, avg_us, rps_1c, sink);
 }
 
+static void bench_json_2000(void)
+{
+    /* Build a synthetic 200-feature model + 2000-feature (~28 KB) JSON payload (90% unused). */
+    const uint32_t n_used = 200u;
+    const uint32_t n_total = 2000u;
+    char *json_buf = (char *)alloc_aligned(65536u, 64u);
+    char *names_buf = (char *)alloc_aligned((size_t)n_used * 32u, 64u);
+    gbdt_str_slot_t *slots = (gbdt_str_slot_t *)alloc_aligned(512u * sizeof(gbdt_str_slot_t), 64u);
+    uint8_t *is_cat = (uint8_t *)alloc_aligned(n_used, 64u);
+    (void)memset(slots, 0, 512u * sizeof(gbdt_str_slot_t));
+    (void)memset(is_cat, 0, n_used);
+
+    gbdt_model_t m;
+    (void)memset(&m, 0, sizeof(m));
+    m.num_features = n_used;
+    m.feat_ht = slots;
+    m.feat_ht_mask = 511u;
+    m.feat_is_cat = is_cat;
+    m.objective = GBDT_OBJ_MULTICLASS;
+    m.num_classes = 32u;
+
+    for (uint32_t i = 0u; i < n_used; i++) {
+        char *nm = names_buf + ((size_t)i * 32u);
+        int nlen = snprintf(nm, 32u, "feat_num_%04u", i * 10u);
+        uint64_t h = gbdt_hash_str(nm, (size_t)nlen);
+        uint32_t idx = (uint32_t)h & 511u;
+        while (slots[idx].used != 0u) { idx = (idx + 1u) & 511u; }
+        slots[idx].key = nm;
+        slots[idx].hash = h;
+        slots[idx].key_len = (uint32_t)nlen;
+        slots[idx].value = i;
+        slots[idx].used = 1u;
+
+        uint32_t fp = gbdt_feature_fp(nm, (size_t)nlen);
+        uint32_t w = (fp >> 26u) & 63u;
+        m.feat_bloom[w] |= (UINT64_C(1) << ((fp >> 20u) & 63u)) |
+                           (UINT64_C(1) << ((fp >> 14u) & 63u)) |
+                           (UINT64_C(1) << ((fp >> 8u)  & 63u));
+    }
+
+    size_t pos = 0u;
+    json_buf[pos++] = '{';
+    for (uint32_t i = 0u; i < n_total; i++) {
+        if (i > 0u) { json_buf[pos++] = ','; }
+        int n = snprintf(json_buf + pos, 65536u - pos, "\"feat_num_%04u\":%.4f", i, rand_u(-500.0, 500.0));
+        pos += (size_t)n;
+    }
+    json_buf[pos++] = '}';
+    json_buf[pos] = '\0';
+
+    double out_f[256];
+    for (uint32_t i = 0u; i < 200u; i++) {
+        (void)gbdt_extract_json_features(&m, json_buf, pos, out_f, 256u);
+    }
+
+    const uint32_t iters = 5000u;
+    double sink = 0.0;
+    uint64_t t0 = now_ns();
+    for (uint32_t i = 0u; i < iters; i++) {
+        if (gbdt_extract_json_features(&m, json_buf, pos, out_f, 256u) != GBDT_JSON_OK) {
+            (void)fprintf(stderr, "json bench extract failed\n");
+            exit(1);
+        }
+        sink += out_f[0];
+    }
+    uint64_t t1 = now_ns();
+    double avg_us = (double)(t1 - t0) / ((double)iters * 1000.0);
+
+    double preds[32];
+    for (uint32_t c = 0u; c < 32u; c++) { preds[c] = 0.03125 + (double)c * 0.0001; }
+    char rbuf[2048];
+    uint64_t f0 = now_ns();
+    size_t rlen_acc = 0u;
+    for (uint32_t i = 0u; i < 20000u; i++) {
+        rlen_acc += gbdt_format_response_json(rbuf, sizeof(rbuf), "req-0001", 8u, "fraud", 5u, "v3", 2u, &m, preds);
+    }
+    uint64_t f1 = now_ns();
+    double fmt_us = (double)(f1 - f0) / (20000.0 * 1000.0);
+
+    (void)printf("%-28s  bytes=%5zu feats=%4u/%4u  extract=%6.2f us  fmt32c=%5.2f us  (sink=%.2f, r=%zu)\n",
+                 "json-2000f-90pct-unused", pos, n_used, n_total, avg_us, fmt_us, sink, rlen_acc);
+}
+
 int main(void)
 {
     alloc_init();
-    bench_workload("xgb-small-100t-d5-qs",   GBDT_LIB_XGBOOST,  GBDT_OBJ_BINARY,     1u,  100u, 5u,  64u, false, 20000u);
-    bench_workload("xgb-med-500t-d6-qs",     GBDT_LIB_XGBOOST,  GBDT_OBJ_BINARY,     1u,  500u, 6u, 128u, false,  5000u);
-    bench_workload("xgb-heavy-3000t-d6-qs",  GBDT_LIB_XGBOOST,  GBDT_OBJ_MULTICLASS, 5u, 3000u, 6u, 256u, false,  1000u);
-    bench_workload("lgb-med-500t-d6-qs",     GBDT_LIB_LIGHTGBM, GBDT_OBJ_BINARY,     1u,  500u, 6u, 128u, false,  5000u);
-    bench_workload("lgb-heavy-3000t-d6-qs",  GBDT_LIB_LIGHTGBM, GBDT_OBJ_MULTICLASS, 5u, 3000u, 6u, 256u, false,  1000u);
-    bench_workload("lgb-deep-500t-d8-fb",    GBDT_LIB_LIGHTGBM, GBDT_OBJ_BINARY,     1u,  500u, 8u, 128u, false,  5000u);
-    bench_workload("lgb-zero-500t-d6-fb",    GBDT_LIB_LIGHTGBM, GBDT_OBJ_BINARY,     1u,  500u, 6u, 128u, true,   5000u);
+    gbdt_shard_pool_t *pool = gbdt_shard_pool_create(3u);
+    bench_workload("xgb-small-100t-d5-qs",   GBDT_LIB_XGBOOST,  GBDT_OBJ_BINARY,     1u,  100u, 5u,  64u, false, 20000u, NULL);
+    bench_workload("xgb-med-500t-d6-qs",     GBDT_LIB_XGBOOST,  GBDT_OBJ_BINARY,     1u,  500u, 6u, 128u, false,  5000u, NULL);
+    bench_workload("xgb-heavy-3000t-d6-qs",  GBDT_LIB_XGBOOST,  GBDT_OBJ_MULTICLASS, 5u, 3000u, 6u, 256u, false,  1000u, NULL);
+    bench_workload("xgb-heavy-3000t-d6-4t",  GBDT_LIB_XGBOOST,  GBDT_OBJ_MULTICLASS, 5u, 3000u, 6u, 256u, false,  1000u, pool);
+    bench_workload("lgb-med-500t-d6-qs",     GBDT_LIB_LIGHTGBM, GBDT_OBJ_BINARY,     1u,  500u, 6u, 128u, false,  5000u, NULL);
+    bench_workload("lgb-heavy-3000t-d6-qs",  GBDT_LIB_LIGHTGBM, GBDT_OBJ_MULTICLASS, 5u, 3000u, 6u, 256u, false,  1000u, NULL);
+    bench_workload("lgb-heavy-3000t-d6-4t",  GBDT_LIB_LIGHTGBM, GBDT_OBJ_MULTICLASS, 5u, 3000u, 6u, 256u, false,  1000u, pool);
+    bench_workload("lgb-deep-500t-d8-fb",    GBDT_LIB_LIGHTGBM, GBDT_OBJ_BINARY,     1u,  500u, 8u, 128u, false,  5000u, NULL);
+    bench_workload("lgb-zero-500t-d6-fb",    GBDT_LIB_LIGHTGBM, GBDT_OBJ_BINARY,     1u,  500u, 6u, 128u, true,   5000u, NULL);
+    bench_json_2000();
+    gbdt_shard_pool_destroy(pool);
     alloc_shutdown();
     return 0;
 }

@@ -25,27 +25,22 @@
 
 typedef struct qs_raw_entry {
     uint32_t feature_idx;
-    uint16_t local_tree;
-    uint16_t pad0;
+    uint32_t mask;
     double threshold;
-    uint64_t mask;
+    uint8_t local_tree;
+    uint8_t pad[7];
 } qs_raw_entry_t;
 
 typedef struct qs_raw_miss {
     uint32_t feature_idx;
-    uint16_t local_tree;
-    uint16_t pad0;
-    uint64_t mask;
+    uint32_t mask;
+    uint8_t local_tree;
+    uint8_t pad[7];
 } qs_raw_miss_t;
 
 static inline uint64_t parse_fnv1a(const char *data, size_t len)
 {
-    uint64_t h = UINT64_C(14695981039346656037);
-    for (size_t i = 0u; i < len; i++) {
-        h ^= (uint64_t)(unsigned char)data[i];
-        h *= UINT64_C(1099511628211);
-    }
-    return h;
+    return gbdt_hash_str(data, len);
 }
 
 static uint32_t next_pow2_u32(uint32_t v)
@@ -130,20 +125,20 @@ static bool tree_is_qs_eligible(const gbdt_tree_t *tree, bool use_f32_cmp, uint3
     return true;
 }
 
-static uint64_t qs_range_clear_mask(uint32_t lo, uint32_t count)
+static uint32_t qs_range_clear_mask(uint32_t lo, uint32_t count)
 {
     if (count == 0u) {
-        return UINT64_MAX;
+        return UINT32_MAX;
     }
-    if (count >= 64u) {
+    if (count >= 32u) {
         return 0u;
     }
-    uint64_t bits = ((UINT64_C(1) << count) - UINT64_C(1)) << lo;
+    uint32_t bits = ((UINT32_C(1) << count) - UINT32_C(1)) << lo;
     return ~bits;
 }
 
 static int emit_qs_tree(const gbdt_tree_t *tree,
-                        uint16_t local_tree,
+                        uint8_t local_tree,
                         bool use_f32_cmp,
                         double *leaf_dst,
                         qs_raw_entry_t *entries_out,
@@ -191,16 +186,16 @@ static int emit_qs_tree(const gbdt_tree_t *tree,
         } else {
             uint32_t left_lo = stk_left_lo[top];
             uint32_t left_cnt = next_leaf - left_lo;
-            uint64_t mask = qs_range_clear_mask(left_lo, left_cnt);
+            uint32_t mask = qs_range_clear_mask(left_lo, left_cnt);
 
             if (*entry_pos >= entry_cap) {
                 return -1;
             }
             entries_out[*entry_pos].feature_idx = nd->feature_idx;
-            entries_out[*entry_pos].local_tree = local_tree;
-            entries_out[*entry_pos].pad0 = 0u;
-            entries_out[*entry_pos].threshold = use_f32_cmp ? (double)(float)nd->threshold : nd->threshold;
             entries_out[*entry_pos].mask = mask;
+            entries_out[*entry_pos].threshold = use_f32_cmp ? (double)(float)nd->threshold : nd->threshold;
+            entries_out[*entry_pos].local_tree = local_tree;
+            (void)memset(entries_out[*entry_pos].pad, 0, sizeof(entries_out[*entry_pos].pad));
             (*entry_pos)++;
 
             bool miss_goes_right = false;
@@ -215,9 +210,9 @@ static int emit_qs_tree(const gbdt_tree_t *tree,
                     return -1;
                 }
                 miss_out[*miss_pos].feature_idx = nd->feature_idx;
-                miss_out[*miss_pos].local_tree = local_tree;
-                miss_out[*miss_pos].pad0 = 0u;
                 miss_out[*miss_pos].mask = mask;
+                miss_out[*miss_pos].local_tree = local_tree;
+                (void)memset(miss_out[*miss_pos].pad, 0, sizeof(miss_out[*miss_pos].pad));
                 (*miss_pos)++;
             }
 
@@ -588,7 +583,7 @@ int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_t
         for (uint32_t lt = 0u; lt < t_cnt; lt++) {
             const gbdt_tree_t *tr = &trees[qs_indices[t_start + lt]];
             tree_cls[lt] = tr->class_idx;
-            if (emit_qs_tree(tr, (uint16_t)lt, m->use_f32_cmp,
+            if (emit_qs_tree(tr, (uint8_t)lt, m->use_f32_cmp,
                              leaf_vals + ((size_t)lt * (size_t)GBDT_QS_MAX_LEAVES),
                              raw_entries, &e_cnt, max_blk_entries,
                              raw_miss, &m_cnt, max_blk_entries) != 0) {
@@ -610,33 +605,66 @@ int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_t
             }
         }
 
-        gbdt_qs_entry_t *out_entries = (e_cnt > 0u)
-            ? (gbdt_qs_entry_t *)alloc_aligned((size_t)e_cnt * sizeof(gbdt_qs_entry_t), 64u)
+        float *out_thr32 = NULL;
+        double *out_thr64 = NULL;
+        uint32_t *out_masks = NULL;
+        uint8_t *out_ltrees = NULL;
+        if (e_cnt > 0u) {
+            if (m->use_f32_cmp) {
+                out_thr32 = (float *)alloc_aligned(((size_t)e_cnt + 8u) * sizeof(float), 64u);
+                if (out_thr32 == NULL) {
+                    return -1;
+                }
+            } else {
+                out_thr64 = (double *)alloc_aligned(((size_t)e_cnt + 4u) * sizeof(double), 64u);
+                if (out_thr64 == NULL) {
+                    return -1;
+                }
+            }
+            out_masks = (uint32_t *)alloc_aligned((size_t)e_cnt * sizeof(uint32_t), 64u);
+            out_ltrees = (uint8_t *)alloc_aligned((size_t)e_cnt * sizeof(uint8_t), 64u);
+            if (out_masks == NULL || out_ltrees == NULL) {
+                return -1;
+            }
+        }
+        uint32_t *out_miss_masks = (m_cnt > 0u)
+            ? (uint32_t *)alloc_aligned((size_t)m_cnt * sizeof(uint32_t), 64u)
             : NULL;
-        gbdt_qs_miss_entry_t *out_miss = (m_cnt > 0u)
-            ? (gbdt_qs_miss_entry_t *)alloc_aligned((size_t)m_cnt * sizeof(gbdt_qs_miss_entry_t), 64u)
+        uint8_t *out_miss_trees = (m_cnt > 0u)
+            ? (uint8_t *)alloc_aligned((size_t)m_cnt * sizeof(uint8_t), 64u)
             : NULL;
         gbdt_qs_feat_slice_t *out_slices = (unique_feats > 0u)
             ? (gbdt_qs_feat_slice_t *)alloc_aligned((size_t)unique_feats * sizeof(gbdt_qs_feat_slice_t), 64u)
             : NULL;
-        if ((e_cnt > 0u && out_entries == NULL) ||
-            (m_cnt > 0u && out_miss == NULL) ||
+        if ((m_cnt > 0u && (out_miss_masks == NULL || out_miss_trees == NULL)) ||
             (unique_feats > 0u && out_slices == NULL)) {
             return -1;
         }
 
-        for (uint32_t i = 0u; i < e_cnt; i++) {
-            out_entries[i].threshold = raw_entries[i].threshold;
-            out_entries[i].mask = raw_entries[i].mask;
-            out_entries[i].local_tree = raw_entries[i].local_tree;
-            out_entries[i].pad0 = 0u;
-            out_entries[i].pad1 = 0u;
+        if (e_cnt > 0u) {
+            if (m->use_f32_cmp) {
+                for (uint32_t i = 0u; i < e_cnt; i++) {
+                    out_thr32[i] = (float)raw_entries[i].threshold;
+                    out_masks[i] = raw_entries[i].mask;
+                    out_ltrees[i] = raw_entries[i].local_tree;
+                }
+                for (uint32_t p = 0u; p < 8u; p++) {
+                    out_thr32[e_cnt + p] = INFINITY;
+                }
+            } else {
+                for (uint32_t i = 0u; i < e_cnt; i++) {
+                    out_thr64[i] = raw_entries[i].threshold;
+                    out_masks[i] = raw_entries[i].mask;
+                    out_ltrees[i] = raw_entries[i].local_tree;
+                }
+                for (uint32_t p = 0u; p < 4u; p++) {
+                    out_thr64[e_cnt + p] = (double)INFINITY;
+                }
+            }
         }
         for (uint32_t i = 0u; i < m_cnt; i++) {
-            out_miss[i].mask = raw_miss[i].mask;
-            out_miss[i].local_tree = raw_miss[i].local_tree;
-            out_miss[i].pad0 = 0u;
-            out_miss[i].pad1 = 0u;
+            out_miss_masks[i] = raw_miss[i].mask;
+            out_miss_trees[i] = raw_miss[i].local_tree;
         }
 
         uint32_t si = 0u;
@@ -666,8 +694,12 @@ int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_t
         blocks[b].num_trees = t_cnt;
         blocks[b].num_feat_slices = si;
         blocks[b].feat_slices = out_slices;
-        blocks[b].entries = out_entries;
-        blocks[b].miss_entries = out_miss;
+        blocks[b].thresholds_f32 = out_thr32;
+        blocks[b].thresholds_f64 = out_thr64;
+        blocks[b].masks = out_masks;
+        blocks[b].local_trees = out_ltrees;
+        blocks[b].miss_masks = out_miss_masks;
+        blocks[b].miss_trees = out_miss_trees;
         blocks[b].leaf_values = leaf_vals;
         blocks[b].tree_classes = tree_cls;
     }

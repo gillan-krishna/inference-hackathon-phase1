@@ -12,12 +12,12 @@ wsl bash tests/hillclimb/run_hillclimb.sh full-gate
 # Phase 1 scaled-physics cold entity-store I/O benchmark (1M entities ~1.63 GiB in 1 GiB cgroup)
 wsl bash tests/hillclimb/run_hillclimb.sh cold-io
 
-# Phase 2 static analysis, 11-suite exact parity tests (<1e-11), and GBDT microbenchmark
+# Phase 2 static analysis, 12-suite exact parity tests (<1e-11), and GBDT + JSON microbenchmark
 wsl bash -c "make analyze && \
   gcc -O3 -march=x86-64-v3 -DNDEBUG -std=c17 -Wall -Wextra -Werror -Iinclude \
-      src/alloc.c src/gbdt_eval.c src/gbdt_parse.c src/gbdt_json.c tests/test_gbdt.c -pthread -lm -o /tmp/test_gbdt && /tmp/test_gbdt && \
+      src/alloc.c src/protocol.c src/gbdt_eval.c src/gbdt_parse.c src/gbdt_json.c tests/test_gbdt.c -pthread -lm -o /tmp/test_gbdt && /tmp/test_gbdt && \
   gcc -O3 -march=x86-64-v3 -DNDEBUG -std=c17 -Wall -Wextra -Werror -Iinclude \
-      src/alloc.c src/gbdt_eval.c src/gbdt_parse.c tests/bench_gbdt.c -pthread -lm -o /tmp/bench_gbdt && /tmp/bench_gbdt"
+      src/alloc.c src/protocol.c src/gbdt_eval.c src/gbdt_parse.c src/gbdt_json.c tests/bench_gbdt.c -pthread -lm -o /tmp/bench_gbdt && /tmp/bench_gbdt"
 ```
 
 ## Runs — Phase 1 HTTP/3 Front-End (256 Closed-Loop Conns + 64 Slow + 20/s Legacy)
@@ -31,17 +31,18 @@ wsl bash -c "make analyze && \
 | S12 Zero-syscall slabs + AVX2 cold-store (`full-gate`) | `5fa79f8` | **`35,706`** / `33,406` / `34,354` | **`6.98`** / `7.87` / `7.36` | `10.50` / `12.03` / `12.29` | `126.96` (`216.5×` 1c) | [20261211T064543Z-22794-full-gate](results/hillclimb/runs/20261211T064543Z-22794-full-gate/report.json) |
 | S12 Hybrid local-FS + flat-combining (`cold-io`, 1M/1 GiB) | `5fa79f8` | **`7,901 / 13,303 / 11,541`** | **`14.72 / 8.83 / 10.62`** | **`32.77 / 22.53 / 19.20`** | **`41.47` (`+11.7%` best)** | [20261211T062907Z-791-cold-io](results/hillclimb/runs/20261211T062907Z-791-cold-io/report.json) |
 
-## Runs — Phase 2 GBDT Engine Microbenchmarks (1 Core, Exact `< 1e-11` Parity)
+## Runs — Phase 2 GBDT Engine & JSON Microbenchmarks (Exact `< 1e-11` Parity)
 
-| Workload | Baseline (`QS <= 64L`) | Iter 1 (16B 8-way) | **Iter 2 (8B XGB + Self-Loop + Hoist)** | Total Speedup | Compile | Raw Output |
-|---|---:|---:|---:|---:|---:|---|
-| `xgb-small-100t-d5` (binary) | `2.66 µs` (`376k`/c) | `2.41 µs` | **`2.61 µs` (`383k` RPS/c)** | `1.02×` | `0.74 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `xgb-med-500t-d6` (binary) | `27.21 µs` (`36.8k`/c) | `10.70 µs` | **`8.66 µs` (`115.5k` RPS/c)** | **`3.14×`** | `0.62 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `xgb-heavy-3000t-d6` (5-class) | `314.98 µs` (`3.2k`/c) | `141.36 µs` | **`97.80 µs` (`10.2k` RPS/c)** | **`3.22×`** | `4.80 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `lgb-med-500t-d6` (binary) | `26.99 µs` (`37.1k`/c) | `12.27 µs` | **`7.39 µs` (`135.4k` RPS/c)** | **`3.65×`** | `0.51 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `lgb-heavy-3000t-d6` (5-class) | `299.93 µs` (`3.3k`/c) | `154.70 µs` | **`132.51 µs` (`7.5k` RPS/c)** | **`2.26×`** | `4.91 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `lgb-deep-500t-d8` (binary) | `32.64 µs` (`30.6k`/c) | `17.99 µs` | **`11.80 µs` (`84.8k` RPS/c)** | **`2.77×`** | `4.86 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `lgb-zero-500t-d6` (binary) | `27.43 µs` (`36.5k`/c) | `16.48 µs` | **`7.14 µs` (`140.0k` RPS/c)** | **`3.84×`** | `2.16 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| Workload | Baseline (`QS <= 64L`) | Iter 2 (8B XGB + Hoist) | **Iter 3 (SoA AVX2 + Sharding + JSON)** | Total Speedup | Raw Output |
+|---|---:|---:|---:|---:|---|
+| `xgb-small-100t-d5` (binary, 1c) | `2.66 µs` (`376k`/c) | `2.61 µs` | **`1.86 µs` (`536.6k` RPS/c)** | **`1.43×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `xgb-med-500t-d6` (binary, 1c) | `27.21 µs` (`36.8k`/c) | `8.66 µs` | **`7.64 µs` (`130.9k` RPS/c)** | **`3.56×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `xgb-heavy-3000t-d6` (5-class, 1c / 4t) | `314.98 µs` (`3.2k`/c) | `97.80 µs` | **`93.44 µs` (1c) / `14.92 µs` (4t)** | **`3.37×` / `21.1×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-med-500t-d6` (binary, 1c) | `26.99 µs` (`37.1k`/c) | `7.39 µs` | **`8.26 µs` (`121.1k` RPS/c)** | **`3.27×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-heavy-3000t-d6` (5-class, 1c / 4t) | `299.93 µs` (`3.3k`/c) | `132.51 µs` | **`117.76 µs` (1c) / `12.62 µs` (4t)** | **`2.55×` / `23.8×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-deep-500t-d8` (binary, 1c) | `32.64 µs` (`30.6k`/c) | `11.80 µs` | **`10.53 µs` (`94.9k` RPS/c)** | **`3.10×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-zero-500t-d6` (binary, 1c) | `27.43 µs` (`36.5k`/c) | `7.14 µs` | **`6.80 µs` (`147.1k` RPS/c)** | **`4.03×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `json-2000f-90pct-unused` (50.6 KB) | `60.54 µs` (Iter 2) | `60.54 µs` | **`38.27 µs` (`1.32 GB/s`), `fmt32c 1.39 µs`** | **`1.58×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
 
 ## Practice Runs on the Benchmark Host
 *(To be populated from Day P2-0 `benchmark` issue results on `c7i.metal-24xl`.)*

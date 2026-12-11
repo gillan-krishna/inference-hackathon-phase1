@@ -13,7 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__SSE2__)
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 
@@ -26,27 +28,53 @@ static const double k_pow10_exact[23] = {
 static inline void skip_ws(const char **pp, const char *end)
 {
     const char *p = *pp;
-    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) {
-        p++;
+    if (__builtin_expect(p < end && (unsigned char)*p <= 0x20u, 0)) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) {
+            p++;
+        }
+        *pp = p;
     }
-    *pp = p;
 }
 
-static bool scan_str_fast(const char **pp,
-                          const char *end,
-                          const char **out_start,
-                          size_t *out_len,
-                          bool *out_has_esc)
+static inline bool scan_str_fast(const char **pp,
+                                 const char *end,
+                                 const char **out_start,
+                                 size_t *out_len,
+                                 bool *out_has_esc)
 {
     const char *p = *pp;
-    if (p >= end || *p != '"') {
+    if (__builtin_expect(p >= end || *p != '"', 0)) {
         return false;
     }
     p++;
     const char *start = p;
     bool has_esc = false;
 
-#if defined(__SSE2__)
+#if defined(__AVX2__)
+    const __m256i v_ctrl = _mm256_set1_epi8(0x20);
+    const __m256i v_quote = _mm256_set1_epi8('"');
+    const __m256i v_bs = _mm256_set1_epi8('\\');
+    while ((size_t)(end - p) >= 32u) {
+        __m256i chunk = _mm256_loadu_si256((const __m256i *)(const void *)p);
+        __m256i bad = _mm256_or_si256(
+            _mm256_cmpgt_epi8(v_ctrl, chunk),
+            _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v_quote),
+                            _mm256_cmpeq_epi8(chunk, v_bs)));
+        unsigned int mask = (unsigned int)_mm256_movemask_epi8(bad);
+        if (mask != 0u) {
+            p += (size_t)(unsigned int)__builtin_ctz(mask);
+            if (__builtin_expect(*p == '"', 1)) {
+                *out_start = start;
+                *out_len = (size_t)(p - start);
+                *out_has_esc = false;
+                *pp = p + 1;
+                return true;
+            }
+            break;
+        }
+        p += 32;
+    }
+#elif defined(__SSE2__)
     const __m128i v_ctrl = _mm_set1_epi8(0x20);
     const __m128i v_quote = _mm_set1_epi8('"');
     const __m128i v_bs = _mm_set1_epi8('\\');
@@ -60,7 +88,7 @@ static bool scan_str_fast(const char **pp,
         unsigned int mask = (unsigned int)_mm_movemask_epi8(bad);
         if (mask != 0u) {
             p += (size_t)(unsigned int)__builtin_ctz(mask);
-            if (*p == '"') {
+            if (__builtin_expect(*p == '"', 1)) {
                 *out_start = start;
                 *out_len = (size_t)(p - start);
                 *out_has_esc = false;
@@ -96,6 +124,15 @@ static bool scan_str_fast(const char **pp,
                 if ((size_t)(end - p) < 4u) {
                     return false;
                 }
+                for (size_t h = 0u; h < 4u; h++) {
+                    unsigned char hc = (unsigned char)p[h];
+                    bool ok = ((hc >= '0' && hc <= '9') ||
+                               (hc >= 'a' && hc <= 'f') ||
+                               (hc >= 'A' && hc <= 'F'));
+                    if (!ok) {
+                        return false;
+                    }
+                }
                 p += 4;
             } else if (esc != '"' && esc != '\\' && esc != '/' && esc != 'b' &&
                        esc != 'f' && esc != 'n' && esc != 'r' && esc != 't') {
@@ -120,9 +157,30 @@ static inline bool is_4_ascii_digits(uint32_t v)
 {
     return (((v + 0x46464646u) | (v - 0x30303030u)) & 0x80808080u) == 0u;
 }
+
+static inline uint32_t parse_8_digits_swar(uint64_t val)
+{
+    val = ((val & UINT64_C(0x0F0F0F0F0F0F0F0F)) * UINT64_C(2561)) >> 8u;
+    val = ((val & UINT64_C(0x00FF00FF00FF00FF)) * UINT64_C(6553601)) >> 16u;
+    return (uint32_t)(((val & UINT64_C(0x0000FFFF0000FFFF)) * UINT64_C(42949672960001)) >> 32u);
+}
+
+static inline uint32_t parse_4_digits_swar(uint32_t val)
+{
+    val = ((val & 0x0F0F0F0Fu) * 2561u) >> 8u;
+    return ((val & 0x00FF00FFu) * 6553601u) >> 16u;
+}
 #endif
 
-static bool skip_json_number_only(const char **pp, const char *end)
+static inline const char *skip_digits_fast(const char *p, const char *end)
+{
+    while (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
+        p++;
+    }
+    return p;
+}
+
+static inline bool skip_json_number_only(const char **pp, const char *end)
 {
     const char *p = *pp;
     if (p < end && *p == '-') {
@@ -137,27 +195,7 @@ static bool skip_json_number_only(const char **pp, const char *end)
             return false;
         }
     } else if ((unsigned int)((unsigned char)*p - (unsigned char)'1') <= 8u) {
-        p++;
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-        while ((size_t)(end - p) >= 8u) {
-            uint64_t w8 = 0u;
-            (void)memcpy(&w8, p, 8u);
-            if (!is_8_ascii_digits(w8)) {
-                break;
-            }
-            p += 8;
-        }
-        if ((size_t)(end - p) >= 4u) {
-            uint32_t w4 = 0u;
-            (void)memcpy(&w4, p, 4u);
-            if (is_4_ascii_digits(w4)) {
-                p += 4;
-            }
-        }
-#endif
-        while (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
-            p++;
-        }
+        p = skip_digits_fast(p + 1, end);
     } else {
         return false;
     }
@@ -166,28 +204,9 @@ static bool skip_json_number_only(const char **pp, const char *end)
         if (p >= end || (unsigned int)((unsigned char)*p - (unsigned char)'0') > 9u) {
             return false;
         }
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-        while ((size_t)(end - p) >= 8u) {
-            uint64_t w8 = 0u;
-            (void)memcpy(&w8, p, 8u);
-            if (!is_8_ascii_digits(w8)) {
-                break;
-            }
-            p += 8;
-        }
-        if ((size_t)(end - p) >= 4u) {
-            uint32_t w4 = 0u;
-            (void)memcpy(&w4, p, 4u);
-            if (is_4_ascii_digits(w4)) {
-                p += 4;
-            }
-        }
-#endif
-        while (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
-            p++;
-        }
+        p = skip_digits_fast(p + 1, end);
     }
-    if (p < end && (*p == 'e' || *p == 'E')) {
+    if (__builtin_expect(p < end && (*p == 'e' || *p == 'E'), 0)) {
         p++;
         if (p < end && (*p == '+' || *p == '-')) {
             p++;
@@ -195,15 +214,13 @@ static bool skip_json_number_only(const char **pp, const char *end)
         if (p >= end || (unsigned int)((unsigned char)*p - (unsigned char)'0') > 9u) {
             return false;
         }
-        while (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
-            p++;
-        }
+        p = skip_digits_fast(p + 1, end);
     }
     *pp = p;
     return true;
 }
 
-static bool parse_json_number(const char **pp, const char *end, double *out_val)
+static inline bool parse_json_number(const char **pp, const char *end, double *out_val)
 {
     const char *p = *pp;
     const char *start = p;
@@ -220,13 +237,33 @@ static bool parse_json_number(const char **pp, const char *end, double *out_val)
     size_t digits = 0u;
     if (*p == '0') {
         p++;
-        if (p < end && *p >= '0' && *p <= '9') {
+        if (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
             return false;
         }
-    } else if (*p >= '1' && *p <= '9') {
-        while (p < end && *p >= '0' && *p <= '9') {
+    } else if ((unsigned int)((unsigned char)*p - (unsigned char)'1') <= 8u) {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        if ((size_t)(end - p) >= 8u) {
+            uint64_t w8 = 0u;
+            (void)memcpy(&w8, p, 8u);
+            if (is_8_ascii_digits(w8)) {
+                sig = (uint64_t)parse_8_digits_swar(w8);
+                digits = 8u;
+                p += 8;
+            }
+        }
+        if (digits == 0u && (size_t)(end - p) >= 4u) {
+            uint32_t w4 = 0u;
+            (void)memcpy(&w4, p, 4u);
+            if (is_4_ascii_digits(w4)) {
+                sig = (uint64_t)parse_4_digits_swar(w4);
+                digits = 4u;
+                p += 4;
+            }
+        }
+#endif
+        while (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
             if (digits < 16u) {
-                sig = sig * 10u + (uint64_t)(*p - '0');
+                sig = sig * 10u + (uint64_t)(unsigned char)(*p - '0');
             }
             digits++;
             p++;
@@ -238,42 +275,78 @@ static bool parse_json_number(const char **pp, const char *end, double *out_val)
     size_t frac = 0u;
     if (p < end && *p == '.') {
         p++;
-        if (p >= end || *p < '0' || *p > '9') {
+        if (p >= end || (unsigned int)((unsigned char)*p - (unsigned char)'0') > 9u) {
             return false;
         }
-        while (p < end && *p >= '0' && *p <= '9') {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        if (digits <= 7u && (size_t)(end - p) >= 8u) {
+            uint64_t w8 = 0u;
+            (void)memcpy(&w8, p, 8u);
+            if (is_8_ascii_digits(w8)) {
+                sig = sig * UINT64_C(100000000) + (uint64_t)parse_8_digits_swar(w8);
+                frac = 8u;
+                p += 8;
+            }
+        }
+        if (frac == 0u && digits <= 11u && (size_t)(end - p) >= 4u) {
+            uint32_t w4 = 0u;
+            (void)memcpy(&w4, p, 4u);
+            if (is_4_ascii_digits(w4)) {
+                sig = sig * UINT64_C(10000) + (uint64_t)parse_4_digits_swar(w4);
+                frac = 4u;
+                p += 4;
+            }
+        }
+#endif
+        while (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
             if (digits + frac < 16u) {
-                sig = sig * 10u + (uint64_t)(*p - '0');
+                sig = sig * 10u + (uint64_t)(unsigned char)(*p - '0');
             }
             frac++;
             p++;
         }
     }
 
-    bool has_exp = false;
-    if (p < end && (*p == 'e' || *p == 'E')) {
-        has_exp = true;
+    int32_t exp_val = 0;
+    bool exp_overflow = false;
+    if (__builtin_expect(p < end && (*p == 'e' || *p == 'E'), 0)) {
         p++;
+        bool exp_neg = false;
         if (p < end && (*p == '+' || *p == '-')) {
+            exp_neg = (*p == '-');
             p++;
         }
-        if (p >= end || *p < '0' || *p > '9') {
+        if (p >= end || (unsigned int)((unsigned char)*p - (unsigned char)'0') > 9u) {
             return false;
         }
-        while (p < end && *p >= '0' && *p <= '9') {
+        while (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
+            if (exp_val < 10000) {
+                exp_val = exp_val * 10 + (int32_t)(unsigned char)(*p - '0');
+            } else {
+                exp_overflow = true;
+            }
             p++;
+        }
+        if (exp_neg) {
+            exp_val = -exp_val;
         }
     }
 
     *pp = p;
 
-    if (!has_exp && (digits + frac) <= 15u && frac <= 22u) {
-        double v = (double)sig;
-        if (frac > 0u) {
-            v /= k_pow10_exact[frac];
+    /* Clinger exact IEEE-754 fast path: sig <= 2^53 - 1 and |exp10| <= 22. */
+    if (!exp_overflow && (digits + frac) <= 15u && sig <= UINT64_C(9007199254740991)) {
+        int32_t exp10 = exp_val - (int32_t)frac;
+        if (exp10 >= -22 && exp10 <= 22) {
+            double v = (double)sig;
+            if (exp10 > 0) {
+                v *= k_pow10_exact[(size_t)exp10];
+            } else if (exp10 < 0) {
+                v /= k_pow10_exact[(size_t)(-exp10)];
+            }
+            *out_val = neg ? -v : v;
+            return true;
         }
-        *out_val = neg ? -v : v;
-        return true;
     }
 
     size_t n = (size_t)(p - start);
@@ -287,31 +360,122 @@ static bool parse_json_number(const char **pp, const char *end, double *out_val)
     return false;
 }
 
+/* Strict iterative RFC 8259 validator for nested objects/arrays (rejected as feature value). */
 static bool skip_nested_json(const char **pp, const char *end)
 {
     const char *p = *pp;
-    int depth = 0;
-    while (p < end) {
-        char c = *p++;
-        if (c == '"') {
-            p--;
-            const char *s = NULL;
-            size_t sl = 0u;
-            bool he = false;
-            if (!scan_str_fast(&p, end, &s, &sl, &he)) {
+    uint8_t stk[128]; /* 0 = array, 1 = object */
+    uint32_t sp = 0u;
+    bool expect_val = true;
+
+    for (;;) {
+        skip_ws(&p, end);
+        if (p >= end) {
+            return false;
+        }
+        if (expect_val) {
+            char c = *p;
+            if (c == '{') {
+                if (sp >= 128u) {
+                    return false;
+                }
+                p++;
+                skip_ws(&p, end);
+                if (p < end && *p == '}') {
+                    p++;
+                    expect_val = false;
+                } else {
+                    stk[sp++] = 1u;
+                    const char *ks = NULL;
+                    size_t kl = 0u;
+                    bool ke = false;
+                    if (!scan_str_fast(&p, end, &ks, &kl, &ke)) {
+                        return false;
+                    }
+                    skip_ws(&p, end);
+                    if (p >= end || *p != ':') {
+                        return false;
+                    }
+                    p++;
+                    expect_val = true;
+                    continue;
+                }
+            } else if (c == '[') {
+                if (sp >= 128u) {
+                    return false;
+                }
+                p++;
+                skip_ws(&p, end);
+                if (p < end && *p == ']') {
+                    p++;
+                    expect_val = false;
+                } else {
+                    stk[sp++] = 0u;
+                    expect_val = true;
+                    continue;
+                }
+            } else if (c == '"') {
+                const char *s = NULL;
+                size_t sl = 0u;
+                bool he = false;
+                if (!scan_str_fast(&p, end, &s, &sl, &he)) {
+                    return false;
+                }
+                expect_val = false;
+            } else if (c == '-' || (c >= '0' && c <= '9')) {
+                if (!skip_json_number_only(&p, end)) {
+                    return false;
+                }
+                expect_val = false;
+            } else if (c == 't' && (size_t)(end - p) >= 4u && memcmp(p, "true", 4u) == 0) {
+                p += 4;
+                expect_val = false;
+            } else if (c == 'f' && (size_t)(end - p) >= 5u && memcmp(p, "false", 5u) == 0) {
+                p += 5;
+                expect_val = false;
+            } else if (c == 'n' && (size_t)(end - p) >= 4u && memcmp(p, "null", 4u) == 0) {
+                p += 4;
+                expect_val = false;
+            } else {
                 return false;
             }
-        } else if (c == '{' || c == '[') {
-            depth++;
-        } else if (c == '}' || c == ']') {
-            depth--;
-            if (depth == 0) {
+            if (sp == 0u) {
                 *pp = p;
                 return true;
             }
+        } else {
+            uint8_t is_obj = stk[sp - 1u];
+            char c = *p;
+            if (c == ',') {
+                p++;
+                if (is_obj != 0u) {
+                    skip_ws(&p, end);
+                    const char *ks = NULL;
+                    size_t kl = 0u;
+                    bool ke = false;
+                    if (!scan_str_fast(&p, end, &ks, &kl, &ke)) {
+                        return false;
+                    }
+                    skip_ws(&p, end);
+                    if (p >= end || *p != ':') {
+                        return false;
+                    }
+                    p++;
+                }
+                expect_val = true;
+            } else if ((is_obj != 0u && c == '}') || (is_obj == 0u && c == ']')) {
+                p++;
+                sp--;
+                if (sp == 0u) {
+                    *pp = p;
+                    return true;
+                }
+                expect_val = false;
+            } else {
+                return false;
+            }
         }
     }
-    return false;
 }
 
 static size_t decode_simple_escapes(const char *src, size_t len, char *dst, size_t cap)

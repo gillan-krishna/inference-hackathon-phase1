@@ -3,20 +3,25 @@
 #endif
 
 #include "gbdt.h"
+#include "alloc.h"
 
+#include <limits.h>
+#include <linux/futex.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 static inline uint64_t gbdt_fnv1a(const char *data, size_t len)
 {
-    uint64_t h = UINT64_C(14695981039346656037);
-    for (size_t i = 0u; i < len; i++) {
-        h ^= (uint64_t)(unsigned char)data[i];
-        h *= UINT64_C(1099511628211);
-    }
-    return h;
+    return gbdt_hash_str(data, len);
 }
 
 uint32_t gbdt_lookup_feature(const gbdt_model_t *m, const char *name, size_t len)
@@ -73,58 +78,110 @@ static void eval_qs_block(const gbdt_qs_block_t *blk,
                           bool use_f32_cmp,
                           double *margins)
 {
-    uint64_t bv[GBDT_QS_BLOCK_TREES];
+    uint32_t bv[GBDT_QS_BLOCK_TREES];
     uint32_t ntrees = blk->num_trees;
     for (uint32_t t = 0u; t < ntrees; t++) {
-        bv[t] = UINT64_MAX;
+        bv[t] = UINT32_MAX;
     }
 
     const gbdt_qs_feat_slice_t *slices = blk->feat_slices;
-    const gbdt_qs_entry_t *entries = blk->entries;
-    const gbdt_qs_miss_entry_t *miss_entries = blk->miss_entries;
+    const uint32_t *masks = blk->masks;
+    const uint8_t *ltrees = blk->local_trees;
+    const uint32_t *miss_masks = blk->miss_masks;
+    const uint8_t *miss_trees = blk->miss_trees;
     uint32_t nslices = blk->num_feat_slices;
 
     if (use_f32_cmp) {
         /* XGBoost: left iff (float)x < (float)thr; right iff (float)x >= (float)thr. */
+        const float *thr32 = blk->thresholds_f32;
         for (uint32_t s = 0u; s < nslices; s++) {
             double raw = features[slices[s].feature_idx];
             if (__builtin_expect(isnan(raw), 0)) {
                 uint32_t ms = slices[s].miss_start;
                 uint32_t me = ms + slices[s].miss_count;
                 for (uint32_t i = ms; i < me; i++) {
-                    bv[miss_entries[i].local_tree] &= miss_entries[i].mask;
+                    bv[miss_trees[i]] &= miss_masks[i];
                 }
             } else {
                 float xf = (float)raw;
-                uint32_t es = slices[s].entry_start;
-                uint32_t ee = es + slices[s].entry_count;
-                for (uint32_t i = es; i < ee; i++) {
-                    if (xf < (float)entries[i].threshold) {
+                uint32_t i = slices[s].entry_start;
+                uint32_t ee = i + slices[s].entry_count;
+#if defined(__AVX2__)
+                __m256 vx = _mm256_set1_ps(xf);
+                while (i < ee) {
+                    uint32_t rem = ee - i;
+                    __m256 vt = _mm256_loadu_ps(&thr32[i]);
+                    int lt_mask = _mm256_movemask_ps(_mm256_cmp_ps(vx, vt, _CMP_LT_OQ));
+                    if (lt_mask != 0) {
+                        uint32_t cnt = (uint32_t)__builtin_ctz((unsigned int)lt_mask);
+                        if (cnt > rem) {
+                            cnt = rem;
+                        }
+                        for (uint32_t j = 0u; j < cnt; j++) {
+                            bv[ltrees[i + j]] &= masks[i + j];
+                        }
                         break;
                     }
-                    bv[entries[i].local_tree] &= entries[i].mask;
+                    uint32_t cnt = (rem < 8u) ? rem : 8u;
+                    for (uint32_t j = 0u; j < cnt; j++) {
+                        bv[ltrees[i + j]] &= masks[i + j];
+                    }
+                    i += cnt;
                 }
+#else
+                for (; i < ee; i++) {
+                    if (xf < thr32[i]) {
+                        break;
+                    }
+                    bv[ltrees[i]] &= masks[i];
+                }
+#endif
             }
         }
     } else {
         /* LightGBM: left iff x <= thr; right iff x > thr (exact float64). */
+        const double *thr64 = blk->thresholds_f64;
         for (uint32_t s = 0u; s < nslices; s++) {
             double raw = features[slices[s].feature_idx];
             if (__builtin_expect(isnan(raw), 0)) {
                 uint32_t ms = slices[s].miss_start;
                 uint32_t me = ms + slices[s].miss_count;
                 for (uint32_t i = ms; i < me; i++) {
-                    bv[miss_entries[i].local_tree] &= miss_entries[i].mask;
+                    bv[miss_trees[i]] &= miss_masks[i];
                 }
             } else {
-                uint32_t es = slices[s].entry_start;
-                uint32_t ee = es + slices[s].entry_count;
-                for (uint32_t i = es; i < ee; i++) {
-                    if (raw <= entries[i].threshold) {
+                uint32_t i = slices[s].entry_start;
+                uint32_t ee = i + slices[s].entry_count;
+#if defined(__AVX2__)
+                __m256d vx = _mm256_set1_pd(raw);
+                while (i < ee) {
+                    uint32_t rem = ee - i;
+                    __m256d vt = _mm256_loadu_pd(&thr64[i]);
+                    int le_mask = _mm256_movemask_pd(_mm256_cmp_pd(vx, vt, _CMP_LE_OQ));
+                    if (le_mask != 0) {
+                        uint32_t cnt = (uint32_t)__builtin_ctz((unsigned int)le_mask);
+                        if (cnt > rem) {
+                            cnt = rem;
+                        }
+                        for (uint32_t j = 0u; j < cnt; j++) {
+                            bv[ltrees[i + j]] &= masks[i + j];
+                        }
                         break;
                     }
-                    bv[entries[i].local_tree] &= entries[i].mask;
+                    uint32_t cnt = (rem < 4u) ? rem : 4u;
+                    for (uint32_t j = 0u; j < cnt; j++) {
+                        bv[ltrees[i + j]] &= masks[i + j];
+                    }
+                    i += cnt;
                 }
+#else
+                for (; i < ee; i++) {
+                    if (raw <= thr64[i]) {
+                        break;
+                    }
+                    bv[ltrees[i]] &= masks[i];
+                }
+#endif
             }
         }
     }
@@ -132,7 +189,7 @@ static void eval_qs_block(const gbdt_qs_block_t *blk,
     const double *leaves = blk->leaf_values;
     const uint32_t *classes = blk->tree_classes;
     for (uint32_t t = 0u; t < ntrees; t++) {
-        unsigned int leaf_idx = (unsigned int)__builtin_ctzll((unsigned long long)bv[t]);
+        unsigned int leaf_idx = (unsigned int)__builtin_ctz(bv[t]);
         margins[classes[t]] += leaves[((size_t)t * (size_t)GBDT_QS_MAX_LEAVES) + (size_t)leaf_idx];
     }
 }
@@ -589,6 +646,54 @@ static void eval_num_trees(const gbdt_num_tree_t *trees,
     }
 }
 
+static void gbdt_apply_objective(const gbdt_model_t *m,
+                                 double *margins,
+                                 uint32_t k,
+                                 double *out_preds)
+{
+    if (m->average_output && m->total_trees > 0u) {
+        double trees_per_class = (double)(m->total_trees / k);
+        if (trees_per_class > 0.0) {
+            for (uint32_t c = 0u; c < k; c++) {
+                margins[c] /= trees_per_class;
+            }
+        }
+    }
+
+    switch (m->objective) {
+        case GBDT_OBJ_REGRESSION:
+            out_preds[0] = margins[0];
+            break;
+        case GBDT_OBJ_BINARY:
+            out_preds[0] = 1.0 / (1.0 + exp(-margins[0]));
+            break;
+        case GBDT_OBJ_POISSON:
+            out_preds[0] = exp(margins[0]);
+            break;
+        case GBDT_OBJ_MULTICLASS: {
+            double max_m = margins[0];
+            for (uint32_t c = 1u; c < k; c++) {
+                if (margins[c] > max_m) {
+                    max_m = margins[c];
+                }
+            }
+            double sum_e = 0.0;
+            for (uint32_t c = 0u; c < k; c++) {
+                double e = exp(margins[c] - max_m);
+                out_preds[c] = e;
+                sum_e += e;
+            }
+            if (sum_e > 0.0) {
+                double inv = 1.0 / sum_e;
+                for (uint32_t c = 0u; c < k; c++) {
+                    out_preds[c] *= inv;
+                }
+            }
+            break;
+        }
+    }
+}
+
 void gbdt_predict(const gbdt_model_t *m, const double *features, double *out_preds)
 {
     if (m == NULL || features == NULL || out_preds == NULL || m->num_classes == 0u) {
@@ -662,45 +767,297 @@ void gbdt_predict(const gbdt_model_t *m, const double *features, double *out_pre
                                                        features, m->use_f32_cmp);
     }
 
-    if (m->average_output && m->total_trees > 0u) {
-        double trees_per_class = (double)(m->total_trees / k);
-        if (trees_per_class > 0.0) {
-            for (uint32_t c = 0u; c < k; c++) {
-                margins[c] /= trees_per_class;
+    gbdt_apply_objective(m, margins, k, out_preds);
+}
+
+/* ========================================================================= */
+/* Adaptive Lock-Free Intra-Request Tree Sharding Pool (R3 Compliant)        */
+/* ========================================================================= */
+
+#define GBDT_MAX_SHARD_HELPERS 3u
+#define GBDT_MAX_SHARDS        (GBDT_MAX_SHARD_HELPERS + 1u)
+#define GBDT_SHARD_MIN_TREES   1024u
+
+struct gbdt_shard_pool {
+    _Alignas(64) _Atomic uint32_t busy;
+    _Alignas(64) _Atomic uint32_t gen;
+    _Alignas(64) _Atomic uint32_t done_count;
+    _Alignas(64) _Atomic uint32_t sleeping;
+    _Alignas(64) _Atomic uint32_t stop;
+
+    uint32_t num_helpers;
+    uint32_t job_k;
+    uint8_t job_use_xgb;
+    uint8_t job_uniform_miss;
+    uint8_t job_use_f32_cmp;
+    uint8_t pad0;
+    const gbdt_model_t *job_model;
+    const float *job_f32;
+    const double *job_f64;
+    uint32_t job_starts[GBDT_MAX_SHARDS + 1u];
+
+    pthread_t threads[GBDT_MAX_SHARD_HELPERS];
+    uint32_t helper_ids[GBDT_MAX_SHARD_HELPERS];
+    struct {
+        gbdt_shard_pool_t *pool;
+        uint32_t shard_idx;
+    } args[GBDT_MAX_SHARD_HELPERS];
+
+    _Alignas(64) double partials[GBDT_MAX_SHARDS][GBDT_MAX_CLASSES];
+};
+
+static inline void gbdt_cpu_relax(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+}
+
+static inline void gbdt_futex_wait(_Atomic uint32_t *addr, uint32_t expected)
+{
+    (void)syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+}
+
+static inline void gbdt_futex_wake_all(_Atomic uint32_t *addr)
+{
+    (void)syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+
+static void *gbdt_shard_helper_main(void *arg)
+{
+    typedef struct {
+        gbdt_shard_pool_t *pool;
+        uint32_t shard_idx;
+    } helper_arg_t;
+
+    const helper_arg_t *ha = (const helper_arg_t *)arg;
+    gbdt_shard_pool_t *pool = ha->pool;
+    uint32_t sidx = ha->shard_idx;
+    uint32_t local_gen = 0u;
+
+    for (;;) {
+        uint32_t g = atomic_load_explicit(&pool->gen, memory_order_acquire);
+        if (g == local_gen) {
+            for (uint32_t spin = 0u; spin < 2048u; spin++) {
+                gbdt_cpu_relax();
+                g = atomic_load_explicit(&pool->gen, memory_order_acquire);
+                if (g != local_gen) {
+                    break;
+                }
             }
+            while (g == local_gen) {
+                (void)atomic_fetch_add_explicit(&pool->sleeping, 1u, memory_order_acq_rel);
+                g = atomic_load_explicit(&pool->gen, memory_order_acquire);
+                if (g == local_gen) {
+                    gbdt_futex_wait(&pool->gen, local_gen);
+                }
+                (void)atomic_fetch_sub_explicit(&pool->sleeping, 1u, memory_order_release);
+                g = atomic_load_explicit(&pool->gen, memory_order_acquire);
+            }
+        }
+        local_gen = g;
+
+        if (atomic_load_explicit(&pool->stop, memory_order_acquire) != 0u) {
+            break;
+        }
+
+        const gbdt_model_t *m = pool->job_model;
+        uint32_t k = pool->job_k;
+        double *pm = pool->partials[sidx];
+        for (uint32_t c = 0u; c < k; c++) {
+            pm[c] = 0.0;
+        }
+
+        uint32_t start = pool->job_starts[sidx];
+        uint32_t end = pool->job_starts[sidx + 1u];
+        if (end > start) {
+            uint32_t cnt = end - start;
+            if (pool->job_use_xgb != 0u) {
+                eval_xgb_trees_8b(&m->xgb_trees[start], cnt, pool->job_f32, pm);
+            } else {
+                eval_num_trees(&m->num_trees[start], cnt, pool->job_f64,
+                               pool->job_use_f32_cmp != 0u, pool->job_uniform_miss, pm);
+            }
+        }
+
+        (void)atomic_fetch_add_explicit(&pool->done_count, 1u, memory_order_release);
+    }
+
+    return NULL;
+}
+
+gbdt_shard_pool_t *gbdt_shard_pool_create(uint32_t num_helpers)
+{
+    if (num_helpers == 0u) {
+        return NULL;
+    }
+    if (num_helpers > GBDT_MAX_SHARD_HELPERS) {
+        num_helpers = GBDT_MAX_SHARD_HELPERS;
+    }
+    gbdt_shard_pool_t *pool = (gbdt_shard_pool_t *)alloc_aligned(sizeof(gbdt_shard_pool_t), 64u);
+    if (pool == NULL) {
+        return NULL;
+    }
+    (void)memset(pool, 0, sizeof(*pool));
+    atomic_init(&pool->busy, 0u);
+    atomic_init(&pool->gen, 0u);
+    atomic_init(&pool->done_count, 0u);
+    atomic_init(&pool->sleeping, 0u);
+    atomic_init(&pool->stop, 0u);
+
+    uint32_t started = 0u;
+    for (uint32_t h = 0u; h < num_helpers; h++) {
+        pool->args[h].pool = pool;
+        pool->args[h].shard_idx = h + 1u;
+        if (pthread_create(&pool->threads[h], NULL, gbdt_shard_helper_main, &pool->args[h]) != 0) {
+            break;
+        }
+        started++;
+    }
+    pool->num_helpers = started;
+    if (started == 0u) {
+        return NULL;
+    }
+    return pool;
+}
+
+void gbdt_shard_pool_destroy(gbdt_shard_pool_t *pool)
+{
+    if (pool == NULL || pool->num_helpers == 0u) {
+        return;
+    }
+    atomic_store_explicit(&pool->stop, 1u, memory_order_release);
+    (void)atomic_fetch_add_explicit(&pool->gen, 1u, memory_order_acq_rel);
+    gbdt_futex_wake_all(&pool->gen);
+    for (uint32_t h = 0u; h < pool->num_helpers; h++) {
+        (void)pthread_join(pool->threads[h], NULL);
+    }
+    pool->num_helpers = 0u;
+}
+
+void gbdt_predict_sharded(const gbdt_model_t *m,
+                          const double *features,
+                          double *out_preds,
+                          gbdt_shard_pool_t *pool)
+{
+    if (m == NULL || features == NULL || out_preds == NULL || m->num_classes == 0u) {
+        return;
+    }
+
+    bool can_shard_xgb = (m->num_xgb_trees >= GBDT_SHARD_MIN_TREES && m->num_features <= 4096u);
+    bool can_shard_num = (!can_shard_xgb && m->num_num_trees >= GBDT_SHARD_MIN_TREES &&
+                          m->num_features <= 4096u);
+
+    if (pool == NULL || pool->num_helpers == 0u || (!can_shard_xgb && !can_shard_num)) {
+        gbdt_predict(m, features, out_preds);
+        return;
+    }
+
+    uint32_t expected = 0u;
+    if (!atomic_compare_exchange_strong_explicit(&pool->busy, &expected, 1u,
+                                                 memory_order_acquire, memory_order_relaxed)) {
+        /* Pool busy under high concurrency: zero-overhead single-core fallback. */
+        gbdt_predict(m, features, out_preds);
+        return;
+    }
+
+    uint32_t k = m->num_classes;
+    if (k > GBDT_MAX_CLASSES) {
+        k = GBDT_MAX_CLASSES;
+    }
+    double margins[GBDT_MAX_CLASSES];
+    for (uint32_t c = 0u; c < k; c++) {
+        margins[c] = (m->base_margins != NULL) ? m->base_margins[c] : 0.0;
+    }
+
+    uint32_t nshards = pool->num_helpers + 1u;
+    uint32_t total = can_shard_xgb ? m->num_xgb_trees : m->num_num_trees;
+    uint32_t chunk = ((total / nshards) + 7u) & ~7u; /* align to 8-tree kernel width */
+    pool->job_starts[0] = 0u;
+    for (uint32_t s = 1u; s < nshards; s++) {
+        uint32_t pos = s * chunk;
+        pool->job_starts[s] = (pos < total) ? pos : total;
+    }
+    pool->job_starts[nshards] = total;
+
+    float f32[4096];
+    double f64_clean[4096];
+    const double *f64_ptr = features;
+    uint8_t um_eff = 3u;
+
+    if (can_shard_xgb) {
+        for (uint32_t f = 0u; f < m->num_features; f++) {
+            f32[f] = (float)features[f];
+        }
+        pool->job_use_xgb = 1u;
+        pool->job_f32 = f32;
+        pool->job_f64 = NULL;
+    } else {
+        uint8_t um = m->uniform_missing_type;
+        if (!m->use_f32_cmp && um == (uint8_t)GBDT_MISS_NONE) {
+            for (uint32_t f = 0u; f < m->num_features; f++) {
+                double v = features[f];
+                f64_clean[f] = isnan(v) ? 0.0 : v;
+            }
+            f64_ptr = f64_clean;
+            um_eff = um;
+        } else if (!m->use_f32_cmp && um == (uint8_t)GBDT_MISS_ZERO) {
+            for (uint32_t f = 0u; f < m->num_features; f++) {
+                double v = features[f];
+                f64_clean[f] = (v == 0.0) ? (double)NAN : v;
+            }
+            f64_ptr = f64_clean;
+            um_eff = um;
+        } else {
+            um_eff = (um == (uint8_t)GBDT_MISS_NAN) ? um : 3u;
+        }
+        pool->job_use_xgb = 0u;
+        pool->job_f32 = NULL;
+        pool->job_f64 = f64_ptr;
+        pool->job_use_f32_cmp = m->use_f32_cmp ? 1u : 0u;
+        pool->job_uniform_miss = um_eff;
+    }
+
+    pool->job_model = m;
+    pool->job_k = k;
+    atomic_store_explicit(&pool->done_count, 0u, memory_order_relaxed);
+    (void)atomic_fetch_add_explicit(&pool->gen, 1u, memory_order_release);
+    if (atomic_load_explicit(&pool->sleeping, memory_order_acquire) > 0u) {
+        gbdt_futex_wake_all(&pool->gen);
+    }
+
+    /* Evaluate shard 0 plus any non-sharded backends on the calling core. */
+    uint32_t s0_end = pool->job_starts[1];
+    if (can_shard_xgb) {
+        eval_xgb_trees_8b(m->xgb_trees, s0_end, f32, margins);
+    } else {
+        eval_num_trees(m->num_trees, s0_end, f64_ptr, m->use_f32_cmp, um_eff, margins);
+    }
+    for (uint32_t b = 0u; b < m->num_qs_blocks; b++) {
+        eval_qs_block(&m->qs_blocks[b], features, m->use_f32_cmp, margins);
+    }
+    if (can_shard_xgb && m->num_num_trees > 0u) {
+        eval_num_trees(m->num_trees, m->num_num_trees, features, m->use_f32_cmp, 3u, margins);
+    }
+    for (uint32_t t = 0u; t < m->num_fallback_trees; t++) {
+        const gbdt_tree_t *tree = &m->fallback_trees[t];
+        margins[tree->class_idx] += eval_fallback_tree(tree, m->cat_bitsets,
+                                                       features, m->use_f32_cmp);
+    }
+
+    while (atomic_load_explicit(&pool->done_count, memory_order_acquire) < pool->num_helpers) {
+        gbdt_cpu_relax();
+    }
+
+    /* Deterministic chunk-order reduction 1..nshards-1. */
+    for (uint32_t s = 1u; s < nshards; s++) {
+        for (uint32_t c = 0u; c < k; c++) {
+            margins[c] += pool->partials[s][c];
         }
     }
 
-    switch (m->objective) {
-        case GBDT_OBJ_REGRESSION:
-            out_preds[0] = margins[0];
-            break;
-        case GBDT_OBJ_BINARY:
-            out_preds[0] = 1.0 / (1.0 + exp(-margins[0]));
-            break;
-        case GBDT_OBJ_POISSON:
-            out_preds[0] = exp(margins[0]);
-            break;
-        case GBDT_OBJ_MULTICLASS: {
-            double max_m = margins[0];
-            for (uint32_t c = 1u; c < k; c++) {
-                if (margins[c] > max_m) {
-                    max_m = margins[c];
-                }
-            }
-            double sum_e = 0.0;
-            for (uint32_t c = 0u; c < k; c++) {
-                double e = exp(margins[c] - max_m);
-                out_preds[c] = e;
-                sum_e += e;
-            }
-            if (sum_e > 0.0) {
-                double inv = 1.0 / sum_e;
-                for (uint32_t c = 0u; c < k; c++) {
-                    out_preds[c] *= inv;
-                }
-            }
-            break;
-        }
-    }
+    atomic_store_explicit(&pool->busy, 0u, memory_order_release);
+    gbdt_apply_objective(m, margins, k, out_preds);
 }

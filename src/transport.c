@@ -187,6 +187,7 @@ struct tr_worker {
     const manifest_t *manifest;
     const entity_store_t *store;
     const gbdt_model_set_t *models;
+    gbdt_shard_pool_t *shard_pool;
     double *feat_scratch;
     uint32_t feat_scratch_cap;
     volatile sig_atomic_t *stop_flag;
@@ -1542,7 +1543,7 @@ static int handle_infer_request_phase2(tr_worker_t *w, tr_conn_slot_t *slot, tr_
                 err = INFER_ERR_FEATURE_VALUE;
             } else {
                 double preds[GBDT_MAX_CLASSES];
-                gbdt_predict(gm, w->feat_scratch, preds);
+                gbdt_predict_sharded(gm, w->feat_scratch, preds, w->shard_pool);
 
                 size_t need = p2.request_id_raw.len + p2.model_family_raw.len +
                               p2.model_version_raw.len + ((size_t)gm->num_classes * 24u) + 128u;
@@ -3232,6 +3233,11 @@ int transport_run(const transport_deps_t *deps)
     size_t avail = (cap > used) ? (cap - used) : 0u;
     size_t budget_per_worker = ((avail * 3u) / 4u) / (size_t)worker_count;
 
+    gbdt_shard_pool_t *shard_pool = NULL;
+    if (deps->models != NULL && deps->models->loaded_count > 0u && worker_count >= 4u) {
+        shard_pool = gbdt_shard_pool_create(3u);
+    }
+
     for (uint32_t i = 0u; i < worker_count; i++) {
         tr_worker_t *w = &workers[i];
         w->worker_id = i;
@@ -3241,6 +3247,7 @@ int transport_run(const transport_deps_t *deps)
         w->manifest = deps->manifest;
         w->store = deps->store;
         w->models = deps->models;
+        w->shard_pool = shard_pool;
         w->stop_flag = deps->stop_flag;
         w->reload_flag = deps->reload_flag;
         w->active_manifest = deps->active_manifest;
@@ -3326,6 +3333,7 @@ int transport_run(const transport_deps_t *deps)
         cleanup_workers_before_run(workers + spawned, worker_count - spawned);
     }
 
+    gbdt_shard_pool_destroy(shard_pool);
     (void)wolfSSL_Cleanup();
     return (spawned == worker_count) ? 0 : -1;
 }
