@@ -1,0 +1,6 @@
+tid=1 comm=server-prof utime=1 stime=4 majflt=62
+tid=10 comm=server-prof utime=39 stime=47 majflt=33
+tid=11 comm=server-prof utime=42 stime=45 majflt=0
+tid=7 comm=server-prof utime=8 stime=40 majflt=0
+tid=8 comm=server-prof utime=34 stime=43 majflt=0
+tid=9 comm=server-prof utime=50 stime=41 majflt=0

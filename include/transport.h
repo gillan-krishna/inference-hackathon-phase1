@@ -7,11 +7,17 @@
 #include "protocol.h"
 #include "store.h"
 
+typedef const manifest_t *(*transport_reload_fn)(void *ctx);
+
 typedef struct transport_deps {
     const server_config_t *cfg;
     const manifest_t *manifest;
     const entity_store_t *store;
     volatile sig_atomic_t *stop_flag;
+    volatile sig_atomic_t *reload_flag;
+    const manifest_t *const *active_manifest;
+    transport_reload_fn reload_fn;
+    void *reload_ctx;
 } transport_deps_t;
 
 int transport_run(const transport_deps_t *deps);

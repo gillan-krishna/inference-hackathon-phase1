@@ -20,10 +20,14 @@
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
 
 #define STORE_SCORE_UNSET UINT64_C(0x7ff8000000000001)
-#define STORE_SCAN_BUF_BYTES ((size_t)131072u)
-#define STORE_FADVISE_GRANULARITY ((uint64_t)1024u * 1024u)
+#define STORE_SCAN_BUF_BYTES ((size_t)2u * (size_t)1024u * (size_t)1024u)
+#define STORE_SCAN_STACK_BYTES ((size_t)131072u)
+#define STORE_FADVISE_GRANULARITY ((uint64_t)4u * 1024u * 1024u)
 
 _Static_assert(sizeof(store_index_entry_t) == STORE_INDEX_ENTRY_BYTES,
                "store_index_entry_t must match on-disk 16-byte layout");
@@ -62,7 +66,41 @@ static double bits_to_double(uint64_t bits) {
     return v;
 }
 
-static double sum_f32_le(const unsigned char *p, size_t count) {
+#if defined(__x86_64__) && defined(__GNUC__) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+static __attribute__((target("avx2"), noinline)) double sum_f32_le_avx2(const unsigned char *p, size_t count) {
+    size_t i = 0u;
+    __m256d acc0 = _mm256_setzero_pd();
+    __m256d acc1 = _mm256_setzero_pd();
+    for (; i + 8u <= count; i += 8u) {
+        float tmp[8];
+        (void)memcpy(tmp, p + (i * (size_t)4u), sizeof(tmp));
+        __m128 vf0 = _mm_loadu_ps(tmp);
+        __m128 vf1 = _mm_loadu_ps(tmp + 4);
+        acc0 = _mm256_add_pd(acc0, _mm256_cvtps_pd(vf0));
+        acc1 = _mm256_add_pd(acc1, _mm256_cvtps_pd(vf1));
+    }
+    __m256d acc = _mm256_add_pd(acc0, acc1);
+    double lanes[4];
+    _mm256_storeu_pd(lanes, acc);
+    double sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (; i < count; i++) {
+        float f = 0.0f;
+        uint32_t bits = read_le_u32(p + (i * (size_t)4u));
+        (void)memcpy(&f, &bits, sizeof(f));
+        sum += (double)f;
+    }
+    return sum;
+}
+#endif
+
+static double sum_f32_le(const unsigned char *p, size_t count, bool use_avx2) {
+#if defined(__x86_64__) && defined(__GNUC__) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (use_avx2 && count >= 8u) {
+        return sum_f32_le_avx2(p, count);
+    }
+#else
+    (void)use_avx2;
+#endif
     double sum = 0.0;
     size_t i = 0u;
 #if defined(__SSE2__) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
@@ -213,8 +251,16 @@ static int store_find_index(const entity_store_t *store,
     uint64_t hi = store->count;
 
     if (store->index_entries != NULL) {
+        if (key < store->key_min || key > store->key_max) {
+            *out_found = false;
+            return 0;
+        }
         if (store->prefix_hi != NULL) {
-            uint32_t bucket = (uint32_t)(key >> 48u);
+            uint64_t delta = key - store->key_min;
+            uint32_t bucket = (uint32_t)(delta >> store->prefix_shift);
+            if (bucket >= STORE_PREFIX_BUCKETS) {
+                bucket = STORE_PREFIX_BUCKETS - 1u;
+            }
             lo = (uint64_t)store->prefix_hi[bucket];
             hi = (uint64_t)store->prefix_hi[bucket + 1u];
         }
@@ -282,7 +328,9 @@ static void store_pre_reduce_bytes(const entity_store_t *store, uint64_t budget_
     }
 
     store_bg_state_t *bg = store->bg;
-    unsigned char buf[STORE_SCAN_BUF_BYTES];
+    unsigned char stack_buf[STORE_SCAN_STACK_BYTES];
+    unsigned char *buf = (bg->scan_buf != NULL && bg->scan_buf_cap > 0u) ? bg->scan_buf : stack_buf;
+    size_t buf_cap = (bg->scan_buf != NULL && bg->scan_buf_cap > 0u) ? bg->scan_buf_cap : sizeof(stack_buf);
     uint64_t win_off = 0u;
     size_t win_len = 0u;
     uint64_t processed = 0u;
@@ -303,7 +351,7 @@ static void store_pre_reduce_bytes(const entity_store_t *store, uint64_t budget_
         if (win_len == 0u || roff < win_off ||
             (roff - win_off) + (uint64_t)STORE_RECORD_HEAD_BYTES > (uint64_t)win_len) {
             uint64_t remain = store->file_size - roff;
-            size_t chunk_len = (remain > (uint64_t)sizeof(buf)) ? sizeof(buf) : (size_t)remain;
+            size_t chunk_len = (remain > (uint64_t)buf_cap) ? buf_cap : (size_t)remain;
             if (pread_exact(store->fd, buf, chunk_len, roff) != 0) {
                 __atomic_store_n(&bg->done, true, __ATOMIC_RELEASE);
                 break;
@@ -331,7 +379,7 @@ static void store_pre_reduce_bytes(const entity_store_t *store, uint64_t budget_
 
         if (rel + rec_bytes > win_len) {
             uint64_t remain = store->file_size - roff;
-            size_t chunk_len = (remain > (uint64_t)sizeof(buf)) ? sizeof(buf) : (size_t)remain;
+            size_t chunk_len = (remain > (uint64_t)buf_cap) ? buf_cap : (size_t)remain;
             if (chunk_len < rec_bytes || pread_exact(store->fd, buf, chunk_len, roff) != 0) {
                 continue;
             }
@@ -341,7 +389,7 @@ static void store_pre_reduce_bytes(const entity_store_t *store, uint64_t budget_
             processed += (uint64_t)chunk_len;
         }
 
-        double sum = sum_f32_le(buf + rel + STORE_RECORD_HEAD_BYTES, (size_t)n);
+        double sum = sum_f32_le(buf + rel + STORE_RECORD_HEAD_BYTES, (size_t)n, store->use_avx2);
         uint64_t bits = double_to_bits(sum);
         if (bits != STORE_SCORE_UNSET) {
             __atomic_store_n(&store->precomputed_bits[idx], bits, __ATOMIC_RELAXED);
@@ -364,11 +412,19 @@ static void *store_bg_thread_main(void *arg) {
     const entity_store_t *store = (const entity_store_t *)arg;
     store_bg_state_t *bg = store->bg;
 #ifdef __linux__
-    (void)setpriority(PRIO_PROCESS, 0, 19);
+    (void)setpriority(PRIO_PROCESS, 0, (bg->worker_count == 1u) ? 10 : 5);
+    if (store->file_size > store->records_offset &&
+        store->records_offset <= (uint64_t)INT64_MAX &&
+        (store->file_size - store->records_offset) <= (uint64_t)INT64_MAX) {
+        (void)posix_fadvise(store->fd,
+                            (off_t)store->records_offset,
+                            (off_t)(store->file_size - store->records_offset),
+                            POSIX_FADV_SEQUENTIAL);
+    }
 #endif
     uint64_t chunk_budget = (bg->worker_count == 1u)
-                                ? ((uint64_t)1u * 1024u * 1024u)
-                                : ((uint64_t)4u * 1024u * 1024u);
+                                ? ((uint64_t)4u * 1024u * 1024u)
+                                : ((uint64_t)16u * 1024u * 1024u);
     while (!__atomic_load_n(&bg->stop, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&bg->done, __ATOMIC_ACQUIRE)) {
         store_pre_reduce_bytes(store, chunk_budget, false);
@@ -381,7 +437,7 @@ void store_pre_reduce_step(const entity_store_t *store) {
     if (store == NULL || store->bg == NULL || store->bg->thread_started) {
         return;
     }
-    store_pre_reduce_bytes(store, (uint64_t)STORE_SCAN_BUF_BYTES, false);
+    store_pre_reduce_bytes(store, (uint64_t)STORE_SCAN_STACK_BYTES, false);
 }
 
 static int store_try_load_index(entity_store_t *store) {
@@ -431,6 +487,17 @@ static int store_try_load_index(entity_store_t *store) {
     }
 #endif
     store->index_entries = entries;
+    store->key_min = entries[0].key;
+    store->key_max = entries[store->count - 1u].key;
+    uint64_t key_span = (store->key_max > store->key_min) ? (store->key_max - store->key_min) : 0u;
+    uint32_t shift = 0u;
+    if (key_span > 0u) {
+        unsigned int span_bits = 64u - (unsigned int)__builtin_clzll((unsigned long long)key_span);
+        if (span_bits > 16u) {
+            shift = (uint32_t)(span_bits - 16u);
+        }
+    }
+    store->prefix_shift = shift;
 
     if (store->count <= (uint64_t)UINT32_MAX) {
         size_t prefix_bytes = ((size_t)STORE_PREFIX_BUCKETS + 1u) * sizeof(uint32_t);
@@ -438,7 +505,11 @@ static int store_try_load_index(entity_store_t *store) {
         if (prefix != NULL) {
             uint32_t b = 0u;
             for (uint64_t i = 0u; i < store->count; i++) {
-                uint32_t hi = (uint32_t)(entries[i].key >> 48u);
+                uint64_t delta = (entries[i].key >= store->key_min) ? (entries[i].key - store->key_min) : 0u;
+                uint32_t hi = (uint32_t)(delta >> shift);
+                if (hi >= STORE_PREFIX_BUCKETS) {
+                    hi = STORE_PREFIX_BUCKETS - 1u;
+                }
                 while (b <= hi) {
                     prefix[b] = (uint32_t)i;
                     b++;
@@ -465,6 +536,8 @@ static int store_try_load_index(entity_store_t *store) {
                 }
                 bg->next_idx = 0u;
                 bg->advise_pos = store->records_offset;
+                bg->scan_buf = (unsigned char *)alloc_aligned(STORE_SCAN_BUF_BYTES, (size_t)64u);
+                bg->scan_buf_cap = (bg->scan_buf != NULL) ? STORE_SCAN_BUF_BYTES : 0u;
                 bg->thread_started = false;
                 bg->stop = 0;
                 bg->done = false;
@@ -487,6 +560,18 @@ int store_open(entity_store_t *store, const char *data_dir, uint32_t worker_coun
     store->index_offset = 0u;
     store->records_offset = 0u;
     store->file_size = 0u;
+    store->key_min = 0u;
+    store->key_max = 0u;
+    store->prefix_shift = 48u;
+    store->key_min = 0u;
+    store->key_max = 0u;
+    store->prefix_shift = 48u;
+#if defined(__x86_64__) && defined(__GNUC__)
+    __builtin_cpu_init();
+    store->use_avx2 = (__builtin_cpu_supports("avx2") != 0);
+#else
+    store->use_avx2 = false;
+#endif
     store->index_entries = NULL;
     store->prefix_hi = NULL;
     store->cache = NULL;
@@ -593,6 +678,9 @@ void store_close(entity_store_t *store) {
     store->index_offset = 0u;
     store->records_offset = 0u;
     store->file_size = 0u;
+    store->key_min = 0u;
+    store->key_max = 0u;
+    store->prefix_shift = 48u;
     store->index_entries = NULL;
     store->prefix_hi = NULL;
     store->cache = NULL;
@@ -676,7 +764,7 @@ int store_lookup_score(const entity_store_t *store,
     size_t in_first_bytes = (total_vals_bytes <= first_vals_bytes) ? total_vals_bytes : first_vals_bytes;
     size_t in_first_count = in_first_bytes / (size_t)4u;
 
-    double sum = sum_f32_le(buf + STORE_RECORD_HEAD_BYTES, in_first_count);
+    double sum = sum_f32_le(buf + STORE_RECORD_HEAD_BYTES, in_first_count, store->use_avx2);
 
     if (total_rec_bytes > first_len) {
         size_t tail_bytes = total_rec_bytes - first_len;
@@ -688,7 +776,7 @@ int store_lookup_score(const entity_store_t *store,
             return -1;
         }
         size_t tail_count = (size_t)n - in_first_count;
-        sum += sum_f32_le(tail, tail_count);
+        sum += sum_f32_le(tail, tail_count, store->use_avx2);
     }
 
     if (store->precomputed_bits != NULL) {

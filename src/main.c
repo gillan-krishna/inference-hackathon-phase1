@@ -9,6 +9,7 @@
 #include "transport.h"
 
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,13 +23,54 @@
 
 #define MAIN_MAX_CPUS 1024u
 #define MAIN_MANIFEST_ARENA_BYTES ((size_t)262144u)
+#define MAIN_MANIFEST_SLOTS 4u
 
 static volatile sig_atomic_t g_stop_flag = 0;
+static volatile sig_atomic_t g_reload_flag = 0;
 
 static void handle_signal(int sig)
 {
     (void)sig;
     g_stop_flag = 1;
+}
+
+static void handle_sighup(int sig)
+{
+    (void)sig;
+    __atomic_store_n(&g_reload_flag, 1, __ATOMIC_RELEASE);
+}
+
+typedef struct manifest_reloader {
+    pthread_mutex_t mu;
+    const char *models_dir;
+    manifest_t *slots[MAIN_MANIFEST_SLOTS];
+    void *arenas[MAIN_MANIFEST_SLOTS];
+    uint32_t current_idx;
+    const manifest_t *active;
+} manifest_reloader_t;
+
+static const manifest_t *reload_manifest_cb(void *ctx)
+{
+    manifest_reloader_t *r = (manifest_reloader_t *)ctx;
+    (void)pthread_mutex_lock(&r->mu);
+    if (__atomic_exchange_n(&g_reload_flag, 0, __ATOMIC_ACQ_REL) != 0) {
+        uint32_t next_idx = (r->current_idx + 1u) % MAIN_MANIFEST_SLOTS;
+        manifest_t *next_m = r->slots[next_idx];
+        (void)memset(next_m, 0, sizeof(*next_m));
+        if (manifest_load(next_m, r->models_dir, r->arenas[next_idx],
+                          MAIN_MANIFEST_ARENA_BYTES) == 0) {
+            r->current_idx = next_idx;
+            __atomic_store_n(&r->active, next_m, __ATOMIC_RELEASE);
+            (void)fprintf(stderr, "main: hot-reloaded manifest from %s (models=%zu sinks=%zu)\n",
+                          r->models_dir, next_m->model_count, next_m->sink_count);
+        } else {
+            (void)fprintf(stderr, "main: hot-reload manifest from %s failed; keeping previous\n",
+                          r->models_dir);
+        }
+    }
+    const manifest_t *cur = __atomic_load_n(&r->active, __ATOMIC_ACQUIRE);
+    (void)pthread_mutex_unlock(&r->mu);
+    return cur;
 }
 
 static uint32_t detect_cpus(uint32_t *cpu_ids, uint32_t max_cpus)
@@ -112,6 +154,17 @@ static int install_signal_handlers(void)
         return -1;
     }
 
+#ifdef SIGHUP
+    (void)memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sighup;
+    (void)sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+
+    if (sigaction(SIGHUP, &sa, NULL) != 0) {
+        return -1;
+    }
+#endif
+
     (void)memset(&sa, 0, sizeof(sa));
     sa.sa_handler = SIG_IGN;
     (void)sigemptyset(&sa.sa_mask);
@@ -154,38 +207,66 @@ int main(void)
     cfg.tls_cert_file = env_or_default("TLS_CERT_FILE", "/certs/server.crt");
     cfg.tls_key_file = env_or_default("TLS_KEY_FILE", "/certs/server.key");
 
-    manifest_t *manifest = (manifest_t *)alloc_aligned(sizeof(manifest_t), 64u);
-    void *manifest_arena = alloc_aligned(MAIN_MANIFEST_ARENA_BYTES, 64u);
-    entity_store_t *store = (entity_store_t *)alloc_aligned(sizeof(entity_store_t), 64u);
-    if (manifest == NULL || manifest_arena == NULL || store == NULL) {
-        (void)fprintf(stderr, "main: failed to allocate startup structures\n");
+    manifest_reloader_t reloader;
+    (void)memset(&reloader, 0, sizeof(reloader));
+    if (pthread_mutex_init(&reloader.mu, NULL) != 0) {
+        (void)fprintf(stderr, "main: failed to init reload mutex\n");
         alloc_shutdown();
         return EXIT_FAILURE;
     }
-    (void)memset(manifest, 0, sizeof(*manifest));
+    reloader.models_dir = cfg.models_dir;
+    for (uint32_t i = 0u; i < MAIN_MANIFEST_SLOTS; i++) {
+        reloader.slots[i] = (manifest_t *)alloc_aligned(sizeof(manifest_t), 64u);
+        reloader.arenas[i] = alloc_aligned(MAIN_MANIFEST_ARENA_BYTES, 64u);
+        if (reloader.slots[i] == NULL || reloader.arenas[i] == NULL) {
+            (void)fprintf(stderr, "main: failed to allocate manifest slot %u\n", (unsigned int)i);
+            (void)pthread_mutex_destroy(&reloader.mu);
+            alloc_shutdown();
+            return EXIT_FAILURE;
+        }
+        (void)memset(reloader.slots[i], 0, sizeof(*reloader.slots[i]));
+    }
+
+    entity_store_t *store = (entity_store_t *)alloc_aligned(sizeof(entity_store_t), 64u);
+    if (store == NULL) {
+        (void)fprintf(stderr, "main: failed to allocate startup structures\n");
+        (void)pthread_mutex_destroy(&reloader.mu);
+        alloc_shutdown();
+        return EXIT_FAILURE;
+    }
     (void)memset(store, 0, sizeof(*store));
 
-    if (manifest_load(manifest, cfg.models_dir, manifest_arena, MAIN_MANIFEST_ARENA_BYTES) != 0) {
+    if (manifest_load(reloader.slots[0], cfg.models_dir, reloader.arenas[0],
+                      MAIN_MANIFEST_ARENA_BYTES) != 0) {
         (void)fprintf(stderr, "main: failed to load manifest from %s\n", cfg.models_dir);
+        (void)pthread_mutex_destroy(&reloader.mu);
         alloc_shutdown();
         return EXIT_FAILURE;
     }
+    reloader.current_idx = 0u;
+    __atomic_store_n(&reloader.active, reloader.slots[0], __ATOMIC_RELEASE);
 
     if (store_open(store, cfg.data_dir, cfg.worker_count) != 0) {
         (void)fprintf(stderr, "main: failed to open entity store from %s\n", cfg.data_dir);
+        (void)pthread_mutex_destroy(&reloader.mu);
         alloc_shutdown();
         return EXIT_FAILURE;
     }
 
     transport_deps_t deps;
     deps.cfg = &cfg;
-    deps.manifest = manifest;
+    deps.manifest = reloader.slots[0];
     deps.store = store;
     deps.stop_flag = &g_stop_flag;
+    deps.reload_flag = &g_reload_flag;
+    deps.active_manifest = &reloader.active;
+    deps.reload_fn = reload_manifest_cb;
+    deps.reload_ctx = &reloader;
 
     int rc = transport_run(&deps);
 
     store_close(store);
+    (void)pthread_mutex_destroy(&reloader.mu);
     alloc_shutdown();
 
     return (rc == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

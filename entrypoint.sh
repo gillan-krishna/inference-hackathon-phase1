@@ -73,10 +73,14 @@ start_server() {
 
 # ------------------------------------------------------------------------------
 # 3. Model swap / reload hook
-#    Hot SIGHUP reload is not implemented yet; exit 78 tells the benchmark
-#    runner to time a clean cold restart swap instead.
+#    Sends SIGHUP to $SERVER_PID for zero-downtime hot manifest reload.
+#    Exits 78 if SERVER_PID is unavailable so the runner falls back cleanly.
 # ------------------------------------------------------------------------------
 reload_models() {
+  if [ -n "${SERVER_PID:-}" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    kill -HUP "$SERVER_PID"
+    exit 0
+  fi
   exit 78
 }
 

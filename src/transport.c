@@ -50,7 +50,7 @@
 #define TR_IO_BATCH 128u
 #define TR_RX_PKT_CAP 2048u
 #define TR_TX_PKT_CAP 1536u
-#define TR_SMALL_REQ_CAP 2048u
+#define TR_SMALL_REQ_CAP 8192u
 #define TR_SMALL_RESP_CAP 512u
 #define TR_LARGE_SLAB_CAP 67584u
 #define TR_CLOSE_BUF_CAP ((size_t)NGTCP2_MAX_UDP_PAYLOAD_SIZE)
@@ -187,6 +187,10 @@ struct tr_worker {
     const manifest_t *manifest;
     const entity_store_t *store;
     volatile sig_atomic_t *stop_flag;
+    volatile sig_atomic_t *reload_flag;
+    const manifest_t *const *active_manifest;
+    transport_reload_fn reload_fn;
+    void *reload_ctx;
 
     WOLFSSL_CTX *ssl_ctx;
     int udp_fd;
@@ -2026,7 +2030,7 @@ static int q_stream_close2_cb(ngtcp2_conn *conn, uint32_t flags,
     if (ngtcp2_conn_is_local_stream2(conn, stream_id) == 0 &&
         ngtcp2_is_bidi_stream(stream_id) != 0) {
         slot->closed_bidi_streams++;
-        if (slot->closed_bidi_streams >= 64u) {
+        if (slot->closed_bidi_streams >= 16u) {
             ngtcp2_conn_extend_max_streams_bidi(conn, (size_t)slot->closed_bidi_streams);
             slot->closed_bidi_streams = 0u;
         }
@@ -2329,7 +2333,7 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
     settings.initial_ts = now;
-    settings.initial_rtt = 50u * NGTCP2_MILLISECONDS;
+    settings.initial_rtt = 15u * NGTCP2_MILLISECONDS;
     settings.cc_algo = NGTCP2_CC_ALGO_CUBIC;
     settings.no_pmtud = 1u;
     settings.max_tx_udp_payload_size = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
@@ -2345,7 +2349,7 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
     params.initial_max_streams_bidi = 256u;
     params.initial_max_streams_uni = 16u;
     params.max_idle_timeout = 60u * NGTCP2_SECONDS;
-    params.max_ack_delay = 25u * NGTCP2_MILLISECONDS;
+    params.max_ack_delay = 5u * NGTCP2_MILLISECONDS;
     params.active_connection_id_limit = 2u;
     params.grease_quic_bit = 0u;
     params.original_dcid = hd->dcid;
@@ -2671,8 +2675,23 @@ static int compute_epoll_timeout_ms(const tr_worker_t *w, uint64_t now)
     return (int)ms;
 }
 
+static inline void refresh_worker_manifest(tr_worker_t *w)
+{
+    if (__builtin_expect(w->reload_flag != NULL &&
+                         __atomic_load_n(w->reload_flag, __ATOMIC_ACQUIRE) != 0, 0)) {
+        if (w->reload_fn != NULL) {
+            w->manifest = w->reload_fn(w->reload_ctx);
+        }
+        return;
+    }
+    if (w->active_manifest != NULL) {
+        w->manifest = __atomic_load_n(w->active_manifest, __ATOMIC_ACQUIRE);
+    }
+}
+
 static void drain_rx_socket(tr_worker_t *w, uint64_t now)
 {
+    refresh_worker_manifest(w);
     for (int round = 0; round < 8; round++) {
         int nmsgs = recvmmsg(w->udp_fd, w->rx_msgs, (unsigned int)TR_IO_BATCH, MSG_DONTWAIT, NULL);
         if (nmsgs < 0) {
@@ -2945,6 +2964,7 @@ static void *worker_thread_main(void *arg)
     struct epoll_event events[4];
 
     while (*w->stop_flag == 0) {
+        refresh_worker_manifest(w);
         uint64_t now = monotonic_ns();
         process_expired_timers(w, now);
         if (w->dirty_count > 0u) {
@@ -3123,6 +3143,10 @@ int transport_run(const transport_deps_t *deps)
         w->manifest = deps->manifest;
         w->store = deps->store;
         w->stop_flag = deps->stop_flag;
+        w->reload_flag = deps->reload_flag;
+        w->active_manifest = deps->active_manifest;
+        w->reload_fn = deps->reload_fn;
+        w->reload_ctx = deps->reload_ctx;
         w->udp_fd = -1;
         w->epoll_fd = -1;
 

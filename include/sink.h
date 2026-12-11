@@ -11,6 +11,8 @@
 
 typedef struct sink_writer {
     int fds[SINK_FILE_COUNT];
+    uint64_t devs[SINK_FILE_COUNT];
+    uint64_t inos[SINK_FILE_COUNT];
     char *batch_bufs[SINK_FILE_COUNT];
     size_t batch_cap;
     size_t batch_len[SINK_FILE_COUNT];

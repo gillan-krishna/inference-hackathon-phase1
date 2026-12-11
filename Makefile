@@ -1,5 +1,6 @@
 CC ?= gcc
 DEPS_PREFIX ?= /opt/deps
+ARCH_FLAGS ?= -march=x86-64-v3
 
 CFLAGS := -std=c17 -Wall -Wextra -Wpedantic -Werror -Wconversion -Wsign-conversion \
 	-Wshadow -Wcast-qual -Wcast-align=strict -Wformat=2 -Wundef -Wvla \
@@ -18,11 +19,11 @@ all: release
 
 release:
 	mkdir -p build
-	$(CC) -O3 -DNDEBUG -flto=auto -ffunction-sections -fdata-sections -static $(CFLAGS) $(CPPFLAGS) $(SRCS) -Wl,--gc-sections -o build/server $(LDLIBS)
+	$(CC) -O3 $(ARCH_FLAGS) -DNDEBUG -flto=auto -ffunction-sections -fdata-sections -static $(CFLAGS) $(CPPFLAGS) $(SRCS) -Wl,--gc-sections -o build/server $(LDLIBS)
 
 release-prof:
 	mkdir -p build
-	$(CC) -O3 -g -fno-omit-frame-pointer $(CFLAGS) $(CPPFLAGS) $(SRCS) -o build/server-prof $(LDLIBS)
+	$(CC) -O3 $(ARCH_FLAGS) -g -fno-omit-frame-pointer $(CFLAGS) $(CPPFLAGS) $(SRCS) -o build/server-prof $(LDLIBS)
 
 release-gprof:
 	mkdir -p build

@@ -8,28 +8,93 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
 #endif
 
 #define SINK_MIN_BATCH_CAP ((size_t)65536u)
 #define SINK_DEFAULT_BATCH_CAP ((size_t)262144u)
 
-typedef struct sink_lock {
-    _Alignas(64) pthread_mutex_t mu;
-} sink_lock_t;
+#define SINK_MAX_SLOTS 1024u
+#define SINK_BATCH_CAP (SINK_MAX_SLOTS + 1u)
+#define SINK_COALESCE_CAP ((size_t)65536u)
+#define SINK_SPIN_ITERS 128u
 
-static sink_lock_t g_sink_locks[SINK_FILE_COUNT] = {
-    { .mu = PTHREAD_MUTEX_INITIALIZER },
-    { .mu = PTHREAD_MUTEX_INITIALIZER },
-    { .mu = PTHREAD_MUTEX_INITIALIZER },
-    { .mu = PTHREAD_MUTEX_INITIALIZER },
-};
+/* Sequence states offset from slot->ticket (monotonic multiple of 4). */
+#define SINK_SEQ_PENDING 0u
+#define SINK_SEQ_SLEEPING 1u
+#define SINK_SEQ_DONE 2u
+#define SINK_SEQ_PROMOTED 3u
+
+typedef struct sink_slot {
+    _Alignas(64) uint32_t seq;
+    uint32_t ticket;
+    struct sink_slot *next;
+    struct sink_slot *handoff;
+    const char *buf;
+    size_t len;
+    uint64_t dev;
+    uint64_t ino;
+    int fd;
+    int rc;
+} sink_slot_t;
+
+typedef struct sink_combiner {
+    _Alignas(64) sink_slot_t *head;
+    _Alignas(64) sink_slot_t *batch[SINK_BATCH_CAP];
+    _Alignas(64) char coalesce_buf[SINK_COALESCE_CAP];
+} sink_combiner_t;
+
+/*
+ * Static BSS storage prevents futex wake UAF if a waiting thread exits early
+ * while obeying rulecheck R3 (no heap allocation outside alloc.c).
+ */
+static sink_combiner_t g_sink_comb[SINK_FILE_COUNT];
+static sink_slot_t g_sink_sentinels[SINK_FILE_COUNT];
+static sink_slot_t g_sink_slots[SINK_BATCH_CAP];
+static uint32_t g_sink_slot_count = 0u;
+static pthread_mutex_t g_sink_overflow_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static _Thread_local int32_t tls_sink_slot_id = -1;
+static _Thread_local uint32_t tls_sink_ticket = 0u;
+
+static inline void sink_cpu_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#else
+    (void)sched_yield();
+#endif
+}
+
+static inline void sink_futex_wait(uint32_t *addr, uint32_t expected) {
+#if defined(__linux__) && defined(SYS_futex) && defined(FUTEX_WAIT_PRIVATE)
+    (void)syscall((long)SYS_futex, (void *)addr, (int)FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+#else
+    (void)addr;
+    (void)expected;
+    (void)sched_yield();
+#endif
+}
+
+static inline void sink_futex_wake(uint32_t *addr, int count) {
+#if defined(__linux__) && defined(SYS_futex) && defined(FUTEX_WAKE_PRIVATE)
+    (void)syscall((long)SYS_futex, (void *)addr, (int)FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0);
+#else
+    (void)addr;
+    (void)count;
+#endif
+}
 
 static int write_all_fd(int fd, const char *buf, size_t len) {
     size_t off = 0u;
@@ -49,14 +114,291 @@ static int write_all_fd(int fd, const char *buf, size_t len) {
     return 0;
 }
 
-static int sink_write_locked(size_t sink_idx, int fd, const char *buf, size_t len, bool use_lock) {
-    if (!use_lock) {
-        return write_all_fd(fd, buf, len);
+static size_t sink_collect_chain_fifo(sink_slot_t *node,
+                                      sink_slot_t *stop,
+                                      sink_slot_t **dst,
+                                      size_t dst_cap) {
+    size_t cnt = 0u;
+    while (node != NULL && node != stop && cnt < dst_cap) {
+        dst[cnt] = node;
+        cnt++;
+        node = node->next;
     }
-    (void)pthread_mutex_lock(&g_sink_locks[sink_idx].mu);
-    int rc = write_all_fd(fd, buf, len);
-    (void)pthread_mutex_unlock(&g_sink_locks[sink_idx].mu);
-    return rc;
+    for (size_t lo = 0u, hi = (cnt > 0u) ? (cnt - 1u) : 0u; lo < hi; lo++, hi--) {
+        sink_slot_t *tmp = dst[lo];
+        dst[lo] = dst[hi];
+        dst[hi] = tmp;
+    }
+    return cnt;
+}
+
+static bool sink_entry_coalescible(const sink_slot_t *entry) {
+    return entry != NULL &&
+           entry->len > 0u &&
+           entry->len <= SINK_COALESCE_CAP &&
+           (entry->dev != 0u || entry->ino != 0u);
+}
+
+static void sink_flush_run(sink_combiner_t *comb,
+                           size_t run_start,
+                           size_t run_end,
+                           size_t run_len,
+                           int run_fd) {
+    if (run_end <= run_start) {
+        return;
+    }
+    int run_rc = 0;
+    if (run_end - run_start == 1u) {
+        sink_slot_t *only = comb->batch[run_start];
+        run_rc = write_all_fd(run_fd, only->buf, only->len);
+    } else {
+        run_rc = write_all_fd(run_fd, comb->coalesce_buf, run_len);
+    }
+    for (size_t k = run_start; k < run_end; k++) {
+        comb->batch[k]->rc = run_rc;
+    }
+}
+
+static void sink_exec_batch(sink_combiner_t *comb, size_t count) {
+    if (count == 1u) {
+        sink_slot_t *only = comb->batch[0];
+        only->rc = write_all_fd(only->fd, only->buf, only->len);
+        return;
+    }
+
+    size_t run_start = 0u;
+    size_t run_end = 0u;
+    size_t run_len = 0u;
+    uint64_t run_dev = 0u;
+    uint64_t run_ino = 0u;
+    int run_fd = -1;
+
+    for (size_t idx = 0u; idx < count; idx++) {
+        sink_slot_t *entry = comb->batch[idx];
+        bool can_coal = sink_entry_coalescible(entry);
+
+        if (run_end > run_start) {
+            if (can_coal &&
+                entry->dev == run_dev &&
+                entry->ino == run_ino &&
+                run_len <= SINK_COALESCE_CAP - entry->len) {
+                if (run_end - run_start == 1u) {
+                    const sink_slot_t *first = comb->batch[run_start];
+                    (void)memcpy(comb->coalesce_buf, first->buf, first->len);
+                }
+                (void)memcpy(comb->coalesce_buf + run_len, entry->buf, entry->len);
+                run_len += entry->len;
+                run_end = idx + 1u;
+                continue;
+            }
+            sink_flush_run(comb, run_start, run_end, run_len, run_fd);
+            run_start = 0u;
+            run_end = 0u;
+            run_len = 0u;
+        }
+
+        if (can_coal) {
+            run_start = idx;
+            run_end = idx + 1u;
+            run_len = entry->len;
+            run_dev = entry->dev;
+            run_ino = entry->ino;
+            run_fd = entry->fd;
+        } else {
+            entry->rc = write_all_fd(entry->fd, entry->buf, entry->len);
+        }
+    }
+
+    if (run_end > run_start) {
+        sink_flush_run(comb, run_start, run_end, run_len, run_fd);
+    }
+}
+
+static sink_slot_t *sink_acquire_thread_slot(bool *out_overflow) {
+    int32_t sid = tls_sink_slot_id;
+    if (sid < 0) {
+        uint32_t allocated = __atomic_fetch_add(&g_sink_slot_count, 1u, __ATOMIC_RELAXED);
+        sid = (allocated < SINK_MAX_SLOTS) ? (int32_t)allocated : (int32_t)SINK_MAX_SLOTS;
+        tls_sink_slot_id = sid;
+    }
+    if ((uint32_t)sid >= SINK_MAX_SLOTS) {
+        *out_overflow = true;
+        (void)pthread_mutex_lock(&g_sink_overflow_mu);
+        return &g_sink_slots[SINK_MAX_SLOTS];
+    }
+    *out_overflow = false;
+    return &g_sink_slots[(uint32_t)sid];
+}
+
+static int sink_submit_and_flush(size_t sink_idx,
+                                 int fd,
+                                 uint64_t dev,
+                                 uint64_t ino,
+                                 const char *buf,
+                                 size_t len) {
+    sink_combiner_t *comb = &g_sink_comb[sink_idx];
+    sink_slot_t *sentinel = &g_sink_sentinels[sink_idx];
+
+    bool overflow = false;
+    sink_slot_t *slot = sink_acquire_thread_slot(&overflow);
+
+    uint32_t ticket = tls_sink_ticket + 4u;
+    if (ticket == 0u) {
+        ticket = 4u;
+    }
+    tls_sink_ticket = ticket;
+
+    slot->ticket = ticket;
+    slot->next = NULL;
+    slot->handoff = NULL;
+    slot->buf = buf;
+    slot->len = len;
+    slot->dev = dev;
+    slot->ino = ino;
+    slot->fd = fd;
+    slot->rc = 0;
+    __atomic_store_n(&slot->seq, ticket + SINK_SEQ_PENDING, __ATOMIC_RELAXED);
+
+    bool is_leader = false;
+    sink_slot_t *cur = __atomic_load_n(&comb->head, __ATOMIC_RELAXED);
+    for (;;) {
+        if (cur == NULL) {
+            if (__atomic_compare_exchange_n(&comb->head,
+                                            &cur,
+                                            sentinel,
+                                            false,
+                                            __ATOMIC_ACQUIRE,
+                                            __ATOMIC_RELAXED)) {
+                is_leader = true;
+                break;
+            }
+        } else {
+            slot->next = cur;
+            if (__atomic_compare_exchange_n(&comb->head,
+                                            &cur,
+                                            slot,
+                                            false,
+                                            __ATOMIC_RELEASE,
+                                            __ATOMIC_RELAXED)) {
+                is_leader = false;
+                break;
+            }
+        }
+    }
+
+    if (!is_leader) {
+        uint32_t st = ticket + SINK_SEQ_PENDING;
+        for (uint32_t spin = 0u; spin < SINK_SPIN_ITERS; spin++) {
+            st = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
+            if (st != ticket + SINK_SEQ_PENDING) {
+                break;
+            }
+            sink_cpu_relax();
+        }
+        if (st == ticket + SINK_SEQ_PENDING) {
+            uint32_t expected_pending = ticket + SINK_SEQ_PENDING;
+            if (__atomic_compare_exchange_n(&slot->seq,
+                                            &expected_pending,
+                                            ticket + SINK_SEQ_SLEEPING,
+                                            false,
+                                            __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE)) {
+                st = ticket + SINK_SEQ_SLEEPING;
+                while (st == ticket + SINK_SEQ_SLEEPING) {
+                    sink_futex_wait(&slot->seq, ticket + SINK_SEQ_SLEEPING);
+                    st = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
+                }
+            } else {
+                st = expected_pending;
+            }
+        }
+        if (st == ticket + SINK_SEQ_DONE) {
+            int done_rc = slot->rc;
+            if (overflow) {
+                (void)pthread_mutex_unlock(&g_sink_overflow_mu);
+            }
+            return done_rc;
+        }
+    }
+
+    size_t batch_cnt = 0u;
+    if (slot->handoff != NULL && slot->handoff != sentinel) {
+        batch_cnt += sink_collect_chain_fifo(slot->handoff,
+                                             sentinel,
+                                             comb->batch,
+                                             SINK_BATCH_CAP - 1u);
+        slot->handoff = NULL;
+    }
+    comb->batch[batch_cnt] = slot;
+    batch_cnt++;
+
+    if (__atomic_load_n(&comb->head, __ATOMIC_RELAXED) != sentinel) {
+        sink_slot_t *extra = __atomic_exchange_n(&comb->head, sentinel, __ATOMIC_ACQ_REL);
+        if (extra != NULL && extra != sentinel && batch_cnt < SINK_BATCH_CAP) {
+            batch_cnt += sink_collect_chain_fifo(extra,
+                                                 sentinel,
+                                                 comb->batch + batch_cnt,
+                                                 SINK_BATCH_CAP - batch_cnt);
+        }
+    }
+
+    sink_exec_batch(comb, batch_cnt);
+    int self_rc = slot->rc;
+
+    for (size_t idx = 0u; idx < batch_cnt; idx++) {
+        sink_slot_t *peer = comb->batch[idx];
+        if (peer == NULL || peer == slot) {
+            continue;
+        }
+        uint32_t pt = peer->ticket;
+        uint32_t prev_st = __atomic_exchange_n(&peer->seq,
+                                               pt + SINK_SEQ_DONE,
+                                               __ATOMIC_RELEASE);
+        if (prev_st == pt + SINK_SEQ_SLEEPING) {
+            sink_futex_wake(&peer->seq, 1);
+        }
+    }
+
+    sink_slot_t *expected_head = sentinel;
+    if (!__atomic_compare_exchange_n(&comb->head,
+                                     &expected_head,
+                                     NULL,
+                                     false,
+                                     __ATOMIC_RELEASE,
+                                     __ATOMIC_ACQUIRE)) {
+        sink_slot_t *stolen = __atomic_exchange_n(&comb->head, sentinel, __ATOMIC_ACQ_REL);
+        if (stolen != NULL && stolen != sentinel) {
+            stolen->handoff = stolen->next;
+            uint32_t nt = stolen->ticket;
+            uint32_t prev_st = __atomic_exchange_n(&stolen->seq,
+                                                   nt + SINK_SEQ_PROMOTED,
+                                                   __ATOMIC_RELEASE);
+            if (prev_st == nt + SINK_SEQ_SLEEPING) {
+                sink_futex_wake(&stolen->seq, 1);
+            }
+        } else {
+            sink_slot_t *cleanup_expected = sentinel;
+            (void)__atomic_compare_exchange_n(&comb->head,
+                                              &cleanup_expected,
+                                              NULL,
+                                              false,
+                                              __ATOMIC_RELEASE,
+                                              __ATOMIC_RELAXED);
+        }
+    }
+
+    if (overflow) {
+        (void)pthread_mutex_unlock(&g_sink_overflow_mu);
+    }
+    return self_rc;
+}
+
+static int sink_write_dispatch(const sink_writer_t *w, size_t sink_idx, const char *buf, size_t len) {
+    if (!w->use_lock) {
+        return write_all_fd(w->fds[sink_idx], buf, len);
+    }
+    return sink_submit_and_flush(sink_idx, w->fds[sink_idx],
+                                 w->devs[sink_idx], w->inos[sink_idx], buf, len);
 }
 
 static size_t format_u32_dec(uint32_t val, char *out) {
@@ -141,6 +483,8 @@ int sink_writer_init(sink_writer_t *w, const char *sink_dir, size_t batch_cap,
 
     for (size_t k = 0u; k < (size_t)SINK_FILE_COUNT; k++) {
         w->fds[k] = -1;
+        w->devs[k] = 0u;
+        w->inos[k] = 0u;
         w->batch_bufs[k] = NULL;
         w->batch_len[k] = 0u;
     }
@@ -169,6 +513,12 @@ int sink_writer_init(sink_writer_t *w, const char *sink_dir, size_t batch_cap,
         }
         w->fds[k] = fd;
 
+        struct stat st;
+        if (fstat(fd, &st) == 0) {
+            w->devs[k] = (uint64_t)st.st_dev;
+            w->inos[k] = (uint64_t)st.st_ino;
+        }
+
         char *buf = (char *)alloc_aligned(cap, (size_t)64u);
         if (buf == NULL) {
             sink_writer_close(w);
@@ -190,6 +540,8 @@ void sink_writer_close(sink_writer_t *w) {
             (void)close(w->fds[k]);
             w->fds[k] = -1;
         }
+        w->devs[k] = 0u;
+        w->inos[k] = 0u;
         w->batch_bufs[k] = NULL;
         w->batch_len[k] = 0u;
     }
@@ -239,8 +591,7 @@ int sink_stage_matches(sink_writer_t *w,
         }
 
         if (w->batch_len[s] > w->batch_cap - line_len) {
-            if (sink_write_locked((size_t)s, w->fds[s], w->batch_bufs[s],
-                                  w->batch_len[s], w->use_lock) != 0) {
+            if (sink_write_dispatch(w, (size_t)s, w->batch_bufs[s], w->batch_len[s]) != 0) {
                 return -1;
             }
             w->batch_len[s] = 0u;
@@ -279,8 +630,7 @@ int sink_flush_all(sink_writer_t *w) {
                 rc = -1;
                 continue;
             }
-            if (sink_write_locked(k, w->fds[k], w->batch_bufs[k],
-                                  w->batch_len[k], w->use_lock) != 0) {
+            if (sink_write_dispatch(w, k, w->batch_bufs[k], w->batch_len[k]) != 0) {
                 rc = -1;
                 continue;
             }

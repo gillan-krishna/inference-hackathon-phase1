@@ -33,6 +33,8 @@ typedef struct store_cache_set {
 typedef struct store_bg_state {
     uint64_t next_idx;
     uint64_t advise_pos;
+    unsigned char *scan_buf;
+    size_t scan_buf_cap;
     pthread_t thread;
     uint32_t worker_count;
     bool thread_started;
@@ -46,6 +48,10 @@ typedef struct entity_store {
     uint64_t index_offset;
     uint64_t records_offset;
     uint64_t file_size;
+    uint64_t key_min;
+    uint64_t key_max;
+    uint32_t prefix_shift;
+    bool use_avx2;
     const store_index_entry_t *index_entries;
     uint32_t *prefix_hi;
     store_cache_set_t *cache;

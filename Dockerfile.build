@@ -26,8 +26,8 @@ RUN set -eu; \
         --disable-ocsp --disable-ocspstapling --disable-ocspstapling2 \
         --disable-ocsp-responder --disable-crl --disable-crl-monitor \
         --disable-examples --disable-crypttests --disable-benchmark \
-        CFLAGS="-O3 -DNDEBUG -fPIC -ffunction-sections -fdata-sections -DWOLFSSL_NO_GETPID -DWC_RNG_SEED_CB"; \
-    make -j4; \
+        CFLAGS="-O3 -march=x86-64-v3 -DNDEBUG -fPIC -ffunction-sections -fdata-sections -DWOLFSSL_NO_GETPID -DWC_RNG_SEED_CB"; \
+    make -j"$(nproc)"; \
     make install
 
 RUN set -eu; \
@@ -36,8 +36,8 @@ RUN set -eu; \
     AR=gcc-ar RANLIB=gcc-ranlib NM=gcc-nm \
     ./configure --disable-dependency-tracking --prefix=/opt/deps \
         --enable-lib-only --enable-static --disable-shared \
-        CFLAGS="-O3 -DNDEBUG -flto=auto -ffat-lto-objects -ffunction-sections -fdata-sections"; \
-    make -j4; \
+        CFLAGS="-O3 -march=x86-64-v3 -DNDEBUG -flto=auto -ffat-lto-objects -ffunction-sections -fdata-sections"; \
+    make -j"$(nproc)"; \
     make install
 
 RUN set -eu; \
@@ -50,8 +50,8 @@ RUN set -eu; \
         --disable-dependency-tracking --prefix=/opt/deps \
         --enable-lib-only --enable-static --disable-shared \
         --with-wolfssl --without-openssl \
-        CFLAGS="-O3 -DNDEBUG -flto=auto -ffat-lto-objects -ffunction-sections -fdata-sections"; \
-    make -j4; \
+        CFLAGS="-O3 -march=x86-64-v3 -DNDEBUG -flto=auto -ffat-lto-objects -ffunction-sections -fdata-sections"; \
+    make -j"$(nproc)"; \
     make install
 
 FROM deps AS build
@@ -59,7 +59,7 @@ COPY Makefile hackathon.toml ./
 COPY vendor ./vendor
 COPY include ./include
 COPY src ./src
-RUN make -j4 DEPS_PREFIX=/opt/deps release
+RUN make -j"$(nproc)" DEPS_PREFIX=/opt/deps release
 
 FROM scratch
 COPY --from=build /src/build/server /server

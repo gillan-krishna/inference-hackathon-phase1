@@ -30,49 +30,26 @@
 #define ALLOC_MAX_MEM_MB 2048u
 #define ALLOC_BYTES_PER_MIB ((size_t)1024u * (size_t)1024u)
 #define ALLOC_ARENA_ALIGN ((size_t)64u)
-#define ALLOC_PAGE_SIZE ((size_t)4096u)
-#define ALLOC_SPAN_HDR_SIZE ((size_t)64u)
 
 #define ALLOC_HDR_SIZE ((size_t)16u)
 #define ALLOC_MAGIC_SLAB ((uint16_t)0x534Cu)
-#define ALLOC_MAGIC_SPAN ((uint16_t)0x5350u)
 #define ALLOC_MAGIC_HEAP ((uint16_t)0x4850u)
 #define ALLOC_NUM_CLASSES 36u
-#define ALLOC_RECLAIM_MIN_CLASS 12u /* >= 1280 B: connection/handshake classes only */
-#define ALLOC_EMPTY_CACHE_MAX 2u
 #define ALLOC_MAX_POOLS 128u
 
 typedef struct alloc_hdr {
     uint16_t magic;
     uint8_t class_idx;
     uint8_t pool_id;
-    uint32_t span_off;
+    uint32_t reserved;
     uint64_t req_size;
 } alloc_hdr_t;
 
 _Static_assert(sizeof(alloc_hdr_t) == ALLOC_HDR_SIZE, "alloc_hdr_t must be 16 bytes");
 _Static_assert(offsetof(alloc_hdr_t, req_size) == 8u, "alloc_hdr_t req_size offset must be 8 bytes");
 
-typedef struct slab_span {
-    struct slab_span *prev;
-    struct slab_span *next;
-    unsigned char *free_head;
-    size_t span_bytes;
-    uint32_t live_count;
-    uint32_t total_count;
-    uint16_t class_idx;
-    uint16_t pool_id;
-    bool in_partial;
-    bool from_mmap;
-} slab_span_t;
-
-_Static_assert(sizeof(slab_span_t) <= ALLOC_SPAN_HDR_SIZE, "slab_span_t must fit in 64 bytes");
-
 typedef struct alloc_pool {
-    _Alignas(64) unsigned char *local_free[ALLOC_RECLAIM_MIN_CLASS];
-    _Alignas(64) slab_span_t *partial_head[ALLOC_NUM_CLASSES];
-    _Alignas(64) slab_span_t *empty_cache[ALLOC_NUM_CLASSES];
-    uint8_t empty_count[ALLOC_NUM_CLASSES];
+    _Alignas(64) unsigned char *local_free[ALLOC_NUM_CLASSES];
     _Alignas(64) unsigned char *remote_free[ALLOC_NUM_CLASSES];
 } alloc_pool_t;
 
@@ -99,8 +76,6 @@ static uint32_t g_pool_gen = 1u;
 
 static _Thread_local int32_t tls_pool_id = -1;
 static _Thread_local uint32_t tls_pool_gen = 0u;
-
-static void drain_span_remote_list(alloc_pool_t *pool, uint32_t cidx);
 
 static size_t detect_cgroup_default_mb(void) {
 #ifdef __linux__
@@ -157,24 +132,6 @@ static size_t parse_mem_mb(const char *env_val) {
     return (size_t)parsed;
 }
 
-static void destroy_span(slab_span_t *span) {
-    if (span == NULL) {
-        return;
-    }
-    size_t sz = span->span_bytes;
-    bool from_mmap = span->from_mmap;
-    ALLOC_ASAN_UNPOISON(span, sz);
-#ifdef __linux__
-    if (from_mmap) {
-        (void)munmap(span, sz);
-        return;
-    }
-#else
-    (void)from_mmap;
-    (void)sz;
-#endif
-}
-
 void alloc_init(void) {
     if (g_arena_base != NULL) {
         return;
@@ -193,6 +150,9 @@ void alloc_init(void) {
     void *mapped = mmap(NULL, cap_bytes, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, (off_t)0);
     if (mapped != MAP_FAILED) {
+#ifdef MADV_HUGEPAGE
+        (void)madvise(mapped, cap_bytes, MADV_HUGEPAGE);
+#endif
         buf = (unsigned char *)mapped;
         used_mmap = true;
     }
@@ -227,32 +187,6 @@ void alloc_init(void) {
 }
 
 void alloc_shutdown(void) {
-    uint32_t n_pools = __atomic_load_n(&g_pool_count, __ATOMIC_ACQUIRE);
-    if (n_pools > ALLOC_MAX_POOLS) {
-        n_pools = ALLOC_MAX_POOLS;
-    }
-    for (uint32_t p = 0u; p < n_pools; p++) {
-        alloc_pool_t *pool = &g_pools[p];
-        for (uint32_t c = ALLOC_RECLAIM_MIN_CLASS; c < ALLOC_NUM_CLASSES; c++) {
-            drain_span_remote_list(pool, c);
-            slab_span_t *ec = pool->empty_cache[c];
-            while (ec != NULL) {
-                slab_span_t *next = ec->next;
-                destroy_span(ec);
-                ec = next;
-            }
-            pool->empty_cache[c] = NULL;
-            pool->empty_count[c] = 0u;
-            slab_span_t *sp = pool->partial_head[c];
-            while (sp != NULL) {
-                slab_span_t *next = sp->next;
-                destroy_span(sp);
-                sp = next;
-            }
-            pool->partial_head[c] = NULL;
-        }
-    }
-
     if (g_arena_base != NULL) {
         ALLOC_ASAN_UNPOISON(g_arena_base, g_arena_cap);
 #ifdef __linux__
@@ -322,9 +256,9 @@ size_t alloc_used_bytes(void) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Hybrid Per-Thread Slab Pool:                                              */
-/*   - Classes 0..11 (32..1024 B): zero-syscall arena-backed LIFO slabs      */
-/*   - Classes 12..35 (1280..65536 B): page-backed spans with OS reclamation */
+/* Zero-Syscall Per-Thread 36-Class Quarter-Step LIFO Slab Pool:             */
+/*   - Classes 0..35 (32..65536 B, <=12.5% waste): arena-backed LIFO slabs   */
+/*   - Zero mmap/munmap syscalls & zero TLB shootdowns in the hot path       */
 /* ------------------------------------------------------------------------- */
 
 static int32_t size_to_class(size_t size) {
@@ -349,23 +283,15 @@ static int32_t size_to_class(size_t size) {
     return (int32_t)(4u + ((msb - 8u) * 4u) + sub);
 }
 
-static size_t small_refill_count(uint32_t class_idx) {
+static size_t slab_refill_count(uint32_t class_idx) {
     size_t cap = k_class_caps[class_idx];
+    if (cap > 4096u) {
+        return 1u;
+    }
     size_t stride = ALLOC_HDR_SIZE + cap;
     size_t target = (cap > 512u) ? 32768u : 16384u;
     size_t cnt = target / stride;
     return (cnt > 0u) ? cnt : 1u;
-}
-
-static size_t large_span_bytes(uint32_t class_idx) {
-    size_t cap = k_class_caps[class_idx];
-    size_t stride = ALLOC_HDR_SIZE + cap;
-    size_t target = (cap > 32768u) ? (ALLOC_SPAN_HDR_SIZE + stride) : 65536u;
-    size_t min_bytes = ALLOC_SPAN_HDR_SIZE + stride;
-    if (target < min_bytes) {
-        target = min_bytes;
-    }
-    return (target + ALLOC_PAGE_SIZE - 1u) & ~(ALLOC_PAGE_SIZE - 1u);
 }
 
 static void write_hdr(unsigned char *payload, const alloc_hdr_t *hdr) {
@@ -405,10 +331,10 @@ static int32_t get_thread_pool_id(void) {
     return tls_pool_id;
 }
 
-static unsigned char *refill_small_class(alloc_pool_t *pool, uint16_t pool_id, uint32_t class_idx) {
+static unsigned char *refill_slab_class(alloc_pool_t *pool, uint16_t pool_id, uint32_t class_idx) {
     size_t cap = k_class_caps[class_idx];
     size_t stride = ALLOC_HDR_SIZE + cap;
-    size_t count = small_refill_count(class_idx);
+    size_t count = slab_refill_count(class_idx);
 
     unsigned char *chunk = (unsigned char *)alloc_aligned(count * stride, ALLOC_ARENA_ALIGN);
     if (chunk == NULL && count > 1u) {
@@ -423,7 +349,7 @@ static unsigned char *refill_small_class(alloc_pool_t *pool, uint16_t pool_id, u
     hdr.magic = ALLOC_MAGIC_SLAB;
     hdr.class_idx = (uint8_t)class_idx;
     hdr.pool_id = (uint8_t)pool_id;
-    hdr.span_off = 0u;
+    hdr.reserved = 0u;
     hdr.req_size = 0u;
 
     unsigned char *head = pool->local_free[class_idx];
@@ -442,140 +368,6 @@ static unsigned char *refill_small_class(alloc_pool_t *pool, uint16_t pool_id, u
     return first_payload;
 }
 
-static void link_partial_span(alloc_pool_t *pool, uint32_t cidx, slab_span_t *span) {
-    if (span->in_partial) {
-        return;
-    }
-    slab_span_t *old = pool->partial_head[cidx];
-    span->prev = NULL;
-    span->next = old;
-    if (old != NULL) {
-        old->prev = span;
-    }
-    pool->partial_head[cidx] = span;
-    span->in_partial = true;
-}
-
-static void unlink_partial_span(alloc_pool_t *pool, uint32_t cidx, slab_span_t *span) {
-    if (!span->in_partial) {
-        return;
-    }
-    if (span->prev != NULL) {
-        span->prev->next = span->next;
-    } else if (pool->partial_head[cidx] == span) {
-        pool->partial_head[cidx] = span->next;
-    }
-    if (span->next != NULL) {
-        span->next->prev = span->prev;
-    }
-    span->prev = NULL;
-    span->next = NULL;
-    span->in_partial = false;
-}
-
-static slab_span_t *create_span(uint16_t pool_id, uint32_t cidx) {
-    size_t cap = k_class_caps[cidx];
-    size_t stride = ALLOC_HDR_SIZE + cap;
-    size_t span_bytes = large_span_bytes(cidx);
-    size_t count = (span_bytes - ALLOC_SPAN_HDR_SIZE) / stride;
-    if (count == 0u) {
-        return NULL;
-    }
-
-    unsigned char *raw = NULL;
-    bool from_mmap = false;
-#ifdef __linux__
-    void *mapped = mmap(NULL, span_bytes, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS, -1, (off_t)0);
-    if (mapped != MAP_FAILED) {
-        raw = (unsigned char *)mapped;
-        from_mmap = true;
-    }
-#endif
-    if (raw == NULL) {
-        raw = (unsigned char *)alloc_aligned(span_bytes, ALLOC_ARENA_ALIGN);
-        if (raw == NULL) {
-            return NULL;
-        }
-    }
-
-    slab_span_t *span = (slab_span_t *)(void *)raw;
-    span->prev = NULL;
-    span->next = NULL;
-    span->span_bytes = span_bytes;
-    span->live_count = 0u;
-    span->total_count = (uint32_t)count;
-    span->class_idx = (uint16_t)cidx;
-    span->pool_id = pool_id;
-    span->in_partial = false;
-    span->from_mmap = from_mmap;
-
-    unsigned char *head = NULL;
-    for (size_t i = count; i > 0u; i--) {
-        size_t blk_off = ALLOC_SPAN_HDR_SIZE + ((i - 1u) * stride);
-        unsigned char *payload = raw + blk_off + ALLOC_HDR_SIZE;
-        alloc_hdr_t hdr;
-        hdr.magic = ALLOC_MAGIC_SPAN;
-        hdr.class_idx = (uint8_t)cidx;
-        hdr.pool_id = (uint8_t)pool_id;
-        hdr.span_off = (uint32_t)(blk_off + ALLOC_HDR_SIZE);
-        hdr.req_size = 0u;
-        write_hdr(payload, &hdr);
-        store_next_ptr(payload, head);
-        ALLOC_ASAN_POISON(payload, cap);
-        head = payload;
-    }
-    span->free_head = head;
-    return span;
-}
-
-static void local_free_span_block(alloc_pool_t *pool, unsigned char *payload, const alloc_hdr_t *hdr) {
-    uint32_t cidx = (uint32_t)hdr->class_idx;
-    size_t cap = k_class_caps[cidx];
-    uintptr_t span_addr = (uintptr_t)payload - (uintptr_t)hdr->span_off;
-    slab_span_t *span = (slab_span_t *)span_addr;
-
-    store_next_ptr(payload, span->free_head);
-    ALLOC_ASAN_POISON(payload, cap);
-    span->free_head = payload;
-
-    if (span->live_count > 0u) {
-        span->live_count--;
-    }
-
-    if (span->live_count == 0u) {
-        unlink_partial_span(pool, cidx, span);
-        if (pool->empty_count[cidx] < ALLOC_EMPTY_CACHE_MAX) {
-            span->prev = NULL;
-            span->next = pool->empty_cache[cidx];
-            pool->empty_cache[cidx] = span;
-            pool->empty_count[cidx]++;
-        } else {
-            destroy_span(span);
-        }
-        return;
-    }
-
-    if (!span->in_partial) {
-        link_partial_span(pool, cidx, span);
-    }
-}
-
-static void drain_span_remote_list(alloc_pool_t *pool, uint32_t cidx) {
-    if (__builtin_expect(__atomic_load_n(&pool->remote_free[cidx], __ATOMIC_RELAXED) == NULL, 1)) {
-        return;
-    }
-    unsigned char *cur = __atomic_exchange_n(&pool->remote_free[cidx], NULL, __ATOMIC_ACQ_REL);
-    while (cur != NULL) {
-        unsigned char *next = load_next_ptr(cur);
-        alloc_hdr_t hdr = read_hdr(cur);
-        if (hdr.magic == ALLOC_MAGIC_SPAN && hdr.class_idx < ALLOC_NUM_CLASSES) {
-            local_free_span_block(pool, cur, &hdr);
-        }
-        cur = next;
-    }
-}
-
 static void *heap_fallback_malloc(size_t size) {
     if (size > SIZE_MAX - ALLOC_HDR_SIZE) {
         return NULL;
@@ -588,7 +380,7 @@ static void *heap_fallback_malloc(size_t size) {
     hdr.magic = ALLOC_MAGIC_HEAP;
     hdr.class_idx = 0u;
     hdr.pool_id = 0u;
-    hdr.span_off = 0u;
+    hdr.reserved = 0u;
     hdr.req_size = (uint64_t)size;
     unsigned char *payload = raw + ALLOC_HDR_SIZE;
     write_hdr(payload, &hdr);
@@ -609,56 +401,23 @@ void *alloc_pool_malloc(size_t size) {
 
     uint32_t cidx = (uint32_t)cls;
     alloc_pool_t *pool = &g_pools[(uint32_t)pid];
-    unsigned char *payload;
+    unsigned char *payload = pool->local_free[cidx];
 
-    if (__builtin_expect(cidx < ALLOC_RECLAIM_MIN_CLASS, 1)) {
-        payload = pool->local_free[cidx];
-        if (payload == NULL) {
-            unsigned char *remote = NULL;
-            if (__builtin_expect(__atomic_load_n(&pool->remote_free[cidx], __ATOMIC_RELAXED) != NULL, 0)) {
-                remote = __atomic_exchange_n(&pool->remote_free[cidx], NULL, __ATOMIC_ACQ_REL);
-            }
-            if (remote != NULL) {
-                payload = remote;
-                pool->local_free[cidx] = load_next_ptr(remote);
-            } else {
-                payload = refill_small_class(pool, (uint16_t)pid, cidx);
-                if (payload == NULL) {
-                    return heap_fallback_malloc(req);
-                }
-            }
-        } else {
-            pool->local_free[cidx] = load_next_ptr(payload);
-        }
+    if (__builtin_expect(payload != NULL, 1)) {
+        pool->local_free[cidx] = load_next_ptr(payload);
     } else {
-        slab_span_t *span = pool->partial_head[cidx];
-        if (__builtin_expect(span == NULL, 0)) {
-            drain_span_remote_list(pool, cidx);
-            span = pool->partial_head[cidx];
-            if (span == NULL) {
-                if (pool->empty_cache[cidx] != NULL) {
-                    span = pool->empty_cache[cidx];
-                    pool->empty_cache[cidx] = span->next;
-                    span->next = NULL;
-                    span->prev = NULL;
-                    if (pool->empty_count[cidx] > 0u) {
-                        pool->empty_count[cidx]--;
-                    }
-                    link_partial_span(pool, cidx, span);
-                } else {
-                    span = create_span((uint16_t)pid, cidx);
-                    if (span == NULL) {
-                        return heap_fallback_malloc(req);
-                    }
-                    link_partial_span(pool, cidx, span);
-                }
-            }
+        unsigned char *remote = NULL;
+        if (__builtin_expect(__atomic_load_n(&pool->remote_free[cidx], __ATOMIC_RELAXED) != NULL, 0)) {
+            remote = __atomic_exchange_n(&pool->remote_free[cidx], NULL, __ATOMIC_ACQ_REL);
         }
-        payload = span->free_head;
-        span->free_head = load_next_ptr(payload);
-        span->live_count++;
-        if (span->free_head == NULL) {
-            unlink_partial_span(pool, cidx, span);
+        if (remote != NULL) {
+            payload = remote;
+            pool->local_free[cidx] = load_next_ptr(remote);
+        } else {
+            payload = refill_slab_class(pool, (uint16_t)pid, cidx);
+            if (payload == NULL) {
+                return heap_fallback_malloc(req);
+            }
         }
     }
 
@@ -696,7 +455,7 @@ void alloc_pool_free(void *ptr) {
         free(payload - ALLOC_HDR_SIZE);
         return;
     }
-    if ((hdr.magic != ALLOC_MAGIC_SLAB && hdr.magic != ALLOC_MAGIC_SPAN) ||
+    if (hdr.magic != ALLOC_MAGIC_SLAB ||
         hdr.class_idx >= ALLOC_NUM_CLASSES ||
         hdr.pool_id >= ALLOC_MAX_POOLS) {
         return;
@@ -707,14 +466,10 @@ void alloc_pool_free(void *ptr) {
     alloc_pool_t *owner = &g_pools[(uint32_t)hdr.pool_id];
 
     if (__builtin_expect(my_pid == (int32_t)hdr.pool_id, 1)) {
-        if (__builtin_expect(hdr.magic == ALLOC_MAGIC_SLAB, 1)) {
-            size_t cap = k_class_caps[cidx];
-            store_next_ptr(payload, owner->local_free[cidx]);
-            ALLOC_ASAN_POISON(payload, cap);
-            owner->local_free[cidx] = payload;
-            return;
-        }
-        local_free_span_block(owner, payload, &hdr);
+        size_t cap = k_class_caps[cidx];
+        store_next_ptr(payload, owner->local_free[cidx]);
+        ALLOC_ASAN_POISON(payload, cap);
+        owner->local_free[cidx] = payload;
         return;
     }
 
@@ -746,7 +501,7 @@ void *alloc_pool_realloc(void *ptr, size_t size) {
     unsigned char *payload = (unsigned char *)ptr;
     alloc_hdr_t hdr = read_hdr(payload);
 
-    if ((hdr.magic == ALLOC_MAGIC_SLAB || hdr.magic == ALLOC_MAGIC_SPAN) &&
+    if (hdr.magic == ALLOC_MAGIC_SLAB &&
         hdr.class_idx < ALLOC_NUM_CLASSES) {
         size_t cap = k_class_caps[hdr.class_idx];
         if (size <= cap) {
