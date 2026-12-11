@@ -2692,7 +2692,10 @@ static inline void refresh_worker_manifest(tr_worker_t *w)
 static void drain_rx_socket(tr_worker_t *w, uint64_t now)
 {
     refresh_worker_manifest(w);
-    for (int round = 0; round < 8; round++) {
+    const int max_rounds = (w->worker_count > 1u) ? 4 : 8;
+    const uint32_t resp_flush_thresh = (w->worker_count > 1u) ? 64u : (TR_PENDING_RESP_CAP / 2u);
+    const uint32_t dirty_flush_thresh = (w->worker_count > 1u) ? 64u : 128u;
+    for (int round = 0; round < max_rounds; round++) {
         int nmsgs = recvmmsg(w->udp_fd, w->rx_msgs, (unsigned int)TR_IO_BATCH, MSG_DONTWAIT, NULL);
         if (nmsgs < 0) {
             if (errno == EINTR) {
@@ -2717,11 +2720,11 @@ static void drain_rx_socket(tr_worker_t *w, uint64_t now)
             w->rx_msgs[i].msg_len = 0u;
         }
 
-        if (w->pending_resp_count >= (TR_PENDING_RESP_CAP / 2u)) {
+        if (w->pending_resp_count >= resp_flush_thresh) {
             flush_pending_responses(w);
             flush_all_dirty(w, now);
             now = monotonic_ns();
-        } else if (w->pending_resp_count == 0u && w->dirty_count >= 128u) {
+        } else if (w->pending_resp_count == 0u && w->dirty_count >= dirty_flush_thresh) {
             /* Pure handshake/ACK burst: flush ServerHello/ACKs without touching sinks. */
             flush_all_dirty(w, now);
             now = monotonic_ns();
