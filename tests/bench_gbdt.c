@@ -104,13 +104,20 @@ static void bench_workload(const char *label,
 
     double *feats = (double *)alloc_aligned((size_t)nfeat * sizeof(double), 64u);
     for (uint32_t f = 0u; f < nfeat; f++) {
-        feats[f] = ((f % 20u) == 0u) ? (double)NAN : rand_u(-10.0, 10.0);
+        if (force_fb && (f % 4u) == 0u) {
+            feats[f] = 0.0; /* 25% zeros -> NaN under missing_type=ZERO */
+        } else {
+            feats[f] = ((f % 20u) == 0u) ? (double)NAN : rand_u(-10.0, 10.0);
+        }
     }
 
     double out[GBDT_MAX_CLASSES];
     /* Warmup */
     for (uint32_t i = 0u; i < 200u; i++) {
-        feats[i % nfeat] = rand_u(-10.0, 10.0);
+        uint32_t fi = i % nfeat;
+        if (!(force_fb && (fi % 4u) == 0u)) {
+            feats[fi] = rand_u(-10.0, 10.0);
+        }
         if (pool != NULL) {
             gbdt_predict_sharded(&m, feats, out, pool);
         } else {
@@ -121,7 +128,10 @@ static void bench_workload(const char *label,
     double sink = 0.0;
     uint64_t t0 = now_ns();
     for (uint32_t i = 0u; i < iters; i++) {
-        feats[i % nfeat] = rand_u(-10.0, 10.0);
+        uint32_t fi = i % nfeat;
+        if (!(force_fb && (fi % 4u) == 0u)) {
+            feats[fi] = rand_u(-10.0, 10.0);
+        }
         if (pool != NULL) {
             gbdt_predict_sharded(&m, feats, out, pool);
         } else {
@@ -222,6 +232,82 @@ static void bench_json_2000(void)
                  "json-2000f-90pct-unused", pos, n_used, n_total, avg_us, fmt_us, sink, rlen_acc);
 }
 
+static void bench_cat_workload(const char *label,
+                               uint32_t ntrees,
+                               uint32_t depth,
+                               uint32_t nfeat,
+                               uint32_t iters,
+                               gbdt_shard_pool_t *pool)
+{
+    uint32_t *bitsets = (uint32_t *)alloc_aligned(64u * sizeof(uint32_t), 64u);
+    for (uint32_t i = 0u; i < 64u; i++) {
+        bitsets[i] = 0x55AA33CCu ^ (i * 0x9E3779B9u);
+    }
+    gbdt_tree_t *trees = (gbdt_tree_t *)alloc_aligned((size_t)ntrees * sizeof(gbdt_tree_t), 64u);
+    double *base_m = (double *)alloc_aligned(sizeof(double), 64u);
+    base_m[0] = 0.0;
+    for (uint32_t t = 0u; t < ntrees; t++) {
+        trees[t] = make_tree(nfeat, 0u, depth, false, false);
+        /* Make root and depth-1 left node categorical splits. */
+        gbdt_node_t *nd = (gbdt_node_t *)(uintptr_t)trees[t].nodes;
+        nd[0].flags |= GBDT_NODE_CAT;
+        nd[0].cat_offset = t & 63u;
+        nd[0].cat_words = 1u;
+        nd[1].flags |= GBDT_NODE_CAT;
+        nd[1].cat_offset = (t + 7u) & 63u;
+        nd[1].cat_words = 1u;
+    }
+
+    gbdt_model_t m;
+    (void)memset(&m, 0, sizeof(m));
+    m.library = GBDT_LIB_LIGHTGBM;
+    m.objective = GBDT_OBJ_BINARY;
+    m.num_classes = 1u;
+    m.num_features = nfeat;
+    m.use_f32_cmp = false;
+    m.base_margins = base_m;
+    m.cat_bitsets = bitsets;
+    m.cat_bitsets_len = 64u;
+
+    uint64_t t_c0 = now_ns();
+    if (gbdt_compile_trees(&m, trees, ntrees) != 0) {
+        (void)fprintf(stderr, "compile failed for %s\n", label);
+        exit(1);
+    }
+    uint64_t t_c1 = now_ns();
+
+    double *feats = (double *)alloc_aligned((size_t)nfeat * sizeof(double), 64u);
+    for (uint32_t f = 0u; f < nfeat; f++) {
+        feats[f] = (double)(f & 31u);
+    }
+    double out[1] = {0.0};
+    for (uint32_t i = 0u; i < 100u; i++) {
+        if (pool != NULL) {
+            gbdt_predict_sharded(&m, feats, out, pool);
+        } else {
+            gbdt_predict(&m, feats, out);
+        }
+    }
+    double sink = 0.0;
+    uint64_t t0 = now_ns();
+    for (uint32_t i = 0u; i < iters; i++) {
+        feats[i % nfeat] = (double)((i * 7u) & 31u);
+        if (pool != NULL) {
+            gbdt_predict_sharded(&m, feats, out, pool);
+        } else {
+            gbdt_predict(&m, feats, out);
+        }
+        sink += out[0];
+    }
+    uint64_t t1 = now_ns();
+    double avg_us = (double)(t1 - t0) / ((double)iters * 1000.0);
+    double rps_1c = 1e6 / avg_us;
+    double compile_ms = (double)(t_c1 - t_c0) / 1e6;
+    (void)printf("%-28s  trees=%4u depth=%u  qs_blk=%2u fb=%4u  compile=%6.2f ms  lat=%7.2f us  1c_rps=%9.0f  (sink=%.3f)\n",
+                 label, ntrees, depth, m.num_qs_blocks, m.num_fallback_trees,
+                 compile_ms, avg_us, rps_1c, sink);
+}
+
 int main(void)
 {
     alloc_init();
@@ -230,11 +316,15 @@ int main(void)
     bench_workload("xgb-med-500t-d6-qs",     GBDT_LIB_XGBOOST,  GBDT_OBJ_BINARY,     1u,  500u, 6u, 128u, false,  5000u, NULL);
     bench_workload("xgb-heavy-3000t-d6-qs",  GBDT_LIB_XGBOOST,  GBDT_OBJ_MULTICLASS, 5u, 3000u, 6u, 256u, false,  1000u, NULL);
     bench_workload("xgb-heavy-3000t-d6-4t",  GBDT_LIB_XGBOOST,  GBDT_OBJ_MULTICLASS, 5u, 3000u, 6u, 256u, false,  1000u, pool);
+    bench_workload("lgb-3000t-d5-qs-1c",     GBDT_LIB_LIGHTGBM, GBDT_OBJ_BINARY,     1u, 3000u, 5u, 128u, false,  1000u, NULL);
+    bench_workload("lgb-3000t-d5-qs-4t",     GBDT_LIB_LIGHTGBM, GBDT_OBJ_BINARY,     1u, 3000u, 5u, 128u, false,  1000u, pool);
     bench_workload("lgb-med-500t-d6-qs",     GBDT_LIB_LIGHTGBM, GBDT_OBJ_BINARY,     1u,  500u, 6u, 128u, false,  5000u, NULL);
     bench_workload("lgb-heavy-3000t-d6-qs",  GBDT_LIB_LIGHTGBM, GBDT_OBJ_MULTICLASS, 5u, 3000u, 6u, 256u, false,  1000u, NULL);
     bench_workload("lgb-heavy-3000t-d6-4t",  GBDT_LIB_LIGHTGBM, GBDT_OBJ_MULTICLASS, 5u, 3000u, 6u, 256u, false,  1000u, pool);
     bench_workload("lgb-deep-500t-d8-fb",    GBDT_LIB_LIGHTGBM, GBDT_OBJ_BINARY,     1u,  500u, 8u, 128u, false,  5000u, NULL);
-    bench_workload("lgb-zero-500t-d6-fb",    GBDT_LIB_LIGHTGBM, GBDT_OBJ_BINARY,     1u,  500u, 6u, 128u, true,   5000u, NULL);
+    bench_workload("lgb-zero-500t-d6-sp25",  GBDT_LIB_LIGHTGBM, GBDT_OBJ_BINARY,     1u,  500u, 6u, 128u, true,   5000u, NULL);
+    bench_cat_workload("lgb-cat-2000t-d6-1c", 2000u, 6u, 128u, 1000u, NULL);
+    bench_cat_workload("lgb-cat-2000t-d6-4t", 2000u, 6u, 128u, 1000u, pool);
     bench_json_2000();
     gbdt_shard_pool_destroy(pool);
     alloc_shutdown();

@@ -93,6 +93,8 @@ typedef struct gbdt_tree {
     const gbdt_node_t *nodes;
     uint32_t num_nodes;
     uint32_t class_idx;
+    uint8_t max_depth;
+    uint8_t pad[3];
 } gbdt_tree_t;
 
 typedef struct gbdt_qs_feat_slice {

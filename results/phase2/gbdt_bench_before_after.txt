@@ -43,3 +43,22 @@ lgb-heavy-3000t-d6-4t         trees=3000 depth=6  qs_blk= 0 fb=   0  compile=  9
 lgb-deep-500t-d8-fb           trees= 500 depth=8  qs_blk= 0 fb=   0  compile=  4.25 ms  lat=  10.53 us  1c_rps=    94949  (sink=2835.405)
 lgb-zero-500t-d6-fb           trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  1.59 ms  lat=   6.80 us  1c_rps=   147058  (sink=1941.772)
 json-2000f-90pct-unused       bytes=50568 feats= 200/2000  extract= 38.27 us  fmt32c= 1.39 us  (sink=1436203.50, r=6980000)
+
+== Iter 4 (Sprint 3: BFS 8-Way Categorical + Universal 4-Backend Sharding + Multi-Pool Transport + QS <=256t Routing + Branchless NaN) ==
+# Before Sprint 3 on new workloads:
+#   lgb-3000t-d5-qs-1c:   175.41 us (compile 24.23 ms)  | lgb-3000t-d5-qs-4t:  186.56 us
+#   lgb-cat-2000t-d6-1c:   86.02 us                     | lgb-cat-2000t-d6-4t:  82.53 us
+xgb-small-100t-d5-qs          trees= 100 depth=5  qs_blk= 2 fb=   0  compile=  0.84 ms  lat=   1.76 us  1c_rps=   568445  (sink=9163.252)
+xgb-med-500t-d6-qs            trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  0.61 ms  lat=   7.63 us  1c_rps=   131102  (sink=2190.091)
+xgb-heavy-3000t-d6-qs         trees=3000 depth=6  qs_blk= 0 fb=   0  compile= 23.52 ms  lat=  99.20 us  1c_rps=    10080  (sink=214.321)
+xgb-heavy-3000t-d6-4t         trees=3000 depth=6  qs_blk= 0 fb=   0  compile= 18.71 ms  lat=  14.87 us  1c_rps=    67259  (sink=349.422)
+lgb-3000t-d5-qs-1c            trees=3000 depth=5  qs_blk= 0 fb=   0  compile=  2.02 ms  lat=  95.76 us  1c_rps=    10443  (sink=373.366)
+lgb-3000t-d5-qs-4t            trees=3000 depth=5  qs_blk= 0 fb=   0  compile=  1.87 ms  lat=  11.25 us  1c_rps=    88865  (sink=510.305)
+lgb-med-500t-d6-qs            trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  0.72 ms  lat=   7.07 us  1c_rps=   141437  (sink=2701.825)
+lgb-heavy-3000t-d6-qs         trees=3000 depth=6  qs_blk= 0 fb=   0  compile=  5.69 ms  lat= 118.91 us  1c_rps=     8410  (sink=214.567)
+lgb-heavy-3000t-d6-4t         trees=3000 depth=6  qs_blk= 0 fb=   0  compile=  8.14 ms  lat=  16.75 us  1c_rps=    59714  (sink=48.410)
+lgb-deep-500t-d8-fb           trees= 500 depth=8  qs_blk= 0 fb=   0  compile=  4.08 ms  lat=  10.86 us  1c_rps=    92065  (sink=2141.867)
+lgb-zero-500t-d6-sp25         trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  0.45 ms  lat=   7.59 us  1c_rps=   131795  (sink=2038.273)
+lgb-cat-2000t-d6-1c           trees=2000 depth=6  qs_blk= 0 fb=2000  compile=  5.78 ms  lat=  89.70 us  1c_rps=    11149  (sink=283.782)
+lgb-cat-2000t-d6-4t           trees=2000 depth=6  qs_blk= 0 fb=2000  compile=  6.77 ms  lat=  13.17 us  1c_rps=    75931  (sink=715.441)
+json-2000f-90pct-unused       bytes=50505 feats= 200/2000  extract= 37.22 us  fmt32c= 1.39 us  (sink=-1808883.00, r=6980000)

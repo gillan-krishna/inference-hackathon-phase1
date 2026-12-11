@@ -3233,9 +3233,21 @@ int transport_run(const transport_deps_t *deps)
     size_t avail = (cap > used) ? (cap - used) : 0u;
     size_t budget_per_worker = ((avail * 3u) / 4u) / (size_t)worker_count;
 
-    gbdt_shard_pool_t *shard_pool = NULL;
+    gbdt_shard_pool_t *shard_pools[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    uint32_t num_shard_pools = 0u;
     if (deps->models != NULL && deps->models->loaded_count > 0u && worker_count >= 4u) {
-        shard_pool = gbdt_shard_pool_create(3u);
+        uint32_t want = worker_count / 4u;
+        if (want > 8u) {
+            want = 8u;
+        }
+        for (uint32_t p = 0u; p < want; p++) {
+            shard_pools[p] = gbdt_shard_pool_create(3u);
+            if (shard_pools[p] != NULL) {
+                num_shard_pools++;
+            } else {
+                break;
+            }
+        }
     }
 
     for (uint32_t i = 0u; i < worker_count; i++) {
@@ -3247,7 +3259,7 @@ int transport_run(const transport_deps_t *deps)
         w->manifest = deps->manifest;
         w->store = deps->store;
         w->models = deps->models;
-        w->shard_pool = shard_pool;
+        w->shard_pool = (num_shard_pools > 0u) ? shard_pools[i % num_shard_pools] : NULL;
         w->stop_flag = deps->stop_flag;
         w->reload_flag = deps->reload_flag;
         w->active_manifest = deps->active_manifest;
@@ -3333,7 +3345,9 @@ int transport_run(const transport_deps_t *deps)
         cleanup_workers_before_run(workers + spawned, worker_count - spawned);
     }
 
-    gbdt_shard_pool_destroy(shard_pool);
+    for (uint32_t p = 0u; p < num_shard_pools; p++) {
+        gbdt_shard_pool_destroy(shard_pools[p]);
+    }
     (void)wolfSSL_Cleanup();
     return (spawned == worker_count) ? 0 : -1;
 }

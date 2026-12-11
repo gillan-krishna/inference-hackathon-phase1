@@ -33,16 +33,18 @@ wsl bash -c "make analyze && \
 
 ## Runs — Phase 2 GBDT Engine & JSON Microbenchmarks (Exact `< 1e-11` Parity)
 
-| Workload | Baseline (`QS <= 64L`) | Iter 2 (8B XGB + Hoist) | **Iter 3 (SoA AVX2 + Sharding + JSON)** | Total Speedup | Raw Output |
+| Workload | Baseline | Iter 2 (8B XGB + Hoist) | **Iter 4 (Sprint 3: All-Backend Sharding + BFS Cat + JSON)** | Total Speedup | Raw Output |
 |---|---:|---:|---:|---:|---|
-| `xgb-small-100t-d5` (binary, 1c) | `2.66 µs` (`376k`/c) | `2.61 µs` | **`1.86 µs` (`536.6k` RPS/c)** | **`1.43×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `xgb-med-500t-d6` (binary, 1c) | `27.21 µs` (`36.8k`/c) | `8.66 µs` | **`7.64 µs` (`130.9k` RPS/c)** | **`3.56×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `xgb-heavy-3000t-d6` (5-class, 1c / 4t) | `314.98 µs` (`3.2k`/c) | `97.80 µs` | **`93.44 µs` (1c) / `14.92 µs` (4t)** | **`3.37×` / `21.1×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `lgb-med-500t-d6` (binary, 1c) | `26.99 µs` (`37.1k`/c) | `7.39 µs` | **`8.26 µs` (`121.1k` RPS/c)** | **`3.27×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `lgb-heavy-3000t-d6` (5-class, 1c / 4t) | `299.93 µs` (`3.3k`/c) | `132.51 µs` | **`117.76 µs` (1c) / `12.62 µs` (4t)** | **`2.55×` / `23.8×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `lgb-deep-500t-d8` (binary, 1c) | `32.64 µs` (`30.6k`/c) | `11.80 µs` | **`10.53 µs` (`94.9k` RPS/c)** | **`3.10×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `lgb-zero-500t-d6` (binary, 1c) | `27.43 µs` (`36.5k`/c) | `7.14 µs` | **`6.80 µs` (`147.1k` RPS/c)** | **`4.03×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `json-2000f-90pct-unused` (50.6 KB) | `60.54 µs` (Iter 2) | `60.54 µs` | **`38.27 µs` (`1.32 GB/s`), `fmt32c 1.39 µs`** | **`1.58×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `xgb-small-100t-d5` (binary, 1c) | `2.66 µs` (`376k`/c) | `2.61 µs` | **`1.76 µs` (`568.4k` RPS/c)** | **`1.51×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `xgb-med-500t-d6` (binary, 1c) | `27.21 µs` (`36.8k`/c) | `8.66 µs` | **`7.63 µs` (`131.1k` RPS/c)** | **`3.57×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `xgb-heavy-3000t-d6` (5-class, 1c / 4t) | `314.98 µs` (`3.2k`/c) | `97.80 µs` | **`99.20 µs` (1c) / `14.87 µs` (4t)** | **`3.18×` / `21.2×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-3000t-d5` (default 31–32L, 1c / 4t) | `175.41 µs` / `186.56 µs` | `186.56 µs` | **`95.76 µs` (1c) / `11.25 µs` (4t)** | **`1.83×` / `16.6×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-med-500t-d6` (binary, 1c) | `26.99 µs` (`37.1k`/c) | `7.39 µs` | **`7.07 µs` (`141.4k` RPS/c)** | **`3.82×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-heavy-3000t-d6` (5-class, 1c / 4t) | `299.93 µs` (`3.3k`/c) | `132.51 µs` | **`118.91 µs` (1c) / `16.75 µs` (4t)** | **`2.52×` / `17.9×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-cat-2000t-d6` (categorical, 1c / 4t) | `86.02 µs` / `82.53 µs` | `82.53 µs` | **`89.70 µs` (1c) / `13.17 µs` (4t)** | **`6.27×` (4t)** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-deep-500t-d8` (binary, 1c) | `32.64 µs` (`30.6k`/c) | `11.80 µs` | **`10.86 µs` (`92.1k` RPS/c)** | **`3.01×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-zero-500t-d6-sp25` (25% zeros, 1c) | `27.43 µs` (`36.5k`/c) | `7.73 µs` | **`7.59 µs` (`131.8k` RPS/c)** | **`3.61×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `json-2000f-90pct-unused` (50.5 KB) | `60.54 µs` (Iter 2) | `60.54 µs` | **`37.22 µs` (`1.36 GB/s`), `fmt32c 1.39 µs`** | **`1.63×`** | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
 
 ## Practice Runs on the Benchmark Host
 *(To be populated from Day P2-0 `benchmark` issue results on `c7i.metal-24xl`.)*

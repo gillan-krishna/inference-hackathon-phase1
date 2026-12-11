@@ -341,6 +341,88 @@ static int cmp_num_tree_depth(const void *a, const void *b)
     return 0;
 }
 
+static int cmp_fb_tree_depth(const void *a, const void *b)
+{
+    const gbdt_tree_t *ta = (const gbdt_tree_t *)a;
+    const gbdt_tree_t *tb = (const gbdt_tree_t *)b;
+    if (ta->max_depth < tb->max_depth) { return -1; }
+    if (ta->max_depth > tb->max_depth) { return 1; }
+    return 0;
+}
+
+static int compile_bfs_fallback_tree(const gbdt_tree_t *src, gbdt_tree_t *dst)
+{
+    uint32_t n = src->num_nodes;
+    if (n == 0u || src->nodes == NULL) {
+        *dst = *src;
+        dst->max_depth = 0u;
+        return 0;
+    }
+    gbdt_node_t *out = (gbdt_node_t *)alloc_aligned((size_t)n * sizeof(gbdt_node_t), 64u);
+    uint32_t *bfs_q = (uint32_t *)alloc_aligned((size_t)n * sizeof(uint32_t), 64u);
+    uint8_t *depths = (uint8_t *)alloc_aligned((size_t)n, 64u);
+    uint32_t *old_to_new = (uint32_t *)alloc_aligned((size_t)n * sizeof(uint32_t), 64u);
+    if (out == NULL || bfs_q == NULL || depths == NULL || old_to_new == NULL) {
+        return -1;
+    }
+    (void)memset(old_to_new, 0, (size_t)n * sizeof(uint32_t));
+
+    uint32_t qh = 0u;
+    uint32_t qt = 0u;
+    bfs_q[qt] = 0u;
+    depths[qt] = 0u;
+    old_to_new[0] = 0u;
+    qt++;
+    uint8_t max_d = 0u;
+
+    while (qh < qt) {
+        uint32_t u = bfs_q[qh];
+        uint8_t d = depths[qh];
+        qh++;
+        if (d > max_d) {
+            max_d = d;
+        }
+        const gbdt_node_t *nd = &src->nodes[u];
+        if ((nd->flags & GBDT_NODE_LEAF) == 0u) {
+            if (qt + 2u > n || nd->left_child >= n || nd->right_child >= n) {
+                /* Fallback to original layout if non-tree DAG/weird indices. */
+                *dst = *src;
+                dst->max_depth = 255u;
+                return 0;
+            }
+            uint8_t nd_d = (d < 255u) ? (uint8_t)(d + 1u) : 255u;
+            old_to_new[nd->left_child] = qt;
+            bfs_q[qt] = nd->left_child;
+            depths[qt] = nd_d;
+            qt++;
+            old_to_new[nd->right_child] = qt;
+            bfs_q[qt] = nd->right_child;
+            depths[qt] = nd_d;
+            qt++;
+        }
+    }
+
+    for (uint32_t new_i = 0u; new_i < qt; new_i++) {
+        out[new_i] = src->nodes[bfs_q[new_i]];
+        if ((out[new_i].flags & GBDT_NODE_LEAF) != 0u) {
+            out[new_i].left_child = new_i;
+            out[new_i].right_child = new_i;
+        } else {
+            out[new_i].left_child = old_to_new[out[new_i].left_child];
+            out[new_i].right_child = old_to_new[out[new_i].right_child];
+        }
+    }
+
+    dst->nodes = out;
+    dst->num_nodes = qt;
+    dst->class_idx = src->class_idx;
+    dst->max_depth = max_d;
+    dst->pad[0] = 0u;
+    dst->pad[1] = 0u;
+    dst->pad[2] = 0u;
+    return 0;
+}
+
 static bool tree_is_num_eligible(const gbdt_tree_t *tree, uint32_t num_features)
 {
     if (tree == NULL || tree->nodes == NULL || tree->num_nodes == 0u ||
@@ -473,9 +555,13 @@ int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_t
     uint32_t xgb_cnt = 0u;
     uint32_t num_cnt = 0u;
     uint32_t fb_cnt = 0u;
+    /* QuickScorer excels when the entire ensemble fits in L1/L2 (<=256 trees).
+     * Larger ensembles (e.g. 3000-tree LightGBM num_leaves=31) are 2-15x faster
+     * in the 8B/16B BFS 8-way interleaved + sharded backends. */
+    bool allow_qs = (num_trees <= 256u);
     for (uint32_t i = 0u; i < num_trees; i++) {
         uint32_t leaves = 0u;
-        if (tree_is_qs_eligible(&trees[i], m->use_f32_cmp, &leaves)) {
+        if (allow_qs && tree_is_qs_eligible(&trees[i], m->use_f32_cmp, &leaves)) {
             qs_indices[qs_cnt++] = i;
         } else if (m->use_f32_cmp && tree_is_xgb_8b_eligible(&trees[i], m->num_features)) {
             xgb_indices[xgb_cnt++] = i;
@@ -536,7 +622,12 @@ int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_t
             return -1;
         }
         for (uint32_t i = 0u; i < fb_cnt; i++) {
-            fb[i] = trees[fb_indices[i]];
+            if (compile_bfs_fallback_tree(&trees[fb_indices[i]], &fb[i]) != 0) {
+                return -1;
+            }
+        }
+        if (fb_cnt > 1u) {
+            qsort(fb, (size_t)fb_cnt, sizeof(gbdt_tree_t), cmp_fb_tree_depth);
         }
         m->fallback_trees = fb;
         m->num_fallback_trees = fb_cnt;

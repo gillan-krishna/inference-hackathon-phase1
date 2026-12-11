@@ -558,14 +558,94 @@ gbdt_json_rc_t gbdt_extract_json_features(const gbdt_model_t *m,
             klook_len = decode_simple_escapes(kstart, klen, dec_buf, sizeof(dec_buf));
             klook = dec_buf;
         }
-        uint32_t fidx = gbdt_feat_bloom_may_contain(m, klook, klook_len)
-                            ? gbdt_lookup_feature(m, klook, klook_len)
-                            : UINT32_MAX;
+        char vc = *p;
+        if (__builtin_expect(!gbdt_feat_bloom_may_contain(m, klook, klook_len), 1)) {
+            /* Fast path for unused features (e.g. 90% of 2,000-feature payloads). */
+            if (__builtin_expect(vc == '-' || (unsigned int)((unsigned char)vc - (unsigned char)'0') <= 9u, 1)) {
+                if (!skip_json_number_only(&p, end)) {
+                    return GBDT_JSON_ERR_MALFORMED;
+                }
+                if (__builtin_expect(p < end && *p == ',', 1)) {
+                    p++;
+                    continue;
+                }
+            } else if (vc == '"') {
+                const char *vstart = NULL;
+                size_t vlen = 0u;
+                bool v_esc = false;
+                if (!scan_str_fast(&p, end, &vstart, &vlen, &v_esc)) {
+                    return GBDT_JSON_ERR_MALFORMED;
+                }
+                if (__builtin_expect(p < end && *p == ',', 1)) {
+                    p++;
+                    continue;
+                }
+            } else if (vc == 'n') {
+                if ((size_t)(end - p) < 4u || memcmp(p, "null", 4u) != 0) {
+                    return GBDT_JSON_ERR_MALFORMED;
+                }
+                p += 4;
+            } else if (vc == 't') {
+                if ((size_t)(end - p) < 4u || memcmp(p, "true", 4u) != 0) {
+                    return GBDT_JSON_ERR_MALFORMED;
+                }
+                p += 4;
+                saw_type_err = true;
+            } else if (vc == 'f') {
+                if ((size_t)(end - p) < 5u || memcmp(p, "false", 5u) != 0) {
+                    return GBDT_JSON_ERR_MALFORMED;
+                }
+                p += 5;
+                saw_type_err = true;
+            } else if (vc == '{' || vc == '[') {
+                if (!skip_nested_json(&p, end)) {
+                    return GBDT_JSON_ERR_MALFORMED;
+                }
+                saw_type_err = true;
+            } else {
+                return GBDT_JSON_ERR_MALFORMED;
+            }
+            skip_ws(&p, end);
+            if (p >= end) {
+                return GBDT_JSON_ERR_MALFORMED;
+            }
+            if (*p == ',') {
+                p++;
+                continue;
+            }
+            if (*p == '}') {
+                p++;
+                break;
+            }
+            return GBDT_JSON_ERR_MALFORMED;
+        }
+
+        uint32_t fidx = gbdt_lookup_feature(m, klook, klook_len);
         bool used = (fidx < m->num_features);
         bool is_cat = used && (m->feat_is_cat != NULL) && (m->feat_is_cat[fidx] != 0u);
 
-        char vc = *p;
-        if (vc == '"') {
+        if (__builtin_expect(vc == '-' || (unsigned int)((unsigned char)vc - (unsigned char)'0') <= 9u, 1)) {
+            if (!used) {
+                if (!skip_json_number_only(&p, end)) {
+                    return GBDT_JSON_ERR_MALFORMED;
+                }
+            } else if (is_cat) {
+                if (!skip_json_number_only(&p, end)) {
+                    return GBDT_JSON_ERR_MALFORMED;
+                }
+                saw_type_err = true;
+            } else {
+                double val = 0.0;
+                if (!parse_json_number(&p, end, &val)) {
+                    return GBDT_JSON_ERR_MALFORMED;
+                }
+                if (!isfinite(val)) {
+                    saw_type_err = true;
+                } else {
+                    out_features[fidx] = val;
+                }
+            }
+        } else if (vc == '"') {
             const char *vstart = NULL;
             size_t vlen = 0u;
             bool v_esc = false;
@@ -584,28 +664,6 @@ gbdt_json_rc_t gbdt_extract_json_features(const gbdt_model_t *m,
                     }
                     int32_t code = gbdt_lookup_category(m, fidx, vlook, vlook_len);
                     out_features[fidx] = (code >= 0) ? (double)code : (double)NAN;
-                }
-            }
-        } else if (vc == '-' || (vc >= '0' && vc <= '9')) {
-            if (!used) {
-                /* Unused feature: skip numeric token without strtod / float math. */
-                if (!skip_json_number_only(&p, end)) {
-                    return GBDT_JSON_ERR_MALFORMED;
-                }
-            } else if (is_cat) {
-                if (!skip_json_number_only(&p, end)) {
-                    return GBDT_JSON_ERR_MALFORMED;
-                }
-                saw_type_err = true;
-            } else {
-                double val = 0.0;
-                if (!parse_json_number(&p, end, &val)) {
-                    return GBDT_JSON_ERR_MALFORMED;
-                }
-                if (!isfinite(val)) {
-                    saw_type_err = true;
-                } else {
-                    out_features[fidx] = val;
                 }
             }
         } else if (vc == 'n') {
