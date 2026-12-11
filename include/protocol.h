@@ -88,6 +88,22 @@ infer_err_t parse_infer_request(const char *body,
                                 const manifest_t *manifest,
                                 parsed_request_t *out);
 
+typedef struct parsed_phase2_request {
+    bytes_view_t request_id_raw;
+    bytes_view_t model_family_raw;
+    bytes_view_t model_version_raw;
+    bytes_view_t features_obj_raw;
+    uint32_t model_index;
+    bool has_request_id;
+} parsed_phase2_request_t;
+
+infer_err_t parse_infer_request_phase2(const char *body,
+                                       size_t body_len,
+                                       const char *content_type,
+                                       size_t content_type_len,
+                                       const manifest_t *manifest,
+                                       parsed_phase2_request_t *out);
+
 const char *infer_err_message(infer_err_t err);
 
 uint16_t infer_err_status(infer_err_t err);

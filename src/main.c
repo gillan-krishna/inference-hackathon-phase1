@@ -4,6 +4,7 @@
 
 #include "alloc.h"
 #include "config.h"
+#include "gbdt.h"
 #include "protocol.h"
 #include "store.h"
 #include "transport.h"
@@ -246,17 +247,60 @@ int main(void)
     reloader.current_idx = 0u;
     __atomic_store_n(&reloader.active, reloader.slots[0], __ATOMIC_RELEASE);
 
-    if (store_open(store, cfg.data_dir, cfg.worker_count) != 0) {
-        (void)fprintf(stderr, "main: failed to open entity store from %s\n", cfg.data_dir);
+    gbdt_model_set_t *model_set = (gbdt_model_set_t *)alloc_aligned(sizeof(gbdt_model_set_t), 64u);
+    if (model_set == NULL) {
+        (void)fprintf(stderr, "main: failed to allocate model_set\n");
         (void)pthread_mutex_destroy(&reloader.mu);
         alloc_shutdown();
         return EXIT_FAILURE;
+    }
+    (void)memset(model_set, 0, sizeof(*model_set));
+
+    const manifest_t *init_m = reloader.slots[0];
+    if (init_m->model_count > 0u) {
+        gbdt_model_spec_t specs[MANIFEST_MAX_MODELS];
+        char *path_arena = (char *)alloc_aligned(init_m->model_count * (size_t)1024u, 64u);
+        if (path_arena != NULL) {
+            for (size_t i = 0u; i < init_m->model_count; i++) {
+                const model_route_t *mr = &init_m->models[i];
+                specs[i].path = NULL;
+                specs[i].library = GBDT_LIB_XGBOOST;
+                if (mr->path.data != NULL && mr->path.len > 0u) {
+                    char *dst_p = path_arena + (i * (size_t)1024u);
+                    int pn = snprintf(dst_p, (size_t)1024u, "%s/%.*s",
+                                      cfg.models_dir, (int)mr->path.len, mr->path.data);
+                    if (pn > 0 && (size_t)pn < (size_t)1024u) {
+                        specs[i].path = dst_p;
+                    }
+                }
+                if (mr->library.data != NULL && mr->library.len == 8u &&
+                    memcmp(mr->library.data, "lightgbm", 8u) == 0) {
+                    specs[i].library = GBDT_LIB_LIGHTGBM;
+                }
+            }
+            (void)gbdt_model_set_load(model_set, specs, (uint32_t)init_m->model_count, cfg.worker_count);
+        }
+    }
+
+    bool store_opened = false;
+    if (model_set->loaded_count > 0u) {
+        (void)fprintf(stderr, "main: Phase 2 GBDT engine active (loaded=%u/%u models)\n",
+                      (unsigned int)model_set->loaded_count, (unsigned int)model_set->count);
+    } else {
+        if (store_open(store, cfg.data_dir, cfg.worker_count) != 0) {
+            (void)fprintf(stderr, "main: failed to open entity store from %s\n", cfg.data_dir);
+            (void)pthread_mutex_destroy(&reloader.mu);
+            alloc_shutdown();
+            return EXIT_FAILURE;
+        }
+        store_opened = true;
     }
 
     transport_deps_t deps;
     deps.cfg = &cfg;
     deps.manifest = reloader.slots[0];
     deps.store = store;
+    deps.models = model_set;
     deps.stop_flag = &g_stop_flag;
     deps.reload_flag = &g_reload_flag;
     deps.active_manifest = &reloader.active;
@@ -265,7 +309,9 @@ int main(void)
 
     int rc = transport_run(&deps);
 
-    store_close(store);
+    if (store_opened) {
+        store_close(store);
+    }
     (void)pthread_mutex_destroy(&reloader.mu);
     alloc_shutdown();
 

@@ -4,6 +4,7 @@
 #include <signal.h>
 
 #include "config.h"
+#include "gbdt.h"
 #include "protocol.h"
 #include "store.h"
 
@@ -13,6 +14,7 @@ typedef struct transport_deps {
     const server_config_t *cfg;
     const manifest_t *manifest;
     const entity_store_t *store;
+    const gbdt_model_set_t *models;
     volatile sig_atomic_t *stop_flag;
     volatile sig_atomic_t *reload_flag;
     const manifest_t *const *active_manifest;

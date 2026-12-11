@@ -3186,3 +3186,259 @@ size_t format_infer_err_json(char *dst,
     dst[pos] = '\0';
     return pos;
 }
+
+static uint32_t manifest_find_route_index(const manifest_t *m,
+                                          bytes_view_t fam_raw,
+                                          bool fam_esc,
+                                          bytes_view_t ver_raw,
+                                          bool ver_esc)
+{
+    if (m == NULL) {
+        return UINT32_MAX;
+    }
+    char fam_dec[DECODE_STACK_CAP];
+    char ver_dec[DECODE_STACK_CAP];
+    bytes_view_t fam = fam_raw;
+    bytes_view_t ver = ver_raw;
+
+    if (__builtin_expect(fam_esc, 0)) {
+        size_t fl = 0u;
+        if (!decode_json_string(fam_raw.data, fam_raw.len, fam_dec, sizeof(fam_dec), &fl)) {
+            return UINT32_MAX;
+        }
+        fam.data = fam_dec;
+        fam.len = fl;
+    }
+    if (__builtin_expect(ver_esc, 0)) {
+        size_t vl = 0u;
+        if (!decode_json_string(ver_raw.data, ver_raw.len, ver_dec, sizeof(ver_dec), &vl)) {
+            return UINT32_MAX;
+        }
+        ver.data = ver_dec;
+        ver.len = vl;
+    }
+
+    uint64_t h = hash_route(fam, ver);
+    size_t bucket = (size_t)(h & (MANIFEST_HASH_BUCKETS - 1u));
+    int16_t idx = m->route_buckets[bucket];
+    while (idx >= 0) {
+        if (m->route_hashes[idx] == h &&
+            m->models[idx].family.len == fam.len &&
+            m->models[idx].version.len == ver.len &&
+            (fam.len == 0u || memcmp(m->models[idx].family.data, fam.data, fam.len) == 0) &&
+            (ver.len == 0u || memcmp(m->models[idx].version.data, ver.data, ver.len) == 0)) {
+            return m->models[idx].model_index;
+        }
+        idx = m->route_next[idx];
+    }
+    return UINT32_MAX;
+}
+
+infer_err_t parse_infer_request_phase2(const char *body,
+                                       size_t body_len,
+                                       const char *content_type,
+                                       size_t content_type_len,
+                                       const manifest_t *manifest,
+                                       parsed_phase2_request_t *out)
+{
+    if (out == NULL) {
+        return INFER_ERR_MALFORMED;
+    }
+    (void)memset(out, 0, sizeof(*out));
+    out->model_index = UINT32_MAX;
+
+    if (body_len > INFER_BODY_MAX_BYTES) {
+        return INFER_ERR_TOO_LARGE;
+    }
+    if (!content_type_is_json(content_type, content_type_len)) {
+        return INFER_ERR_CONTENT_TYPE;
+    }
+    if (body == NULL || body_len == 0u) {
+        return INFER_ERR_MALFORMED;
+    }
+
+    const char *end = body + body_len;
+
+    /* Compact Phase 2 §6.1 fast path:
+     * {"request_id":"...","model_family":"...","model_version":"...","features":{...}} */
+    if (__builtin_expect(body_len >= 64u && memcmp(body, "{\"request_id\":\"", 15u) == 0, 1)) {
+        const char *p = body + 14;
+        bytes_view_t rid_raw = {NULL, 0u};
+        size_t rid_dec = 0u;
+        bool rid_esc = false;
+        bytes_view_t fam_raw = {NULL, 0u};
+        size_t fam_dec = 0u;
+        bool fam_esc = false;
+        bytes_view_t ver_raw = {NULL, 0u};
+        size_t ver_dec = 0u;
+        bool ver_esc = false;
+
+        if (scan_json_string_ptr(body, end, &p, &rid_raw, &rid_dec, &rid_esc) &&
+            (size_t)(end - p) >= 17u && memcmp(p, ",\"model_family\":\"", 17u) == 0) {
+            p += 16;
+            if (scan_json_string_ptr(body, end, &p, &fam_raw, &fam_dec, &fam_esc) &&
+                (size_t)(end - p) >= 18u && memcmp(p, ",\"model_version\":\"", 18u) == 0) {
+                p += 17;
+                if (scan_json_string_ptr(body, end, &p, &ver_raw, &ver_dec, &ver_esc) &&
+                    (size_t)(end - p) >= 13u && memcmp(p, ",\"features\":{", 13u) == 0 &&
+                    body[body_len - 1u] == '}' && body[body_len - 2u] == '}') {
+                    const char *feat_start = p + 12;
+                    size_t feat_len = (size_t)((end - 1) - feat_start);
+                    out->request_id_raw = rid_raw;
+                    out->has_request_id = true;
+                    out->model_family_raw = fam_raw;
+                    out->model_version_raw = ver_raw;
+                    out->features_obj_raw.data = feat_start;
+                    out->features_obj_raw.len = feat_len;
+                    uint32_t midx = manifest_find_route_index(manifest, fam_raw, fam_esc, ver_raw, ver_esc);
+                    if (midx == UINT32_MAX) {
+                        return INFER_ERR_MODEL;
+                    }
+                    out->model_index = midx;
+                    return INFER_OK;
+                }
+            }
+        }
+    }
+
+    /* General fallback for arbitrary key order / whitespace / validation errors. */
+    size_t pos = 0u;
+    skip_json_ws(body, body_len, &pos);
+    if (pos >= body_len || body[pos] != '{') {
+        return INFER_ERR_MALFORMED;
+    }
+    pos++;
+    skip_json_ws(body, body_len, &pos);
+
+    bool seen_rid = false;
+    bool seen_fam = false;
+    bool seen_ver = false;
+    bool seen_feat = false;
+    bool routing_bad = false;
+    bool feat_is_obj = false;
+    bool fam_esc = false;
+    bool ver_esc = false;
+
+    if (pos < body_len && body[pos] != '}') {
+        for (;;) {
+            skip_json_ws(body, body_len, &pos);
+            bytes_view_t kraw = {NULL, 0u};
+            size_t kdec = 0u;
+            bool kesc = false;
+            if (!scan_json_string(body, body_len, &pos, &kraw, &kdec, &kesc)) {
+                return INFER_ERR_MALFORMED;
+            }
+            skip_json_ws(body, body_len, &pos);
+            if (pos >= body_len || body[pos] != ':') {
+                return INFER_ERR_MALFORMED;
+            }
+            pos++;
+            skip_json_ws(body, body_len, &pos);
+            if (pos >= body_len) {
+                return INFER_ERR_MALFORMED;
+            }
+
+            top_key_kind_t kind = classify_top_key(kraw, kdec, kesc);
+            if (kind == TOP_KEY_REQUEST_ID) {
+                if (body[pos] == '"') {
+                    bytes_view_t vr;
+                    size_t vd = 0u;
+                    bool ve = false;
+                    if (!scan_json_string(body, body_len, &pos, &vr, &vd, &ve)) {
+                        return INFER_ERR_MALFORMED;
+                    }
+                    out->request_id_raw = vr;
+                    out->has_request_id = true;
+                    seen_rid = true;
+                } else {
+                    if (!json_skip_value_request(body, body_len, &pos)) {
+                        return INFER_ERR_MALFORMED;
+                    }
+                    routing_bad = true;
+                }
+            } else if (kind == TOP_KEY_MODEL_FAMILY) {
+                if (body[pos] == '"') {
+                    bytes_view_t vr;
+                    size_t vd = 0u;
+                    if (!scan_json_string(body, body_len, &pos, &vr, &vd, &fam_esc)) {
+                        return INFER_ERR_MALFORMED;
+                    }
+                    out->model_family_raw = vr;
+                    seen_fam = true;
+                } else {
+                    if (!json_skip_value_request(body, body_len, &pos)) {
+                        return INFER_ERR_MALFORMED;
+                    }
+                    routing_bad = true;
+                }
+            } else if (kind == TOP_KEY_MODEL_VERSION) {
+                if (body[pos] == '"') {
+                    bytes_view_t vr;
+                    size_t vd = 0u;
+                    if (!scan_json_string(body, body_len, &pos, &vr, &vd, &ver_esc)) {
+                        return INFER_ERR_MALFORMED;
+                    }
+                    out->model_version_raw = vr;
+                    seen_ver = true;
+                } else {
+                    if (!json_skip_value_request(body, body_len, &pos)) {
+                        return INFER_ERR_MALFORMED;
+                    }
+                    routing_bad = true;
+                }
+            } else if (kind == TOP_KEY_FEATURES) {
+                size_t fstart = pos;
+                bool is_obj = (body[pos] == '{');
+                if (!json_skip_value_request(body, body_len, &pos)) {
+                    return INFER_ERR_MALFORMED;
+                }
+                seen_feat = true;
+                feat_is_obj = is_obj;
+                if (is_obj) {
+                    out->features_obj_raw.data = body + fstart;
+                    out->features_obj_raw.len = pos - fstart;
+                }
+            } else {
+                if (!json_skip_value_request(body, body_len, &pos)) {
+                    return INFER_ERR_MALFORMED;
+                }
+            }
+
+            skip_json_ws(body, body_len, &pos);
+            if (pos >= body_len) {
+                return INFER_ERR_MALFORMED;
+            }
+            if (body[pos] == ',') {
+                pos++;
+                continue;
+            }
+            if (body[pos] == '}') {
+                pos++;
+                break;
+            }
+            return INFER_ERR_MALFORMED;
+        }
+    } else if (pos < body_len) {
+        pos++;
+    } else {
+        return INFER_ERR_MALFORMED;
+    }
+
+    skip_json_ws(body, body_len, &pos);
+    if (pos != body_len) {
+        return INFER_ERR_MALFORMED;
+    }
+    if (routing_bad || !seen_rid || !seen_fam || !seen_ver) {
+        return INFER_ERR_ROUTING;
+    }
+    if (!seen_feat || !feat_is_obj) {
+        return INFER_ERR_FEATURES;
+    }
+    uint32_t midx = manifest_find_route_index(manifest, out->model_family_raw, fam_esc,
+                                              out->model_version_raw, ver_esc);
+    if (midx == UINT32_MAX) {
+        return INFER_ERR_MODEL;
+    }
+    out->model_index = midx;
+    return INFER_OK;
+}

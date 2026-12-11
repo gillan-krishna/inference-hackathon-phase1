@@ -186,6 +186,9 @@ struct tr_worker {
     const server_config_t *cfg;
     const manifest_t *manifest;
     const entity_store_t *store;
+    const gbdt_model_set_t *models;
+    double *feat_scratch;
+    uint32_t feat_scratch_cap;
     volatile sig_atomic_t *stop_flag;
     volatile sig_atomic_t *reload_flag;
     const manifest_t *const *active_manifest;
@@ -1516,8 +1519,73 @@ static int send_early_413(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t 
     return 0;
 }
 
+static int handle_infer_request_phase2(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t *st)
+{
+    bool custom_ct = st->has_content_type && !st->content_type_exact_json;
+    const char *ct = custom_ct ? st->content_type : NULL;
+    size_t ct_len = custom_ct ? st->content_type_len : 0u;
+
+    parsed_phase2_request_t p2;
+    infer_err_t err = parse_infer_request_phase2((const char *)st->req_buf, st->req_len,
+                                                 ct, ct_len, w->manifest, &p2);
+    if (err == INFER_OK) {
+        if (p2.model_index >= w->models->count || w->models->loaded[p2.model_index] == 0u) {
+            err = INFER_ERR_MODEL;
+        } else {
+            const gbdt_model_t *gm = &w->models->models[p2.model_index];
+            gbdt_json_rc_t jrc = gbdt_extract_json_features(
+                gm, p2.features_obj_raw.data, p2.features_obj_raw.len,
+                w->feat_scratch, w->feat_scratch_cap);
+            if (jrc == GBDT_JSON_ERR_MALFORMED) {
+                err = INFER_ERR_MALFORMED;
+            } else if (jrc == GBDT_JSON_ERR_FEATURE_VALUE) {
+                err = INFER_ERR_FEATURE_VALUE;
+            } else {
+                double preds[GBDT_MAX_CLASSES];
+                gbdt_predict(gm, w->feat_scratch, preds);
+
+                size_t need = p2.request_id_raw.len + p2.model_family_raw.len +
+                              p2.model_version_raw.len + ((size_t)gm->num_classes * 24u) + 128u;
+                if (ensure_resp_buf_capacity(w, st, need) != 0) {
+                    static const char msg_503[] = "{\"request_id\":null,\"error\":\"server busy\"}";
+                    release_req_large_slab(w, st);
+                    prepare_static_json(st, 503u, msg_503, sizeof(msg_503) - 1u);
+                    return submit_stream_response(slot, st);
+                }
+                size_t rcap = (st->resp_large_slab_idx >= 0) ? TR_LARGE_SLAB_CAP : sizeof(st->small_resp_buf);
+                st->resp_len = gbdt_format_response_json(
+                    (char *)st->resp_buf, rcap,
+                    p2.request_id_raw.data, p2.request_id_raw.len,
+                    p2.model_family_raw.data, p2.model_family_raw.len,
+                    p2.model_version_raw.data, p2.model_version_raw.len,
+                    gm, preds);
+                st->resp_status = 200u;
+                release_req_large_slab(w, st);
+                return submit_stream_response(slot, st);
+            }
+        }
+    }
+
+    size_t err_need = (p2.has_request_id ? p2.request_id_raw.len : 0u) + 192u;
+    if (ensure_resp_buf_capacity(w, st, err_need) != 0) {
+        static const char msg_400[] = "{\"request_id\":null,\"error\":\"bad request\"}";
+        release_req_large_slab(w, st);
+        prepare_static_json(st, infer_err_status(err), msg_400, sizeof(msg_400) - 1u);
+        return submit_stream_response(slot, st);
+    }
+    size_t ecap = (st->resp_large_slab_idx >= 0) ? TR_LARGE_SLAB_CAP : sizeof(st->small_resp_buf);
+    st->resp_len = format_infer_err_json((char *)st->resp_buf, ecap,
+                                         p2.has_request_id, p2.request_id_raw, err);
+    st->resp_status = infer_err_status(err);
+    release_req_large_slab(w, st);
+    return submit_stream_response(slot, st);
+}
+
 static int handle_infer_request(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t *st)
 {
+    if (w->models != NULL && w->models->loaded_count > 0u) {
+        return handle_infer_request_phase2(w, slot, st);
+    }
     parsed_request_t *parsed = &w->scratch_parsed;
 
     bool custom_ct = st->has_content_type && !st->content_type_exact_json;
@@ -2843,8 +2911,22 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
         sink_cap = 65536u;
     }
 
-    if (sink_writer_init(&w->sinks, w->cfg->sink_dir, sink_cap,
-                         w->worker_id, w->worker_count) != 0) {
+    bool phase2_mode = (w->models != NULL && w->models->loaded_count > 0u);
+    if (phase2_mode) {
+        w->feat_scratch_cap = 4096u;
+        w->feat_scratch = (double *)alloc_aligned((size_t)w->feat_scratch_cap * sizeof(double), 64u);
+        if (w->feat_scratch == NULL) {
+            return -1;
+        }
+        for (size_t k = 0u; k < (size_t)SINK_FILE_COUNT; k++) {
+            w->sinks.fds[k] = -1;
+            w->sinks.batch_bufs[k] = NULL;
+            w->sinks.batch_len[k] = 0u;
+        }
+        w->sinks.dirty_mask = 0u;
+        sink_cap = 0u;
+    } else if (sink_writer_init(&w->sinks, w->cfg->sink_dir, sink_cap,
+                                w->worker_id, w->worker_count) != 0) {
         return -1;
     }
 
@@ -3142,6 +3224,7 @@ int transport_run(const transport_deps_t *deps)
         w->cfg = cfg;
         w->manifest = deps->manifest;
         w->store = deps->store;
+        w->models = deps->models;
         w->stop_flag = deps->stop_flag;
         w->reload_flag = deps->reload_flag;
         w->active_manifest = deps->active_manifest;
