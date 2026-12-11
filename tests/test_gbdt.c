@@ -223,6 +223,150 @@ static int run_parity_suite(gbdt_library_t lib, gbdt_objective_t obj, uint32_t n
     return 0;
 }
 
+static int test_lightgbm_file_load(void)
+{
+    static const char k_lgb_txt[] =
+        "tree\n"
+        "version=v4\n"
+        "num_class=1\n"
+        "num_tree_per_iteration=1\n"
+        "max_feature_idx=1\n"
+        "objective=binary sigmoid:1\n"
+        "feature_names=amount merchant_cat\n"
+        "Tree=0\n"
+        "num_leaves=2\n"
+        "split_feature=0\n"
+        "threshold=100.5\n"
+        "decision_type=2\n"
+        "left_child=-1\n"
+        "right_child=-2\n"
+        "leaf_value=-0.4 0.8\n"
+        "Tree=1\n"
+        "num_leaves=2\n"
+        "split_feature=1\n"
+        "threshold=0\n"
+        "decision_type=11\n"
+        "left_child=-1\n"
+        "right_child=-2\n"
+        "leaf_value=0.6 -0.2\n"
+        "cat_boundaries=0 1\n"
+        "cat_threshold=5\n"
+        "end of trees\n"
+        "pandas_categorical:[[\"grocery\",\"travel\",\"fuel\"]]\n";
+
+    FILE *fp = fopen("/tmp/test_lgb.txt", "wb");
+    if (fp == NULL) {
+        return -1;
+    }
+    (void)fwrite(k_lgb_txt, 1u, sizeof(k_lgb_txt) - 1u, fp);
+    (void)fclose(fp);
+
+    gbdt_model_t m;
+    if (gbdt_model_load(&m, "/tmp/test_lgb.txt", GBDT_LIB_LIGHTGBM) != 0) {
+        (void)fprintf(stderr, "FAIL: gbdt_model_load(lightgbm) failed\n");
+        return -1;
+    }
+
+    uint32_t f_amt = gbdt_lookup_feature(&m, "amount", 6u);
+    uint32_t f_cat = gbdt_lookup_feature(&m, "merchant_cat", 12u);
+    int32_t c_groc = gbdt_lookup_category(&m, f_cat, "grocery", 7u);
+    int32_t c_trav = gbdt_lookup_category(&m, f_cat, "travel", 6u);
+    int32_t c_fuel = gbdt_lookup_category(&m, f_cat, "fuel", 4u);
+    int32_t c_unk = gbdt_lookup_category(&m, f_cat, "other", 5u);
+    if (f_amt != 0u || f_cat != 1u || c_groc != 0 || c_trav != 1 || c_fuel != 2 || c_unk != -1) {
+        (void)fprintf(stderr, "FAIL: lightgbm feature/category lookup mismatch\n");
+        return -1;
+    }
+
+    /* amount=200 (>100.5 -> +0.8), merchant_cat="fuel" (code 2, bit 2 set in 5 -> left -> +0.6) */
+    double feats[2] = { 200.0, (double)c_fuel };
+    double out = 0.0;
+    gbdt_predict(&m, feats, &out);
+    double exp1 = 1.0 / (1.0 + exp(-(0.8 + 0.6)));
+    if (fabs(out - exp1) > 1e-12) {
+        (void)fprintf(stderr, "FAIL: lgb file pred1 got=%.12g exp=%.12g\n", out, exp1);
+        return -1;
+    }
+
+    /* amount=50 (<=100.5 -> -0.4), merchant_cat="travel" (code 1, bit 1 unset in 5 -> right -> -0.2) */
+    feats[0] = 50.0;
+    feats[1] = (double)c_trav;
+    gbdt_predict(&m, feats, &out);
+    double exp2 = 1.0 / (1.0 + exp(-(-0.4 - 0.2)));
+    if (fabs(out - exp2) > 1e-12) {
+        (void)fprintf(stderr, "FAIL: lgb file pred2 got=%.12g exp=%.12g\n", out, exp2);
+        return -1;
+    }
+
+    (void)printf("PASS lightgbm model.txt file load + categorical + QS/FB hybrid\n");
+    return 0;
+}
+
+static int test_xgboost_file_load(void)
+{
+    static const char k_xgb_json[] =
+        "{\"learner\":{"
+        "\"feature_names\":[\"amount\",\"merchant_cat\"],"
+        "\"feature_types\":[\"float\",\"c\"],"
+        "\"learner_model_param\":{\"base_score\":\"[0.25]\",\"num_class\":\"0\",\"num_feature\":\"2\"},"
+        "\"objective\":{\"name\":\"binary:logistic\"},"
+        "\"gradient_booster\":{\"model\":{\"tree_info\":[0,0],\"trees\":["
+        "{\"left_children\":[1,-1,-1],\"right_children\":[2,-1,-1],"
+        "\"split_indices\":[0,0,0],\"split_conditions\":[100.0,-0.3,0.9],"
+        "\"default_left\":[1,0,0],\"split_type\":[0,0,0]},"
+        "{\"left_children\":[1,-1,-1],\"right_children\":[2,-1,-1],"
+        "\"split_indices\":[1,0,0],\"split_conditions\":[0.0,0.5,-0.7],"
+        "\"default_left\":[0,0,0],\"split_type\":[1,0,0],"
+        "\"categories_nodes\":[0],\"categories_segments\":[0],\"categories_sizes\":[1],\"categories\":[2]}"
+        "]}}}}";
+
+    FILE *fp = fopen("/tmp/test_xgb.json", "wb");
+    if (fp == NULL) {
+        return -1;
+    }
+    (void)fwrite(k_xgb_json, 1u, sizeof(k_xgb_json) - 1u, fp);
+    (void)fclose(fp);
+
+    gbdt_model_t m;
+    if (gbdt_model_load(&m, "/tmp/test_xgb.json", GBDT_LIB_XGBOOST) != 0) {
+        (void)fprintf(stderr, "FAIL: gbdt_model_load(xgboost) failed\n");
+        return -1;
+    }
+
+    if (gbdt_lookup_feature(&m, "amount", 6u) != 0u ||
+        gbdt_lookup_feature(&m, "merchant_cat", 12u) != 1u ||
+        gbdt_lookup_feature(&m, "unused", 6u) != UINT32_MAX) {
+        (void)fprintf(stderr, "FAIL: xgboost feature lookup mismatch\n");
+        return -1;
+    }
+
+    /* base_margin = logit(0.25) = log(1/3).
+     * amount=100.0 (not < 100.0 -> right -> +0.9), cat=2 (in categories -> right -> -0.7). */
+    double feats[2] = { 100.0, 2.0 };
+    double out = 0.0;
+    gbdt_predict(&m, feats, &out);
+    double margin = log(0.25 / 0.75) + 0.9 - 0.7;
+    double exp1 = 1.0 / (1.0 + exp(-margin));
+    if (fabs(out - exp1) > 1e-12) {
+        (void)fprintf(stderr, "FAIL: xgb file pred1 got=%.12g exp=%.12g\n", out, exp1);
+        return -1;
+    }
+
+    /* amount=NAN (default_left=1 -> -0.3), cat=1 (not in categories -> left -> +0.5). */
+    feats[0] = (double)NAN;
+    feats[1] = 1.0;
+    gbdt_predict(&m, feats, &out);
+    double margin2 = log(0.25 / 0.75) - 0.3 + 0.5;
+    double exp2 = 1.0 / (1.0 + exp(-margin2));
+    if (fabs(out - exp2) > 1e-12) {
+        (void)fprintf(stderr, "FAIL: xgb file pred2 got=%.12g exp=%.12g\n", out, exp2);
+        return -1;
+    }
+
+    (void)printf("PASS xgboost model.json file load + base_score logit + categorical + QS/FB hybrid\n");
+    return 0;
+}
+
 int main(void)
 {
     alloc_init();
@@ -235,6 +379,8 @@ int main(void)
     rc |= run_parity_suite(GBDT_LIB_LIGHTGBM, GBDT_OBJ_BINARY, 1u, true);
     rc |= run_parity_suite(GBDT_LIB_LIGHTGBM, GBDT_OBJ_MULTICLASS, 4u, true);
     rc |= run_parity_suite(GBDT_LIB_LIGHTGBM, GBDT_OBJ_POISSON, 1u, false);
+    rc |= test_lightgbm_file_load();
+    rc |= test_xgboost_file_load();
     alloc_shutdown();
     return (rc == 0) ? 0 : 1;
 }

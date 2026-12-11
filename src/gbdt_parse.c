@@ -5,6 +5,7 @@
 #include "gbdt.h"
 #include "alloc.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -16,6 +17,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+/* ========================================================================= */
+/* Part 1: BlockWise QuickScorer Compiler                                    */
+/* ========================================================================= */
 
 typedef struct qs_raw_entry {
     uint32_t feature_idx;
@@ -31,6 +36,25 @@ typedef struct qs_raw_miss {
     uint16_t pad0;
     uint64_t mask;
 } qs_raw_miss_t;
+
+static inline uint64_t parse_fnv1a(const char *data, size_t len)
+{
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)(unsigned char)data[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static uint32_t next_pow2_u32(uint32_t v)
+{
+    uint32_t p = 8u;
+    while (p < v && p < (1u << 28u)) {
+        p <<= 1u;
+    }
+    return p;
+}
 
 static int cmp_qs_raw_entry(const void *a, const void *b)
 {
@@ -117,11 +141,6 @@ static uint64_t qs_range_clear_mask(uint32_t lo, uint32_t count)
     return ~bits;
 }
 
-/*
- * Iterative in-order DFS for a <=64-leaf tree:
- * Assigns leaf IDs 0..L-1 left-to-right into `leaf_dst[0..L-1]`,
- * and emits one qs_raw_entry_t per internal node (plus qs_raw_miss_t if missing goes right).
- */
 static int emit_qs_tree(const gbdt_tree_t *tree,
                         uint16_t local_tree,
                         bool use_f32_cmp,
@@ -136,13 +155,12 @@ static int emit_qs_tree(const gbdt_tree_t *tree,
     uint32_t stk_node[128];
     uint8_t stk_state[128];
     uint32_t stk_left_lo[128];
-    uint32_t sp = 0u;
+    uint32_t sp = 1u;
     uint32_t next_leaf = 0u;
 
     stk_node[0] = 0u;
     stk_state[0] = 0u;
     stk_left_lo[0] = 0u;
-    sp = 1u;
 
     while (sp > 0u) {
         uint32_t top = sp - 1u;
@@ -188,7 +206,6 @@ static int emit_qs_tree(const gbdt_tree_t *tree,
             if (use_f32_cmp || nd->missing_type == (uint8_t)GBDT_MISS_NAN) {
                 miss_goes_right = ((nd->flags & GBDT_NODE_DEFAULT_LEFT) == 0u);
             } else if (nd->missing_type == (uint8_t)GBDT_MISS_NONE) {
-                /* LightGBM missing_type=None treats missing as 0.0 -> goes right iff 0.0 > threshold. */
                 miss_goes_right = (0.0 > nd->threshold);
             }
 
@@ -203,7 +220,6 @@ static int emit_qs_tree(const gbdt_tree_t *tree,
                 (*miss_pos)++;
             }
 
-            /* Replace current frame with right child (tail recursion). */
             stk_node[top] = nd->right_child;
             stk_state[top] = 0u;
             stk_left_lo[top] = 0u;
@@ -269,7 +285,6 @@ int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_t
         return -1;
     }
 
-    /* Scratch buffers for compiling one 64-tree block (max 64 * 63 = 4032 internal nodes). */
     const uint32_t max_blk_entries = GBDT_QS_BLOCK_TREES * GBDT_QS_MAX_LEAVES;
     qs_raw_entry_t *raw_entries = (qs_raw_entry_t *)alloc_aligned(
         (size_t)max_blk_entries * sizeof(qs_raw_entry_t), 64u);
@@ -315,7 +330,6 @@ int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_t
             qsort(raw_miss, (size_t)m_cnt, sizeof(qs_raw_miss_t), cmp_qs_raw_miss);
         }
 
-        /* Count unique features present in raw_entries (every miss feature is also in raw_entries). */
         uint32_t unique_feats = 0u;
         for (uint32_t i = 0u; i < e_cnt; i++) {
             if (i == 0u || raw_entries[i].feature_idx != raw_entries[i - 1u].feature_idx) {
@@ -390,14 +404,1318 @@ int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_t
     return 0;
 }
 
+/* ========================================================================= */
+/* Part 2: Shared File I/O & Open-Addressed String Table Builder             */
+/* ========================================================================= */
+
+static char *read_entire_file_arena(const char *path, size_t *out_len)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+        (void)close(fd);
+        return NULL;
+    }
+    size_t fsize = (size_t)st.st_size;
+    char *buf = (char *)alloc_aligned(fsize + 1u, 64u);
+    if (buf == NULL) {
+        (void)close(fd);
+        return NULL;
+    }
+    size_t done = 0u;
+    while (done < fsize) {
+        ssize_t n = read(fd, buf + done, fsize - done);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            (void)close(fd);
+            return NULL;
+        }
+        if (n == 0) {
+            break;
+        }
+        done += (size_t)n;
+    }
+    (void)close(fd);
+    buf[done] = '\0';
+    *out_len = done;
+    return buf;
+}
+
+static int build_str_ht(const char *const *keys,
+                        const uint32_t *lens,
+                        uint32_t count,
+                        const gbdt_str_slot_t **out_slots,
+                        uint32_t *out_mask)
+{
+    uint32_t cap = next_pow2_u32(count * 2u + 4u);
+    gbdt_str_slot_t *slots = (gbdt_str_slot_t *)alloc_aligned(
+        (size_t)cap * sizeof(gbdt_str_slot_t), 64u);
+    if (slots == NULL) {
+        return -1;
+    }
+    (void)memset(slots, 0, (size_t)cap * sizeof(gbdt_str_slot_t));
+    uint32_t mask = cap - 1u;
+
+    for (uint32_t i = 0u; i < count; i++) {
+        uint64_t h = parse_fnv1a(keys[i], (size_t)lens[i]);
+        uint32_t idx = (uint32_t)h & mask;
+        while (slots[idx].used != 0u) {
+            idx = (idx + 1u) & mask;
+        }
+        slots[idx].key = keys[i];
+        slots[idx].hash = h;
+        slots[idx].key_len = lens[i];
+        slots[idx].value = i;
+        slots[idx].used = 1u;
+    }
+
+    *out_slots = slots;
+    *out_mask = mask;
+    return 0;
+}
+
+/* ========================================================================= */
+/* Part 3: LightGBM Native Text Parser (model.txt)                           */
+/* ========================================================================= */
+
+static uint32_t parse_i32_list(const char *s, int32_t *dst, uint32_t cap)
+{
+    uint32_t n = 0u;
+    const char *p = s;
+    while (*p != '\0' && n < cap) {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (*p == '\0' || *p == '\r' || *p == '\n') {
+            break;
+        }
+        char *end = NULL;
+        long v = strtol(p, &end, 10);
+        if (end == p) {
+            break;
+        }
+        dst[n++] = (int32_t)v;
+        p = end;
+    }
+    return n;
+}
+
+static uint32_t parse_u32_list(const char *s, uint32_t *dst, uint32_t cap)
+{
+    uint32_t n = 0u;
+    const char *p = s;
+    while (*p != '\0' && n < cap) {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (*p == '\0' || *p == '\r' || *p == '\n') {
+            break;
+        }
+        char *end = NULL;
+        unsigned long v = strtoul(p, &end, 10);
+        if (end == p) {
+            break;
+        }
+        dst[n++] = (uint32_t)v;
+        p = end;
+    }
+    return n;
+}
+
+static uint32_t parse_f64_list(const char *s, double *dst, uint32_t cap)
+{
+    uint32_t n = 0u;
+    const char *p = s;
+    while (*p != '\0' && n < cap) {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (*p == '\0' || *p == '\r' || *p == '\n') {
+            break;
+        }
+        char *end = NULL;
+        double v = strtod(p, &end);
+        if (end == p) {
+            break;
+        }
+        dst[n++] = v;
+        p = end;
+    }
+    return n;
+}
+
+static int parse_lgb_pandas_categorical(const char *json_arr,
+                                        gbdt_cat_map_t *cat_maps,
+                                        const uint8_t *feat_is_cat,
+                                        uint32_t num_features)
+{
+    const char *p = json_arr;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != '[') {
+        return 0;
+    }
+    p++;
+
+    uint32_t cur_feat = 0u;
+    while (*p != '\0' && *p != ']') {
+        while (*p == ' ' || *p == '\t' || *p == ',') {
+            p++;
+        }
+        if (*p != '[') {
+            break;
+        }
+        p++;
+
+        /* Advance to next categorical feature index. */
+        while (cur_feat < num_features && feat_is_cat[cur_feat] == 0u) {
+            cur_feat++;
+        }
+
+        /* First pass: count labels in this sub-array. */
+        const char *scan = p;
+        uint32_t lcnt = 0u;
+        while (*scan != '\0' && *scan != ']') {
+            while (*scan == ' ' || *scan == '\t' || *scan == ',') {
+                scan++;
+            }
+            if (*scan == '"') {
+                scan++;
+                while (*scan != '\0' && *scan != '"') {
+                    if (*scan == '\\' && scan[1] != '\0') {
+                        scan += 2;
+                    } else {
+                        scan++;
+                    }
+                }
+                if (*scan == '"') {
+                    scan++;
+                }
+                lcnt++;
+            } else if (*scan != ']') {
+                while (*scan != '\0' && *scan != ',' && *scan != ']') {
+                    scan++;
+                }
+                lcnt++;
+            }
+        }
+
+        if (lcnt > 0u && cur_feat < num_features) {
+            const char **keys = (const char **)alloc_aligned((size_t)lcnt * sizeof(const char *), 64u);
+            uint32_t *lens = (uint32_t *)alloc_aligned((size_t)lcnt * sizeof(uint32_t), 64u);
+            if (keys == NULL || lens == NULL) {
+                return -1;
+            }
+            uint32_t idx = 0u;
+            while (*p != '\0' && *p != ']' && idx < lcnt) {
+                while (*p == ' ' || *p == '\t' || *p == ',') {
+                    p++;
+                }
+                if (*p == '"') {
+                    p++;
+                    const char *start = p;
+                    while (*p != '\0' && *p != '"') {
+                        if (*p == '\\' && p[1] != '\0') {
+                            p += 2;
+                        } else {
+                            p++;
+                        }
+                    }
+                    keys[idx] = start;
+                    lens[idx] = (uint32_t)(p - start);
+                    if (*p == '"') {
+                        p++;
+                    }
+                    idx++;
+                } else if (*p != ']') {
+                    const char *start = p;
+                    while (*p != '\0' && *p != ',' && *p != ']') {
+                        p++;
+                    }
+                    keys[idx] = start;
+                    lens[idx] = (uint32_t)(p - start);
+                    idx++;
+                }
+            }
+            if (build_str_ht(keys, lens, idx, &cat_maps[cur_feat].slots, &cat_maps[cur_feat].mask) != 0) {
+                return -1;
+            }
+            cat_maps[cur_feat].num_categories = idx;
+            cur_feat++;
+        } else {
+            p = scan;
+        }
+
+        if (*p == ']') {
+            p++;
+        }
+    }
+    return 0;
+}
+
+static int load_lightgbm_txt(gbdt_model_t *m, char *buf, size_t len)
+{
+    /* Pass 1: count trees and total cat_threshold words, read header fields. */
+    uint32_t num_trees = 0u;
+    uint32_t num_classes = 1u;
+    uint32_t num_features = 0u;
+    uint32_t max_leaves_any = 2u;
+    uint32_t total_cat_words = 0u;
+    gbdt_objective_t obj = GBDT_OBJ_REGRESSION;
+    bool avg_out = false;
+    const char *feat_names_line = NULL;
+    const char *pandas_cat_line = NULL;
+
+    char *p = buf;
+    char *end = buf + len;
+    while (p < end) {
+        char *nl = (char *)memchr(p, '\n', (size_t)(end - p));
+        size_t llen = (nl != NULL) ? (size_t)(nl - p) : (size_t)(end - p);
+        if (llen > 0u && p[llen - 1u] == '\r') {
+            p[llen - 1u] = '\0';
+        }
+        if (nl != NULL) {
+            *nl = '\0';
+        }
+
+        if (strncmp(p, "Tree=", 5u) == 0) {
+            num_trees++;
+        } else if (strncmp(p, "num_class=", 10u) == 0) {
+            unsigned long v = strtoul(p + 10, NULL, 10);
+            if (v >= 1ul && v <= (unsigned long)GBDT_MAX_CLASSES) {
+                num_classes = (uint32_t)v;
+            }
+        } else if (strncmp(p, "max_feature_idx=", 16u) == 0) {
+            unsigned long v = strtoul(p + 16, NULL, 10);
+            num_features = (uint32_t)(v + 1ul);
+        } else if (strncmp(p, "num_leaves=", 11u) == 0) {
+            unsigned long v = strtoul(p + 11, NULL, 10);
+            if ((uint32_t)v > max_leaves_any) {
+                max_leaves_any = (uint32_t)v;
+            }
+        } else if (strncmp(p, "objective=", 10u) == 0) {
+            const char *ov = p + 10;
+            if (strncmp(ov, "binary", 6u) == 0) {
+                obj = GBDT_OBJ_BINARY;
+            } else if (strncmp(ov, "multiclass", 10u) == 0) {
+                obj = GBDT_OBJ_MULTICLASS;
+            } else if (strncmp(ov, "poisson", 7u) == 0) {
+                obj = GBDT_OBJ_POISSON;
+            } else {
+                obj = GBDT_OBJ_REGRESSION;
+            }
+        } else if (strcmp(p, "average_output") == 0 || strncmp(p, "average_output=1", 16u) == 0) {
+            avg_out = true;
+        } else if (strncmp(p, "feature_names=", 14u) == 0) {
+            feat_names_line = p + 14;
+        } else if (strncmp(p, "pandas_categorical:", 19u) == 0) {
+            pandas_cat_line = p + 19;
+        } else if (strncmp(p, "cat_threshold=", 14u) == 0) {
+            const char *q = p + 14;
+            while (*q != '\0') {
+                while (*q == ' ' || *q == '\t') {
+                    q++;
+                }
+                if (*q == '\0') {
+                    break;
+                }
+                total_cat_words++;
+                while (*q != '\0' && *q != ' ' && *q != '\t') {
+                    q++;
+                }
+            }
+        }
+
+        if (nl == NULL) {
+            break;
+        }
+        p = nl + 1;
+    }
+
+    if (num_trees == 0u || num_features == 0u) {
+        return -1;
+    }
+
+    m->library = GBDT_LIB_LIGHTGBM;
+    m->objective = obj;
+    m->num_classes = num_classes;
+    m->num_features = num_features;
+    m->average_output = avg_out;
+    m->use_f32_cmp = false;
+
+    double *base_margins = (double *)alloc_aligned((size_t)num_classes * sizeof(double), 64u);
+    uint8_t *feat_is_cat = (uint8_t *)alloc_aligned((size_t)num_features, 64u);
+    gbdt_cat_map_t *cat_maps = (gbdt_cat_map_t *)alloc_aligned(
+        (size_t)num_features * sizeof(gbdt_cat_map_t), 64u);
+    gbdt_tree_t *trees = (gbdt_tree_t *)alloc_aligned((size_t)num_trees * sizeof(gbdt_tree_t), 64u);
+    uint32_t *cat_bitsets = (total_cat_words > 0u)
+        ? (uint32_t *)alloc_aligned((size_t)total_cat_words * sizeof(uint32_t), 64u)
+        : NULL;
+    if (base_margins == NULL || feat_is_cat == NULL || cat_maps == NULL || trees == NULL ||
+        (total_cat_words > 0u && cat_bitsets == NULL)) {
+        return -1;
+    }
+    (void)memset(base_margins, 0, (size_t)num_classes * sizeof(double));
+    (void)memset(feat_is_cat, 0, (size_t)num_features);
+    (void)memset(cat_maps, 0, (size_t)num_features * sizeof(gbdt_cat_map_t));
+
+    if (feat_names_line != NULL) {
+        const char **fkeys = (const char **)alloc_aligned((size_t)num_features * sizeof(const char *), 64u);
+        uint32_t *flens = (uint32_t *)alloc_aligned((size_t)num_features * sizeof(uint32_t), 64u);
+        if (fkeys == NULL || flens == NULL) {
+            return -1;
+        }
+        const char *q = feat_names_line;
+        uint32_t fi = 0u;
+        while (*q != '\0' && fi < num_features) {
+            while (*q == ' ' || *q == '\t') {
+                q++;
+            }
+            if (*q == '\0') {
+                break;
+            }
+            const char *s = q;
+            while (*q != '\0' && *q != ' ' && *q != '\t') {
+                q++;
+            }
+            fkeys[fi] = s;
+            flens[fi] = (uint32_t)(q - s);
+            fi++;
+        }
+        if (build_str_ht(fkeys, flens, fi, &m->feat_ht, &m->feat_ht_mask) != 0) {
+            return -1;
+        }
+    }
+
+    /* Scratch arrays for one tree's lines. */
+    uint32_t max_splits = (max_leaves_any > 1u) ? (max_leaves_any - 1u) : 1u;
+    int32_t *s_feat = (int32_t *)alloc_aligned((size_t)max_splits * sizeof(int32_t), 64u);
+    double *s_thr = (double *)alloc_aligned((size_t)max_splits * sizeof(double), 64u);
+    uint32_t *s_dt = (uint32_t *)alloc_aligned((size_t)max_splits * sizeof(uint32_t), 64u);
+    int32_t *s_left = (int32_t *)alloc_aligned((size_t)max_splits * sizeof(int32_t), 64u);
+    int32_t *s_right = (int32_t *)alloc_aligned((size_t)max_splits * sizeof(int32_t), 64u);
+    double *s_leaf = (double *)alloc_aligned((size_t)max_leaves_any * sizeof(double), 64u);
+    uint32_t *s_cbound = (uint32_t *)alloc_aligned(((size_t)max_splits + 2u) * sizeof(uint32_t), 64u);
+    if (s_feat == NULL || s_thr == NULL || s_dt == NULL || s_left == NULL ||
+        s_right == NULL || s_leaf == NULL || s_cbound == NULL) {
+        return -1;
+    }
+
+    /* Pass 2: parse each Tree=... block. */
+    uint32_t cur_tree = UINT32_MAX;
+    uint32_t cur_leaves = 0u;
+    uint32_t cur_cbound_cnt = 0u;
+    uint32_t cur_cat_base = 0u;
+    uint32_t cat_cursor = 0u;
+    bool in_tree = false;
+
+    p = buf;
+    while (p <= end) {
+        bool at_end = (p >= end);
+        bool is_new_tree = (!at_end && strncmp(p, "Tree=", 5u) == 0);
+        bool is_section_end = (at_end || is_new_tree || strncmp(p, "end of trees", 12u) == 0);
+
+        if (in_tree && is_section_end && cur_tree < num_trees) {
+            uint32_t nsplits = (cur_leaves > 1u) ? (cur_leaves - 1u) : 0u;
+            uint32_t nnodes = nsplits + cur_leaves;
+            gbdt_node_t *nodes = (gbdt_node_t *)alloc_aligned(
+                (size_t)nnodes * sizeof(gbdt_node_t), 64u);
+            if (nodes == NULL) {
+                return -1;
+            }
+            (void)memset(nodes, 0, (size_t)nnodes * sizeof(gbdt_node_t));
+
+            for (uint32_t i = 0u; i < nsplits; i++) {
+                uint32_t dt = s_dt[i];
+                uint32_t fidx = (s_feat[i] >= 0 && (uint32_t)s_feat[i] < num_features)
+                                    ? (uint32_t)s_feat[i]
+                                    : 0u;
+                nodes[i].feature_idx = fidx;
+                nodes[i].left_child = (s_left[i] >= 0)
+                                          ? (uint32_t)s_left[i]
+                                          : (nsplits + (uint32_t)(~s_left[i]));
+                nodes[i].right_child = (s_right[i] >= 0)
+                                           ? (uint32_t)s_right[i]
+                                           : (nsplits + (uint32_t)(~s_right[i]));
+                uint8_t flags = ((dt & 2u) != 0u) ? GBDT_NODE_DEFAULT_LEFT : 0u;
+                nodes[i].missing_type = (uint8_t)((dt >> 2u) & 3u);
+
+                if ((dt & 1u) != 0u) {
+                    flags |= GBDT_NODE_CAT;
+                    feat_is_cat[fidx] = 1u;
+                    uint32_t cidx = (uint32_t)s_thr[i];
+                    if (cidx + 1u < cur_cbound_cnt) {
+                        uint32_t b0 = s_cbound[cidx];
+                        uint32_t b1 = s_cbound[cidx + 1u];
+                        nodes[i].cat_offset = cur_cat_base + b0;
+                        nodes[i].cat_words = (uint16_t)(b1 - b0);
+                    }
+                } else {
+                    nodes[i].threshold = s_thr[i];
+                }
+                nodes[i].flags = flags;
+            }
+            for (uint32_t l = 0u; l < cur_leaves; l++) {
+                nodes[nsplits + l].flags = GBDT_NODE_LEAF;
+                nodes[nsplits + l].threshold = s_leaf[l];
+            }
+            trees[cur_tree].nodes = nodes;
+            trees[cur_tree].num_nodes = nnodes;
+            trees[cur_tree].class_idx = cur_tree % num_classes;
+            in_tree = false;
+        }
+
+        if (at_end) {
+            break;
+        }
+
+        if (is_new_tree) {
+            cur_tree = (uint32_t)strtoul(p + 5, NULL, 10);
+            cur_leaves = 0u;
+            cur_cbound_cnt = 0u;
+            cur_cat_base = cat_cursor;
+            in_tree = true;
+        } else if (in_tree) {
+            if (strncmp(p, "num_leaves=", 11u) == 0) {
+                cur_leaves = (uint32_t)strtoul(p + 11, NULL, 10);
+            } else if (strncmp(p, "split_feature=", 14u) == 0) {
+                (void)parse_i32_list(p + 14, s_feat, max_splits);
+            } else if (strncmp(p, "threshold=", 10u) == 0) {
+                (void)parse_f64_list(p + 10, s_thr, max_splits);
+            } else if (strncmp(p, "decision_type=", 14u) == 0) {
+                (void)parse_u32_list(p + 14, s_dt, max_splits);
+            } else if (strncmp(p, "left_child=", 11u) == 0) {
+                (void)parse_i32_list(p + 11, s_left, max_splits);
+            } else if (strncmp(p, "right_child=", 12u) == 0) {
+                (void)parse_i32_list(p + 12, s_right, max_splits);
+            } else if (strncmp(p, "leaf_value=", 11u) == 0) {
+                (void)parse_f64_list(p + 11, s_leaf, max_leaves_any);
+            } else if (strncmp(p, "cat_boundaries=", 15u) == 0) {
+                cur_cbound_cnt = parse_u32_list(p + 15, s_cbound, max_splits + 2u);
+            } else if (strncmp(p, "cat_threshold=", 14u) == 0 && cat_bitsets != NULL) {
+                uint32_t rem = (total_cat_words > cat_cursor) ? (total_cat_words - cat_cursor) : 0u;
+                cur_cat_base = cat_cursor;
+                cat_cursor += parse_u32_list(p + 14, cat_bitsets + cat_cursor, rem);
+            }
+        }
+
+        p += strlen(p) + 1u;
+    }
+
+    if (pandas_cat_line != NULL) {
+        if (parse_lgb_pandas_categorical(pandas_cat_line, cat_maps, feat_is_cat, num_features) != 0) {
+            return -1;
+        }
+    }
+
+    m->base_margins = base_margins;
+    m->feat_is_cat = feat_is_cat;
+    m->feat_cat_maps = cat_maps;
+    m->cat_bitsets = cat_bitsets;
+    m->cat_bitsets_len = cat_cursor;
+
+    return gbdt_compile_trees(m, trees, num_trees);
+}
+
+/* ========================================================================= */
+/* Part 4: XGBoost JSON Parser (XGBoost >= 2.0 schema)                       */
+/* ========================================================================= */
+
+typedef struct jcursor {
+    const char *p;
+    const char *end;
+} jcursor_t;
+
+static void j_ws(jcursor_t *c)
+{
+    while (c->p < c->end && (*c->p == ' ' || *c->p == '\t' || *c->p == '\r' || *c->p == '\n')) {
+        c->p++;
+    }
+}
+
+static bool j_read_str(jcursor_t *c, const char **out_s, uint32_t *out_len)
+{
+    j_ws(c);
+    if (c->p >= c->end || *c->p != '"') {
+        return false;
+    }
+    c->p++;
+    const char *s = c->p;
+    while (c->p < c->end && *c->p != '"') {
+        if (*c->p == '\\' && c->p + 1 < c->end) {
+            c->p += 2;
+        } else {
+            c->p++;
+        }
+    }
+    if (c->p >= c->end) {
+        return false;
+    }
+    *out_s = s;
+    *out_len = (uint32_t)(c->p - s);
+    c->p++;
+    return true;
+}
+
+static bool j_skip_val(jcursor_t *c)
+{
+    j_ws(c);
+    if (c->p >= c->end) {
+        return false;
+    }
+    char ch = *c->p;
+    if (ch == '"') {
+        const char *s = NULL;
+        uint32_t l = 0u;
+        return j_read_str(c, &s, &l);
+    }
+    if (ch == '{' || ch == '[') {
+        int depth = 0;
+        while (c->p < c->end) {
+            char cur = *c->p++;
+            if (cur == '"') {
+                while (c->p < c->end && *c->p != '"') {
+                    if (*c->p == '\\' && c->p + 1 < c->end) {
+                        c->p += 2;
+                    } else {
+                        c->p++;
+                    }
+                }
+                if (c->p < c->end) {
+                    c->p++;
+                }
+            } else if (cur == '{' || cur == '[') {
+                depth++;
+            } else if (cur == '}' || cur == ']') {
+                depth--;
+                if (depth == 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    while (c->p < c->end && *c->p != ',' && *c->p != '}' && *c->p != ']' &&
+           *c->p != ' ' && *c->p != '\t' && *c->p != '\r' && *c->p != '\n') {
+        c->p++;
+    }
+    return true;
+}
+
+static uint32_t j_count_array(jcursor_t c)
+{
+    j_ws(&c);
+    if (c.p >= c.end || *c.p != '[') {
+        return 0u;
+    }
+    c.p++;
+    j_ws(&c);
+    if (c.p < c.end && *c.p == ']') {
+        return 0u;
+    }
+    uint32_t cnt = 0u;
+    while (c.p < c.end) {
+        if (!j_skip_val(&c)) {
+            break;
+        }
+        cnt++;
+        j_ws(&c);
+        if (c.p < c.end && *c.p == ',') {
+            c.p++;
+        } else {
+            break;
+        }
+    }
+    return cnt;
+}
+
+static bool j_read_i32_array(jcursor_t *c, int32_t **out_arr, uint32_t *out_cnt)
+{
+    uint32_t n = j_count_array(*c);
+    j_ws(c);
+    if (c->p >= c->end || *c->p != '[') {
+        return false;
+    }
+    c->p++;
+    int32_t *arr = (n > 0u) ? (int32_t *)alloc_aligned((size_t)n * sizeof(int32_t), 64u) : NULL;
+    if (n > 0u && arr == NULL) {
+        return false;
+    }
+    uint32_t i = 0u;
+    j_ws(c);
+    while (c->p < c->end && *c->p != ']' && i < n) {
+        j_ws(c);
+        char *ep = NULL;
+        long v = strtol(c->p, &ep, 10);
+        if (ep == c->p) {
+            return false;
+        }
+        arr[i++] = (int32_t)v;
+        c->p = ep;
+        j_ws(c);
+        if (c->p < c->end && *c->p == ',') {
+            c->p++;
+        }
+    }
+    j_ws(c);
+    if (c->p < c->end && *c->p == ']') {
+        c->p++;
+    }
+    *out_arr = arr;
+    *out_cnt = i;
+    return true;
+}
+
+static bool j_read_f64_array(jcursor_t *c, double **out_arr, uint32_t *out_cnt)
+{
+    uint32_t n = j_count_array(*c);
+    j_ws(c);
+    if (c->p >= c->end || *c->p != '[') {
+        return false;
+    }
+    c->p++;
+    double *arr = (n > 0u) ? (double *)alloc_aligned((size_t)n * sizeof(double), 64u) : NULL;
+    if (n > 0u && arr == NULL) {
+        return false;
+    }
+    uint32_t i = 0u;
+    j_ws(c);
+    while (c->p < c->end && *c->p != ']' && i < n) {
+        j_ws(c);
+        char *ep = NULL;
+        double v = strtod(c->p, &ep);
+        if (ep == c->p) {
+            return false;
+        }
+        arr[i++] = v;
+        c->p = ep;
+        j_ws(c);
+        if (c->p < c->end && *c->p == ',') {
+            c->p++;
+        }
+    }
+    j_ws(c);
+    if (c->p < c->end && *c->p == ']') {
+        c->p++;
+    }
+    *out_arr = arr;
+    *out_cnt = i;
+    return true;
+}
+
+static bool j_key_eq(const char *k, uint32_t klen, const char *lit)
+{
+    size_t n = strlen(lit);
+    return (size_t)klen == n && memcmp(k, lit, n) == 0;
+}
+
+static double xgb_transform_base_score(double raw, gbdt_objective_t obj)
+{
+    if (obj == GBDT_OBJ_BINARY) {
+        if (raw > 0.0 && raw < 1.0) {
+            return log(raw / (1.0 - raw));
+        }
+        return 0.0;
+    }
+    if (obj == GBDT_OBJ_POISSON) {
+        return (raw > 0.0) ? log(raw) : 0.0;
+    }
+    return raw;
+}
+
+static int parse_xgb_tree(jcursor_t *c,
+                          gbdt_tree_t *out_tree,
+                          uint32_t class_idx,
+                          uint32_t num_features,
+                          uint32_t *cat_bitsets,
+                          uint32_t *cat_cursor,
+                          uint32_t cat_cap)
+{
+    j_ws(c);
+    if (c->p >= c->end || *c->p != '{') {
+        return -1;
+    }
+    c->p++;
+
+    int32_t *left_ch = NULL;
+    uint32_t left_cnt = 0u;
+    int32_t *right_ch = NULL;
+    uint32_t right_cnt = 0u;
+    int32_t *split_idx = NULL;
+    uint32_t split_cnt = 0u;
+    double *split_cond = NULL;
+    uint32_t cond_cnt = 0u;
+    int32_t *def_left = NULL;
+    uint32_t def_cnt = 0u;
+    int32_t *split_type = NULL;
+    uint32_t stype_cnt = 0u;
+    int32_t *cat_nodes = NULL;
+    uint32_t cnodes_cnt = 0u;
+    int32_t *cat_segs = NULL;
+    uint32_t csegs_cnt = 0u;
+    int32_t *cat_sizes = NULL;
+    uint32_t csizes_cnt = 0u;
+    int32_t *cats = NULL;
+    uint32_t cats_cnt = 0u;
+
+    while (c->p < c->end) {
+        j_ws(c);
+        if (c->p < c->end && *c->p == '}') {
+            c->p++;
+            break;
+        }
+        const char *k = NULL;
+        uint32_t klen = 0u;
+        if (!j_read_str(c, &k, &klen)) {
+            return -1;
+        }
+        j_ws(c);
+        if (c->p >= c->end || *c->p != ':') {
+            return -1;
+        }
+        c->p++;
+
+        bool ok = true;
+        if (j_key_eq(k, klen, "left_children")) {
+            ok = j_read_i32_array(c, &left_ch, &left_cnt);
+        } else if (j_key_eq(k, klen, "right_children")) {
+            ok = j_read_i32_array(c, &right_ch, &right_cnt);
+        } else if (j_key_eq(k, klen, "split_indices")) {
+            ok = j_read_i32_array(c, &split_idx, &split_cnt);
+        } else if (j_key_eq(k, klen, "split_conditions")) {
+            ok = j_read_f64_array(c, &split_cond, &cond_cnt);
+        } else if (j_key_eq(k, klen, "default_left")) {
+            ok = j_read_i32_array(c, &def_left, &def_cnt);
+        } else if (j_key_eq(k, klen, "split_type")) {
+            ok = j_read_i32_array(c, &split_type, &stype_cnt);
+        } else if (j_key_eq(k, klen, "categories_nodes")) {
+            ok = j_read_i32_array(c, &cat_nodes, &cnodes_cnt);
+        } else if (j_key_eq(k, klen, "categories_segments")) {
+            ok = j_read_i32_array(c, &cat_segs, &csegs_cnt);
+        } else if (j_key_eq(k, klen, "categories_sizes")) {
+            ok = j_read_i32_array(c, &cat_sizes, &csizes_cnt);
+        } else if (j_key_eq(k, klen, "categories")) {
+            ok = j_read_i32_array(c, &cats, &cats_cnt);
+        } else {
+            ok = j_skip_val(c);
+        }
+        if (!ok) {
+            return -1;
+        }
+        j_ws(c);
+        if (c->p < c->end && *c->p == ',') {
+            c->p++;
+        }
+    }
+
+    if (left_cnt == 0u || right_cnt != left_cnt || split_cnt != left_cnt || cond_cnt != left_cnt) {
+        return -1;
+    }
+
+    gbdt_node_t *nodes = (gbdt_node_t *)alloc_aligned((size_t)left_cnt * sizeof(gbdt_node_t), 64u);
+    if (nodes == NULL) {
+        return -1;
+    }
+    (void)memset(nodes, 0, (size_t)left_cnt * sizeof(gbdt_node_t));
+
+    for (uint32_t i = 0u; i < left_cnt; i++) {
+        if (left_ch[i] < 0) {
+            nodes[i].flags = GBDT_NODE_LEAF;
+            nodes[i].threshold = split_cond[i];
+        } else {
+            uint32_t fidx = (split_idx[i] >= 0 && (uint32_t)split_idx[i] < num_features)
+                                ? (uint32_t)split_idx[i]
+                                : 0u;
+            nodes[i].feature_idx = fidx;
+            nodes[i].left_child = (uint32_t)left_ch[i];
+            nodes[i].right_child = (uint32_t)right_ch[i];
+            nodes[i].threshold = split_cond[i];
+            nodes[i].missing_type = (uint8_t)GBDT_MISS_NAN;
+            uint8_t flags = (i < def_cnt && def_left[i] != 0) ? GBDT_NODE_DEFAULT_LEFT : 0u;
+            if (i < stype_cnt && split_type[i] == 1) {
+                flags |= GBDT_NODE_CAT | GBDT_NODE_CAT_MATCH_RIGHT;
+            }
+            nodes[i].flags = flags;
+        }
+    }
+
+    /* Populate categorical bitsets for nodes listed in categories_nodes. */
+    for (uint32_t ci = 0u; ci < cnodes_cnt && ci < csegs_cnt && ci < csizes_cnt; ci++) {
+        if (cat_nodes[ci] < 0 || (uint32_t)cat_nodes[ci] >= left_cnt) {
+            continue;
+        }
+        uint32_t nid = (uint32_t)cat_nodes[ci];
+        uint32_t seg = (cat_segs[ci] >= 0) ? (uint32_t)cat_segs[ci] : 0u;
+        uint32_t sz = (cat_sizes[ci] >= 0) ? (uint32_t)cat_sizes[ci] : 0u;
+        int32_t max_cat = -1;
+        for (uint32_t k = 0u; k < sz && (seg + k) < cats_cnt; k++) {
+            if (cats[seg + k] > max_cat) {
+                max_cat = cats[seg + k];
+            }
+        }
+        if (max_cat < 0) {
+            continue;
+        }
+        uint32_t words = ((uint32_t)max_cat >> 5u) + 1u;
+        if (*cat_cursor + words > cat_cap) {
+            return -1;
+        }
+        uint32_t base = *cat_cursor;
+        (void)memset(cat_bitsets + base, 0, (size_t)words * sizeof(uint32_t));
+        for (uint32_t k = 0u; k < sz && (seg + k) < cats_cnt; k++) {
+            int32_t cv = cats[seg + k];
+            if (cv >= 0) {
+                uint32_t u = (uint32_t)cv;
+                cat_bitsets[base + (u >> 5u)] |= (1u << (u & 31u));
+            }
+        }
+        nodes[nid].flags |= GBDT_NODE_CAT | GBDT_NODE_CAT_MATCH_RIGHT;
+        nodes[nid].cat_offset = base;
+        nodes[nid].cat_words = (uint16_t)words;
+        *cat_cursor += words;
+    }
+
+    out_tree->nodes = nodes;
+    out_tree->num_nodes = left_cnt;
+    out_tree->class_idx = class_idx;
+    return 0;
+}
+
+static int load_xgboost_json(gbdt_model_t *m, const char *buf, size_t len)
+{
+    jcursor_t root = { buf, buf + len };
+    j_ws(&root);
+    if (root.p >= root.end || *root.p != '{') {
+        return -1;
+    }
+    root.p++;
+
+    jcursor_t learner = { NULL, NULL };
+    while (root.p < root.end) {
+        j_ws(&root);
+        if (root.p < root.end && *root.p == '}') {
+            break;
+        }
+        const char *k = NULL;
+        uint32_t klen = 0u;
+        if (!j_read_str(&root, &k, &klen)) {
+            return -1;
+        }
+        j_ws(&root);
+        if (root.p >= root.end || *root.p != ':') {
+            return -1;
+        }
+        root.p++;
+        if (j_key_eq(k, klen, "learner")) {
+            learner = root;
+            break;
+        }
+        if (!j_skip_val(&root)) {
+            return -1;
+        }
+        j_ws(&root);
+        if (root.p < root.end && *root.p == ',') {
+            root.p++;
+        }
+    }
+    if (learner.p == NULL) {
+        return -1;
+    }
+
+    j_ws(&learner);
+    if (learner.p >= learner.end || *learner.p != '{') {
+        return -1;
+    }
+    learner.p++;
+
+    uint32_t num_classes = 1u;
+    uint32_t num_features = 0u;
+    gbdt_objective_t obj = GBDT_OBJ_REGRESSION;
+    const char *base_score_str = NULL;
+    uint32_t base_score_len = 0u;
+    jcursor_t fnames_cur = { NULL, NULL };
+    jcursor_t ftypes_cur = { NULL, NULL };
+    jcursor_t gbm_cur = { NULL, NULL };
+
+    while (learner.p < learner.end) {
+        j_ws(&learner);
+        if (learner.p < learner.end && *learner.p == '}') {
+            break;
+        }
+        const char *k = NULL;
+        uint32_t klen = 0u;
+        if (!j_read_str(&learner, &k, &klen)) {
+            return -1;
+        }
+        j_ws(&learner);
+        if (learner.p >= learner.end || *learner.p != ':') {
+            return -1;
+        }
+        learner.p++;
+
+        if (j_key_eq(k, klen, "feature_names")) {
+            fnames_cur = learner;
+            if (!j_skip_val(&learner)) {
+                return -1;
+            }
+        } else if (j_key_eq(k, klen, "feature_types")) {
+            ftypes_cur = learner;
+            if (!j_skip_val(&learner)) {
+                return -1;
+            }
+        } else if (j_key_eq(k, klen, "learner_model_param")) {
+            j_ws(&learner);
+            if (learner.p >= learner.end || *learner.p != '{') {
+                return -1;
+            }
+            learner.p++;
+            while (learner.p < learner.end) {
+                j_ws(&learner);
+                if (learner.p < learner.end && *learner.p == '}') {
+                    learner.p++;
+                    break;
+                }
+                const char *pk = NULL;
+                uint32_t pklen = 0u;
+                if (!j_read_str(&learner, &pk, &pklen)) {
+                    return -1;
+                }
+                j_ws(&learner);
+                if (learner.p >= learner.end || *learner.p != ':') {
+                    return -1;
+                }
+                learner.p++;
+                const char *pv = NULL;
+                uint32_t pvlen = 0u;
+                if (j_read_str(&learner, &pv, &pvlen)) {
+                    if (j_key_eq(pk, pklen, "num_class")) {
+                        unsigned long v = strtoul(pv, NULL, 10);
+                        num_classes = (v > 1ul && v <= (unsigned long)GBDT_MAX_CLASSES) ? (uint32_t)v : 1u;
+                    } else if (j_key_eq(pk, pklen, "num_feature")) {
+                        num_features = (uint32_t)strtoul(pv, NULL, 10);
+                    } else if (j_key_eq(pk, pklen, "base_score")) {
+                        base_score_str = pv;
+                        base_score_len = pvlen;
+                    }
+                } else if (!j_skip_val(&learner)) {
+                    return -1;
+                }
+                j_ws(&learner);
+                if (learner.p < learner.end && *learner.p == ',') {
+                    learner.p++;
+                }
+            }
+        } else if (j_key_eq(k, klen, "objective")) {
+            j_ws(&learner);
+            if (learner.p >= learner.end || *learner.p != '{') {
+                return -1;
+            }
+            learner.p++;
+            while (learner.p < learner.end) {
+                j_ws(&learner);
+                if (learner.p < learner.end && *learner.p == '}') {
+                    learner.p++;
+                    break;
+                }
+                const char *ok = NULL;
+                uint32_t oklen = 0u;
+                if (!j_read_str(&learner, &ok, &oklen)) {
+                    return -1;
+                }
+                j_ws(&learner);
+                if (learner.p >= learner.end || *learner.p != ':') {
+                    return -1;
+                }
+                learner.p++;
+                if (j_key_eq(ok, oklen, "name")) {
+                    const char *ov = NULL;
+                    uint32_t ovlen = 0u;
+                    if (j_read_str(&learner, &ov, &ovlen)) {
+                        if (j_key_eq(ov, ovlen, "binary:logistic")) {
+                            obj = GBDT_OBJ_BINARY;
+                        } else if (j_key_eq(ov, ovlen, "multi:softprob")) {
+                            obj = GBDT_OBJ_MULTICLASS;
+                        } else if (j_key_eq(ov, ovlen, "count:poisson")) {
+                            obj = GBDT_OBJ_POISSON;
+                        } else {
+                            obj = GBDT_OBJ_REGRESSION;
+                        }
+                    }
+                } else if (!j_skip_val(&learner)) {
+                    return -1;
+                }
+                j_ws(&learner);
+                if (learner.p < learner.end && *learner.p == ',') {
+                    learner.p++;
+                }
+            }
+        } else if (j_key_eq(k, klen, "gradient_booster")) {
+            gbm_cur = learner;
+            if (!j_skip_val(&learner)) {
+                return -1;
+            }
+        } else {
+            if (!j_skip_val(&learner)) {
+                return -1;
+            }
+        }
+
+        j_ws(&learner);
+        if (learner.p < learner.end && *learner.p == ',') {
+            learner.p++;
+        }
+    }
+
+    if (num_features == 0u || gbm_cur.p == NULL) {
+        return -1;
+    }
+
+    m->library = GBDT_LIB_XGBOOST;
+    m->objective = obj;
+    m->num_classes = num_classes;
+    m->num_features = num_features;
+    m->average_output = false;
+    m->use_f32_cmp = true;
+
+    double *base_margins = (double *)alloc_aligned((size_t)num_classes * sizeof(double), 64u);
+    uint8_t *feat_is_cat = (uint8_t *)alloc_aligned((size_t)num_features, 64u);
+    gbdt_cat_map_t *cat_maps = (gbdt_cat_map_t *)alloc_aligned(
+        (size_t)num_features * sizeof(gbdt_cat_map_t), 64u);
+    if (base_margins == NULL || feat_is_cat == NULL || cat_maps == NULL) {
+        return -1;
+    }
+    (void)memset(feat_is_cat, 0, (size_t)num_features);
+    (void)memset(cat_maps, 0, (size_t)num_features * sizeof(gbdt_cat_map_t));
+    for (uint32_t c = 0u; c < num_classes; c++) {
+        base_margins[c] = 0.0;
+    }
+
+    if (base_score_str != NULL && base_score_len > 0u) {
+        const char *bp = base_score_str;
+        const char *bend = base_score_str + base_score_len;
+        if (*bp == '[') {
+            bp++;
+        }
+        uint32_t ci = 0u;
+        while (bp < bend && ci < num_classes) {
+            while (bp < bend && (*bp == ' ' || *bp == ',' || *bp == '\t')) {
+                bp++;
+            }
+            if (bp >= bend || *bp == ']') {
+                break;
+            }
+            char *ep = NULL;
+            double v = strtod(bp, &ep);
+            if (ep == bp) {
+                break;
+            }
+            base_margins[ci++] = xgb_transform_base_score(v, obj);
+            bp = ep;
+        }
+        if (ci == 1u && num_classes > 1u) {
+            for (uint32_t c = 1u; c < num_classes; c++) {
+                base_margins[c] = base_margins[0];
+            }
+        }
+    }
+
+    if (fnames_cur.p != NULL) {
+        uint32_t fn = j_count_array(fnames_cur);
+        if (fn > 0u) {
+            const char **fkeys = (const char **)alloc_aligned((size_t)fn * sizeof(const char *), 64u);
+            uint32_t *flens = (uint32_t *)alloc_aligned((size_t)fn * sizeof(uint32_t), 64u);
+            if (fkeys == NULL || flens == NULL) {
+                return -1;
+            }
+            j_ws(&fnames_cur);
+            fnames_cur.p++;
+            uint32_t fi = 0u;
+            while (fnames_cur.p < fnames_cur.end && *fnames_cur.p != ']' && fi < fn) {
+                if (!j_read_str(&fnames_cur, &fkeys[fi], &flens[fi])) {
+                    break;
+                }
+                fi++;
+                j_ws(&fnames_cur);
+                if (fnames_cur.p < fnames_cur.end && *fnames_cur.p == ',') {
+                    fnames_cur.p++;
+                }
+            }
+            if (build_str_ht(fkeys, flens, fi, &m->feat_ht, &m->feat_ht_mask) != 0) {
+                return -1;
+            }
+        }
+    }
+
+    if (ftypes_cur.p != NULL) {
+        j_ws(&ftypes_cur);
+        if (ftypes_cur.p < ftypes_cur.end && *ftypes_cur.p == '[') {
+            ftypes_cur.p++;
+            uint32_t fi = 0u;
+            while (ftypes_cur.p < ftypes_cur.end && *ftypes_cur.p != ']' && fi < num_features) {
+                const char *ts = NULL;
+                uint32_t tlen = 0u;
+                if (!j_read_str(&ftypes_cur, &ts, &tlen)) {
+                    break;
+                }
+                if (tlen == 1u && ts[0] == 'c') {
+                    feat_is_cat[fi] = 1u;
+                }
+                fi++;
+                j_ws(&ftypes_cur);
+                if (ftypes_cur.p < ftypes_cur.end && *ftypes_cur.p == ',') {
+                    ftypes_cur.p++;
+                }
+            }
+        }
+    }
+
+    /* Navigate gradient_booster -> model -> {tree_info, trees}. */
+    j_ws(&gbm_cur);
+    if (gbm_cur.p >= gbm_cur.end || *gbm_cur.p != '{') {
+        return -1;
+    }
+    gbm_cur.p++;
+    jcursor_t model_cur = { NULL, NULL };
+    while (gbm_cur.p < gbm_cur.end) {
+        j_ws(&gbm_cur);
+        if (gbm_cur.p < gbm_cur.end && *gbm_cur.p == '}') {
+            break;
+        }
+        const char *k = NULL;
+        uint32_t klen = 0u;
+        if (!j_read_str(&gbm_cur, &k, &klen)) {
+            return -1;
+        }
+        j_ws(&gbm_cur);
+        if (gbm_cur.p >= gbm_cur.end || *gbm_cur.p != ':') {
+            return -1;
+        }
+        gbm_cur.p++;
+        if (j_key_eq(k, klen, "model")) {
+            model_cur = gbm_cur;
+            break;
+        }
+        if (!j_skip_val(&gbm_cur)) {
+            return -1;
+        }
+        j_ws(&gbm_cur);
+        if (gbm_cur.p < gbm_cur.end && *gbm_cur.p == ',') {
+            gbm_cur.p++;
+        }
+    }
+    if (model_cur.p == NULL) {
+        return -1;
+    }
+
+    j_ws(&model_cur);
+    if (model_cur.p >= model_cur.end || *model_cur.p != '{') {
+        return -1;
+    }
+    model_cur.p++;
+
+    int32_t *tree_info = NULL;
+    uint32_t tree_info_cnt = 0u;
+    jcursor_t trees_cur = { NULL, NULL };
+
+    while (model_cur.p < model_cur.end) {
+        j_ws(&model_cur);
+        if (model_cur.p < model_cur.end && *model_cur.p == '}') {
+            break;
+        }
+        const char *k = NULL;
+        uint32_t klen = 0u;
+        if (!j_read_str(&model_cur, &k, &klen)) {
+            return -1;
+        }
+        j_ws(&model_cur);
+        if (model_cur.p >= model_cur.end || *model_cur.p != ':') {
+            return -1;
+        }
+        model_cur.p++;
+        if (j_key_eq(k, klen, "tree_info")) {
+            if (!j_read_i32_array(&model_cur, &tree_info, &tree_info_cnt)) {
+                return -1;
+            }
+        } else if (j_key_eq(k, klen, "trees")) {
+            trees_cur = model_cur;
+            if (!j_skip_val(&model_cur)) {
+                return -1;
+            }
+        } else {
+            if (!j_skip_val(&model_cur)) {
+                return -1;
+            }
+        }
+        j_ws(&model_cur);
+        if (model_cur.p < model_cur.end && *model_cur.p == ',') {
+            model_cur.p++;
+        }
+    }
+
+    if (trees_cur.p == NULL) {
+        return -1;
+    }
+
+    uint32_t num_trees = j_count_array(trees_cur);
+    if (num_trees == 0u) {
+        return -1;
+    }
+
+    gbdt_tree_t *trees = (gbdt_tree_t *)alloc_aligned((size_t)num_trees * sizeof(gbdt_tree_t), 64u);
+    const uint32_t cat_cap = 262144u;
+    uint32_t *cat_bitsets = (uint32_t *)alloc_aligned((size_t)cat_cap * sizeof(uint32_t), 64u);
+    if (trees == NULL || cat_bitsets == NULL) {
+        return -1;
+    }
+    uint32_t cat_cursor = 0u;
+
+    j_ws(&trees_cur);
+    trees_cur.p++;
+    for (uint32_t ti = 0u; ti < num_trees; ti++) {
+        uint32_t cidx = (ti < tree_info_cnt && tree_info[ti] >= 0 &&
+                         (uint32_t)tree_info[ti] < num_classes)
+                            ? (uint32_t)tree_info[ti]
+                            : (ti % num_classes);
+        if (parse_xgb_tree(&trees_cur, &trees[ti], cidx, num_features,
+                           cat_bitsets, &cat_cursor, cat_cap) != 0) {
+            return -1;
+        }
+        j_ws(&trees_cur);
+        if (trees_cur.p < trees_cur.end && *trees_cur.p == ',') {
+            trees_cur.p++;
+        }
+    }
+
+    m->base_margins = base_margins;
+    m->feat_is_cat = feat_is_cat;
+    m->feat_cat_maps = cat_maps;
+    m->cat_bitsets = cat_bitsets;
+    m->cat_bitsets_len = cat_cursor;
+
+    return gbdt_compile_trees(m, trees, num_trees);
+}
+
 int gbdt_model_load(gbdt_model_t *out, const char *model_path, gbdt_library_t library)
 {
     if (out == NULL || model_path == NULL) {
         return -1;
     }
     (void)memset(out, 0, sizeof(*out));
-    out->library = library;
-    out->use_f32_cmp = (library == GBDT_LIB_XGBOOST);
-    /* Full XGBoost JSON & LightGBM text file parsers wire into gbdt_compile_trees() on P2-0. */
-    return -1;
+
+    size_t len = 0u;
+    char *buf = read_entire_file_arena(model_path, &len);
+    if (buf == NULL || len == 0u) {
+        return -1;
+    }
+
+    if (library == GBDT_LIB_LIGHTGBM) {
+        return load_lightgbm_txt(out, buf, len);
+    }
+    return load_xgboost_json(out, buf, len);
 }
