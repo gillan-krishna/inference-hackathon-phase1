@@ -1,0 +1,167 @@
+#ifndef INFER_GBDT_H
+#define INFER_GBDT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define GBDT_MAX_CLASSES 256u
+#define GBDT_QS_BLOCK_TREES 64u
+#define GBDT_QS_MAX_LEAVES 64u
+
+typedef enum gbdt_library {
+    GBDT_LIB_XGBOOST = 0,
+    GBDT_LIB_LIGHTGBM = 1
+} gbdt_library_t;
+
+typedef enum gbdt_objective {
+    GBDT_OBJ_REGRESSION = 0,
+    GBDT_OBJ_BINARY = 1,
+    GBDT_OBJ_MULTICLASS = 2,
+    GBDT_OBJ_POISSON = 3
+} gbdt_objective_t;
+
+typedef enum gbdt_missing_type {
+    GBDT_MISS_NONE = 0,
+    GBDT_MISS_ZERO = 1,
+    GBDT_MISS_NAN = 2
+} gbdt_missing_type_t;
+
+/* Compact 32-byte tree node (2 nodes per 64-byte cache line). */
+typedef struct gbdt_node {
+    double threshold;       /* exact f64 threshold (or leaf value when is_leaf != 0) */
+    uint32_t left_child;    /* child index in tree's node array */
+    uint32_t right_child;   /* child index in tree's node array */
+    uint32_t feature_idx;   /* dense feature index 0..num_features-1 */
+    uint32_t cat_offset;    /* offset into model->cat_bitsets (in uint32_t words) */
+    uint16_t cat_words;     /* number of uint32_t words in categorical bitset */
+    uint8_t flags;          /* bit0: is_leaf, bit1: is_cat, bit2: default_left, bit3: cat_match_right */
+    uint8_t missing_type;   /* gbdt_missing_type_t (LightGBM); XGBoost always GBDT_MISS_NAN */
+} gbdt_node_t;
+
+_Static_assert(sizeof(gbdt_node_t) == 32u, "gbdt_node_t must be 32 bytes (2 per cache line)");
+
+#define GBDT_NODE_LEAF            ((uint8_t)0x01u)
+#define GBDT_NODE_CAT             ((uint8_t)0x02u)
+#define GBDT_NODE_DEFAULT_LEFT    ((uint8_t)0x04u)
+#define GBDT_NODE_CAT_MATCH_RIGHT ((uint8_t)0x08u)
+
+typedef struct gbdt_tree {
+    const gbdt_node_t *nodes;
+    uint32_t num_nodes;
+    uint32_t class_idx;
+} gbdt_tree_t;
+
+/* QuickScorer threshold entry (24 bytes): sorted ascending by threshold per feature. */
+typedef struct gbdt_qs_entry {
+    double threshold;       /* split threshold */
+    uint64_t mask;          /* bitmask clearing leaves in the left subtree */
+    uint16_t local_tree;    /* 0..GBDT_QS_BLOCK_TREES-1 within block */
+    uint16_t pad0;
+    uint32_t pad1;
+} gbdt_qs_entry_t;
+
+typedef struct gbdt_qs_miss_entry {
+    uint64_t mask;          /* bitmask clearing left subtree when feature is missing & !default_left */
+    uint16_t local_tree;
+    uint16_t pad0;
+    uint32_t pad1;
+} gbdt_qs_miss_entry_t;
+
+typedef struct gbdt_qs_feat_slice {
+    uint32_t feature_idx;
+    uint32_t entry_start;
+    uint32_t entry_count;
+    uint32_t miss_start;
+    uint32_t miss_count;
+} gbdt_qs_feat_slice_t;
+
+/* BlockWise QuickScorer block: up to 64 trees (<=64 leaves each), L1/L2 cache-resident. */
+typedef struct gbdt_qs_block {
+    uint32_t num_trees;
+    uint32_t num_feat_slices;
+    const gbdt_qs_feat_slice_t *feat_slices;
+    const gbdt_qs_entry_t *entries;
+    const gbdt_qs_miss_entry_t *miss_entries;
+    const double *leaf_values;      /* flat [num_trees * 64] leaf value table */
+    const uint32_t *tree_classes;   /* [num_trees] class index per tree */
+} gbdt_qs_block_t;
+
+/* Open-addressed string -> uint32_t hash table entry (R3 arena-backed). */
+typedef struct gbdt_str_slot {
+    const char *key;
+    uint64_t hash;
+    uint32_t key_len;
+    uint32_t value;
+    uint8_t used;
+    uint8_t pad[7];
+} gbdt_str_slot_t;
+
+typedef struct gbdt_cat_map {
+    const gbdt_str_slot_t *slots;
+    uint32_t mask;
+    uint32_t num_categories;
+} gbdt_cat_map_t;
+
+typedef struct gbdt_model {
+    gbdt_library_t library;
+    gbdt_objective_t objective;
+    uint32_t num_classes;       /* 1 for regression/binary/poisson; K for multiclass */
+    uint32_t num_features;
+    bool average_output;        /* LightGBM average_output flag */
+    bool use_f32_cmp;           /* true for XGBoost (f32 <), false for LightGBM (f64 <=) */
+    uint32_t total_trees;
+
+    /* Per-class initial margin (already transformed to margin space). */
+    const double *base_margins; /* [num_classes] */
+
+    /* O(1) feature name lookup & per-feature type metadata. */
+    const gbdt_str_slot_t *feat_ht;
+    uint32_t feat_ht_mask;
+    const uint8_t *feat_is_cat;         /* [num_features] */
+    const gbdt_cat_map_t *feat_cat_maps;/* [num_features] */
+
+    /* Categorical split bitsets referenced by gbdt_node_t::cat_offset. */
+    const uint32_t *cat_bitsets;
+    uint32_t cat_bitsets_len;
+
+    /* Backend A: BlockWise QuickScorer (<=64 leaves, numeric splits, no Zero-missing). */
+    const gbdt_qs_block_t *qs_blocks;
+    uint32_t num_qs_blocks;
+
+    /* Backend B: Cache-line-aligned tree traversal (>64 leaves, categorical, or Zero-missing). */
+    const gbdt_tree_t *fallback_trees;
+    uint32_t num_fallback_trees;
+} gbdt_model_t;
+
+/* Feature lookup helper (O(1) open-addressed FNV-1a). Returns UINT32_MAX if unused. */
+uint32_t gbdt_lookup_feature(const gbdt_model_t *m, const char *name, size_t len);
+
+/* Categorical label lookup helper. Returns -1 (missing) if label not in model schema. */
+int32_t gbdt_lookup_category(const gbdt_model_t *m, uint32_t feat_idx,
+                             const char *label, size_t len);
+
+/*
+ * Compile an array of parsed trees into the dual-backend representation
+ * (BlockWise QuickScorer for <=64-leaf numeric trees + fallback trees).
+ * All output arrays are allocated via alloc_aligned() (R3 compliant).
+ * Returns 0 on success, -1 on error.
+ */
+int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_trees);
+
+/*
+ * Load and compile an XGBoost JSON or LightGBM native text model from disk.
+ * All memory is allocated via alloc_aligned() (R3 compliant).
+ * Returns 0 on success, -1 on error.
+ */
+int gbdt_model_load(gbdt_model_t *out, const char *model_path, gbdt_library_t library);
+
+/*
+ * Run exact lossless inference on a dense feature vector `features[num_features]`.
+ * Missing values (numeric or categorical) are encoded as NAN (isnan(features[i]) != 0).
+ * Valid categorical codes are encoded as their non-negative integer value cast to double.
+ * Writes `m->num_classes` output values (post objective transform) into `out_preds`.
+ */
+void gbdt_predict(const gbdt_model_t *m, const double *features, double *out_preds);
+
+#endif /* INFER_GBDT_H */
