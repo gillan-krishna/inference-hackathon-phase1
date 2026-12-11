@@ -230,6 +230,122 @@ static int emit_qs_tree(const gbdt_tree_t *tree,
     return 0;
 }
 
+static bool tree_is_xgb_8b_eligible(const gbdt_tree_t *tree, uint32_t num_features)
+{
+    if (tree == NULL || tree->nodes == NULL || tree->num_nodes == 0u ||
+        tree->num_nodes > 65535u || num_features > 16383u) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < tree->num_nodes; i++) {
+        const gbdt_node_t *nd = &tree->nodes[i];
+        if ((nd->flags & GBDT_NODE_LEAF) != 0u) {
+            if ((double)(float)nd->threshold != nd->threshold) {
+                return false;
+            }
+        } else {
+            if ((nd->flags & GBDT_NODE_CAT) != 0u || nd->feature_idx > 16383u) {
+                return false;
+            }
+            if (nd->left_child == 0u || nd->left_child >= tree->num_nodes ||
+                nd->right_child == 0u || nd->right_child >= tree->num_nodes) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static int compile_bfs_xgb_tree(const gbdt_tree_t *src, gbdt_xgb_tree_t *dst)
+{
+    uint32_t n = src->num_nodes;
+    gbdt_xgb_node_t *out = (gbdt_xgb_node_t *)alloc_aligned((size_t)n * sizeof(gbdt_xgb_node_t), 64u);
+    uint32_t *bfs_q = (uint32_t *)alloc_aligned((size_t)n * sizeof(uint32_t), 64u);
+    uint8_t *depths = (uint8_t *)alloc_aligned((size_t)n, 64u);
+    uint16_t *old_to_new = (uint16_t *)alloc_aligned((size_t)n * sizeof(uint16_t), 64u);
+    if (out == NULL || bfs_q == NULL || depths == NULL || old_to_new == NULL) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        old_to_new[i] = 0u;
+    }
+
+    uint32_t qh = 0u;
+    uint32_t qt = 0u;
+    bfs_q[qt] = 0u;
+    depths[qt] = 0u;
+    old_to_new[0] = 0u;
+    qt++;
+    uint8_t max_d = 0u;
+
+    while (qh < qt) {
+        uint32_t u = bfs_q[qh];
+        uint8_t d = depths[qh];
+        qh++;
+        if (d > max_d) {
+            max_d = d;
+        }
+        const gbdt_node_t *nd = &src->nodes[u];
+        if ((nd->flags & GBDT_NODE_LEAF) == 0u) {
+            if (qt + 2u > n) {
+                return -1;
+            }
+            uint8_t nd_d = (d < 255u) ? (uint8_t)(d + 1u) : 255u;
+            old_to_new[nd->left_child] = (uint16_t)qt;
+            bfs_q[qt] = nd->left_child;
+            depths[qt] = nd_d;
+            qt++;
+            old_to_new[nd->right_child] = (uint16_t)qt;
+            bfs_q[qt] = nd->right_child;
+            depths[qt] = nd_d;
+            qt++;
+        }
+    }
+
+    for (uint32_t new_i = 0u; new_i < qt; new_i++) {
+        const gbdt_node_t *nd = &src->nodes[bfs_q[new_i]];
+        out[new_i].threshold = (float)nd->threshold;
+        if ((nd->flags & GBDT_NODE_LEAF) != 0u) {
+            /* Self-looping branchless leaf: left_child = self, is_internal = 0. */
+            out[new_i].left_child = (uint16_t)new_i;
+            out[new_i].feat_flags = 0u;
+        } else {
+            out[new_i].left_child = old_to_new[nd->left_child];
+            uint16_t ff = (uint16_t)(nd->feature_idx & 0x3FFFu) | (uint16_t)0x8000u;
+            if ((nd->flags & GBDT_NODE_DEFAULT_LEFT) != 0u) {
+                ff |= (uint16_t)0x4000u;
+            }
+            out[new_i].feat_flags = ff;
+        }
+    }
+
+    dst->nodes = out;
+    dst->num_nodes = qt;
+    dst->class_idx = src->class_idx;
+    dst->max_depth = max_d;
+    dst->pad[0] = 0u;
+    dst->pad[1] = 0u;
+    dst->pad[2] = 0u;
+    return 0;
+}
+
+static int cmp_xgb_tree_depth(const void *a, const void *b)
+{
+    const gbdt_xgb_tree_t *ta = (const gbdt_xgb_tree_t *)a;
+    const gbdt_xgb_tree_t *tb = (const gbdt_xgb_tree_t *)b;
+    if (ta->max_depth < tb->max_depth) { return -1; }
+    if (ta->max_depth > tb->max_depth) { return 1; }
+    return 0;
+}
+
+static int cmp_num_tree_depth(const void *a, const void *b)
+{
+    const gbdt_num_tree_t *ta = (const gbdt_num_tree_t *)a;
+    const gbdt_num_tree_t *tb = (const gbdt_num_tree_t *)b;
+    if (ta->max_depth < tb->max_depth) { return -1; }
+    if (ta->max_depth > tb->max_depth) { return 1; }
+    return 0;
+}
+
 static bool tree_is_num_eligible(const gbdt_tree_t *tree, uint32_t num_features)
 {
     if (tree == NULL || tree->nodes == NULL || tree->num_nodes == 0u ||
@@ -251,13 +367,14 @@ static bool tree_is_num_eligible(const gbdt_tree_t *tree, uint32_t num_features)
     return true;
 }
 
-static int compile_bfs_num_tree(const gbdt_tree_t *src, gbdt_num_tree_t *dst)
+static int compile_bfs_num_tree(const gbdt_tree_t *src, gbdt_num_tree_t *dst, uint8_t *miss_mask_out)
 {
     uint32_t n = src->num_nodes;
     gbdt_num_node_t *out = (gbdt_num_node_t *)alloc_aligned((size_t)n * sizeof(gbdt_num_node_t), 64u);
     uint32_t *bfs_q = (uint32_t *)alloc_aligned((size_t)n * sizeof(uint32_t), 64u);
+    uint8_t *depths = (uint8_t *)alloc_aligned((size_t)n, 64u);
     uint16_t *old_to_new = (uint16_t *)alloc_aligned((size_t)n * sizeof(uint16_t), 64u);
-    if (out == NULL || bfs_q == NULL || old_to_new == NULL) {
+    if (out == NULL || bfs_q == NULL || depths == NULL || old_to_new == NULL) {
         return -1;
     }
     for (uint32_t i = 0u; i < n; i++) {
@@ -266,20 +383,33 @@ static int compile_bfs_num_tree(const gbdt_tree_t *src, gbdt_num_tree_t *dst)
 
     uint32_t qh = 0u;
     uint32_t qt = 0u;
-    bfs_q[qt++] = 0u;
+    bfs_q[qt] = 0u;
+    depths[qt] = 0u;
     old_to_new[0] = 0u;
+    qt++;
+    uint8_t max_d = 0u;
 
     while (qh < qt) {
-        uint32_t u = bfs_q[qh++];
+        uint32_t u = bfs_q[qh];
+        uint8_t d = depths[qh];
+        qh++;
+        if (d > max_d) {
+            max_d = d;
+        }
         const gbdt_node_t *nd = &src->nodes[u];
         if ((nd->flags & GBDT_NODE_LEAF) == 0u) {
             if (qt + 2u > n) {
                 return -1;
             }
+            uint8_t nd_d = (d < 255u) ? (uint8_t)(d + 1u) : 255u;
             old_to_new[nd->left_child] = (uint16_t)qt;
-            bfs_q[qt++] = nd->left_child;
+            bfs_q[qt] = nd->left_child;
+            depths[qt] = nd_d;
+            qt++;
             old_to_new[nd->right_child] = (uint16_t)qt;
-            bfs_q[qt++] = nd->right_child;
+            bfs_q[qt] = nd->right_child;
+            depths[qt] = nd_d;
+            qt++;
         }
     }
 
@@ -287,8 +417,9 @@ static int compile_bfs_num_tree(const gbdt_tree_t *src, gbdt_num_tree_t *dst)
         const gbdt_node_t *nd = &src->nodes[bfs_q[new_i]];
         out[new_i].threshold = nd->threshold;
         if ((nd->flags & GBDT_NODE_LEAF) != 0u) {
-            out[new_i].left_child = 0u;
-            out[new_i].right_child = 0u;
+            /* Self-looping branchless leaf: left_child = right_child = self. */
+            out[new_i].left_child = (uint16_t)new_i;
+            out[new_i].right_child = (uint16_t)new_i;
             out[new_i].feature_idx = 0u;
             out[new_i].flags = 0u;
             out[new_i].missing_type = 0u;
@@ -296,14 +427,21 @@ static int compile_bfs_num_tree(const gbdt_tree_t *src, gbdt_num_tree_t *dst)
             out[new_i].left_child = old_to_new[nd->left_child];
             out[new_i].right_child = old_to_new[nd->right_child];
             out[new_i].feature_idx = (uint16_t)nd->feature_idx;
-            out[new_i].flags = nd->flags;
+            out[new_i].flags = nd->flags | GBDT_NUM_INTERNAL;
             out[new_i].missing_type = nd->missing_type;
+            if (nd->missing_type <= 2u) {
+                *miss_mask_out |= (uint8_t)(1u << nd->missing_type);
+            }
         }
     }
 
     dst->nodes = out;
     dst->num_nodes = qt;
     dst->class_idx = src->class_idx;
+    dst->max_depth = max_d;
+    dst->pad[0] = 0u;
+    dst->pad[1] = 0u;
+    dst->pad[2] = 0u;
     return 0;
 }
 
@@ -315,10 +453,13 @@ int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_t
 
     m->qs_blocks = NULL;
     m->num_qs_blocks = 0u;
+    m->xgb_trees = NULL;
+    m->num_xgb_trees = 0u;
     m->num_trees = NULL;
     m->num_num_trees = 0u;
     m->fallback_trees = NULL;
     m->num_fallback_trees = 0u;
+    m->uniform_missing_type = 3u;
     m->total_trees = num_trees;
 
     if (num_trees == 0u) {
@@ -326,19 +467,23 @@ int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_t
     }
 
     uint32_t *qs_indices = (uint32_t *)alloc_aligned((size_t)num_trees * sizeof(uint32_t), 64u);
+    uint32_t *xgb_indices = (uint32_t *)alloc_aligned((size_t)num_trees * sizeof(uint32_t), 64u);
     uint32_t *num_indices = (uint32_t *)alloc_aligned((size_t)num_trees * sizeof(uint32_t), 64u);
     uint32_t *fb_indices = (uint32_t *)alloc_aligned((size_t)num_trees * sizeof(uint32_t), 64u);
-    if (qs_indices == NULL || num_indices == NULL || fb_indices == NULL) {
+    if (qs_indices == NULL || xgb_indices == NULL || num_indices == NULL || fb_indices == NULL) {
         return -1;
     }
 
     uint32_t qs_cnt = 0u;
+    uint32_t xgb_cnt = 0u;
     uint32_t num_cnt = 0u;
     uint32_t fb_cnt = 0u;
     for (uint32_t i = 0u; i < num_trees; i++) {
         uint32_t leaves = 0u;
         if (tree_is_qs_eligible(&trees[i], m->use_f32_cmp, &leaves)) {
             qs_indices[qs_cnt++] = i;
+        } else if (m->use_f32_cmp && tree_is_xgb_8b_eligible(&trees[i], m->num_features)) {
+            xgb_indices[xgb_cnt++] = i;
         } else if (tree_is_num_eligible(&trees[i], m->num_features)) {
             num_indices[num_cnt++] = i;
         } else {
@@ -346,15 +491,45 @@ int gbdt_compile_trees(gbdt_model_t *m, const gbdt_tree_t *trees, uint32_t num_t
         }
     }
 
+    if (xgb_cnt > 0u) {
+        gbdt_xgb_tree_t *xt = (gbdt_xgb_tree_t *)alloc_aligned((size_t)xgb_cnt * sizeof(gbdt_xgb_tree_t), 64u);
+        if (xt == NULL) {
+            return -1;
+        }
+        for (uint32_t i = 0u; i < xgb_cnt; i++) {
+            if (compile_bfs_xgb_tree(&trees[xgb_indices[i]], &xt[i]) != 0) {
+                return -1;
+            }
+        }
+        if (xgb_cnt > 1u) {
+            qsort(xt, (size_t)xgb_cnt, sizeof(gbdt_xgb_tree_t), cmp_xgb_tree_depth);
+        }
+        m->xgb_trees = xt;
+        m->num_xgb_trees = xgb_cnt;
+    }
+
     if (num_cnt > 0u) {
         gbdt_num_tree_t *nt = (gbdt_num_tree_t *)alloc_aligned((size_t)num_cnt * sizeof(gbdt_num_tree_t), 64u);
         if (nt == NULL) {
             return -1;
         }
+        uint8_t miss_mask = 0u;
         for (uint32_t i = 0u; i < num_cnt; i++) {
-            if (compile_bfs_num_tree(&trees[num_indices[i]], &nt[i]) != 0) {
+            if (compile_bfs_num_tree(&trees[num_indices[i]], &nt[i], &miss_mask) != 0) {
                 return -1;
             }
+        }
+        if (num_cnt > 1u) {
+            qsort(nt, (size_t)num_cnt, sizeof(gbdt_num_tree_t), cmp_num_tree_depth);
+        }
+        if (miss_mask == 1u) {
+            m->uniform_missing_type = (uint8_t)GBDT_MISS_NONE;
+        } else if (miss_mask == 2u) {
+            m->uniform_missing_type = (uint8_t)GBDT_MISS_ZERO;
+        } else if (miss_mask == 4u) {
+            m->uniform_missing_type = (uint8_t)GBDT_MISS_NAN;
+        } else {
+            m->uniform_missing_type = 3u;
         }
         m->num_trees = nt;
         m->num_num_trees = num_cnt;
@@ -542,6 +717,27 @@ static char *read_entire_file_arena(const char *path, size_t *out_len)
     buf[done] = '\0';
     *out_len = done;
     return buf;
+}
+
+static void populate_feat_bloom(gbdt_model_t *m,
+                                const char *const *keys,
+                                const uint32_t *lens,
+                                uint32_t count)
+{
+    (void)memset(m->feat_bloom, 0, sizeof(m->feat_bloom));
+    m->feat_has_empty = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (lens[i] == 0u) {
+            m->feat_has_empty = 1u;
+        } else {
+            uint32_t h = gbdt_feature_fp(keys[i], (size_t)lens[i]);
+            uint32_t w = (h >> 26u) & 63u;
+            uint64_t bmask = (UINT64_C(1) << ((h >> 20u) & 63u)) |
+                             (UINT64_C(1) << ((h >> 14u) & 63u)) |
+                             (UINT64_C(1) << ((h >> 8u) & 63u));
+            m->feat_bloom[w] |= bmask;
+        }
+    }
 }
 
 static int build_str_ht(const char *const *keys,
@@ -748,6 +944,9 @@ static int parse_lgb_pandas_categorical(const char *json_arr,
             cur_feat++;
         } else {
             p = scan;
+            if (cur_feat < num_features) {
+                cur_feat++;
+            }
         }
 
         if (*p == ']') {
@@ -768,6 +967,7 @@ static int load_lightgbm_txt(gbdt_model_t *m, char *buf, size_t len)
     gbdt_objective_t obj = GBDT_OBJ_REGRESSION;
     bool avg_out = false;
     const char *feat_names_line = NULL;
+    const char *feat_infos_line = NULL;
     const char *pandas_cat_line = NULL;
 
     char *p = buf;
@@ -812,6 +1012,8 @@ static int load_lightgbm_txt(gbdt_model_t *m, char *buf, size_t len)
             avg_out = true;
         } else if (strncmp(p, "feature_names=", 14u) == 0) {
             feat_names_line = p + 14;
+        } else if (strncmp(p, "feature_infos=", 14u) == 0) {
+            feat_infos_line = p + 14;
         } else if (strncmp(p, "pandas_categorical:", 19u) == 0) {
             pandas_cat_line = p + 19;
         } else if (strncmp(p, "cat_threshold=", 14u) == 0) {
@@ -888,6 +1090,29 @@ static int load_lightgbm_txt(gbdt_model_t *m, char *buf, size_t len)
         }
         if (build_str_ht(fkeys, flens, fi, &m->feat_ht, &m->feat_ht_mask) != 0) {
             return -1;
+        }
+        populate_feat_bloom(m, fkeys, flens, fi);
+    }
+
+    if (feat_infos_line != NULL) {
+        const char *q = feat_infos_line;
+        uint32_t fi = 0u;
+        while (*q != '\0' && fi < num_features) {
+            while (*q == ' ' || *q == '\t') {
+                q++;
+            }
+            if (*q == '\0') {
+                break;
+            }
+            const char *s = q;
+            while (*q != '\0' && *q != ' ' && *q != '\t') {
+                q++;
+            }
+            size_t tlen = (size_t)(q - s);
+            if (tlen > 0u && s[0] != '[' && !(tlen == 4u && memcmp(s, "none", 4u) == 0)) {
+                feat_is_cat[fi] = 1u;
+            }
+            fi++;
         }
     }
 
@@ -1785,6 +2010,7 @@ static int load_xgboost_json(gbdt_model_t *m, const char *buf, size_t len)
             if (build_str_ht(fkeys, flens, fi, &m->feat_ht, &m->feat_ht_mask) != 0) {
                 return -1;
             }
+            populate_feat_bloom(m, fkeys, flens, fi);
         }
     }
 

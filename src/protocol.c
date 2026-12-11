@@ -2907,8 +2907,24 @@ static size_t format_u64_fast(char *dst, uint64_t v)
     return n;
 }
 
-static size_t format_double_fast(char *dst, size_t cap, double val)
+size_t format_double_fast(char *dst, size_t cap, double val)
 {
+    if (cap == 0u) {
+        return 0u;
+    }
+    if (!isfinite(val)) {
+        val = 0.0;
+    }
+    if (__builtin_expect(cap < 32u, 0)) {
+        char tmp[32];
+        size_t tn = format_double_fast(tmp, sizeof(tmp), val);
+        if (tn >= cap) {
+            return 0u;
+        }
+        (void)memcpy(dst, tmp, tn);
+        dst[tn] = '\0';
+        return tn;
+    }
     if (val == 0.0) {
         dst[0] = '0';
         return 1u;
@@ -3284,18 +3300,18 @@ infer_err_t parse_infer_request_phase2(const char *body,
                     body[body_len - 1u] == '}' && body[body_len - 2u] == '}') {
                     const char *feat_start = p + 12;
                     size_t feat_len = (size_t)((end - 1) - feat_start);
-                    out->request_id_raw = rid_raw;
-                    out->has_request_id = true;
-                    out->model_family_raw = fam_raw;
-                    out->model_version_raw = ver_raw;
-                    out->features_obj_raw.data = feat_start;
-                    out->features_obj_raw.len = feat_len;
                     uint32_t midx = manifest_find_route_index(manifest, fam_raw, fam_esc, ver_raw, ver_esc);
-                    if (midx == UINT32_MAX) {
-                        return INFER_ERR_MODEL;
+                    if (midx != UINT32_MAX) {
+                        out->request_id_raw = rid_raw;
+                        out->has_request_id = true;
+                        out->model_family_raw = fam_raw;
+                        out->model_version_raw = ver_raw;
+                        out->features_obj_raw.data = feat_start;
+                        out->features_obj_raw.len = feat_len;
+                        out->model_index = midx;
+                        return INFER_OK;
                     }
-                    out->model_index = midx;
-                    return INFER_OK;
+                    /* Unknown model on fast path: fall through to general parser for §6.3 validation. */
                 }
             }
         }

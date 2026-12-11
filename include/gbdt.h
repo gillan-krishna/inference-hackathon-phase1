@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #define GBDT_MAX_CLASSES 256u
 #define GBDT_QS_BLOCK_TREES 64u
@@ -46,22 +47,43 @@ _Static_assert(sizeof(gbdt_node_t) == 32u, "gbdt_node_t must be 32 bytes (2 per 
 #define GBDT_NODE_DEFAULT_LEFT    ((uint8_t)0x04u)
 #define GBDT_NODE_CAT_MATCH_RIGHT ((uint8_t)0x08u)
 
-/* Compact 16-byte numeric-only node (4 nodes per 64-byte cache line) for 4-way MLP cmov traversal. */
+/* 8-byte XGBoost numeric node (8 nodes per 64B cache line; BFS guarantees right = left + 1). */
+typedef struct gbdt_xgb_node {
+    float threshold;        /* internal: exact f32 split threshold; leaf: exact f32 leaf val */
+    uint16_t left_child;    /* internal: BFS left child; leaf: self (self-looping branchless) */
+    uint16_t feat_flags;    /* bits[13:0]=feat_idx (<=16383), bit14=default_left, bit15=is_internal */
+} gbdt_xgb_node_t;
+
+_Static_assert(sizeof(gbdt_xgb_node_t) == 8u, "gbdt_xgb_node_t must be 8 bytes (8 per cache line)");
+
+typedef struct gbdt_xgb_tree {
+    const gbdt_xgb_node_t *nodes;
+    uint32_t num_nodes;
+    uint32_t class_idx;
+    uint8_t max_depth;
+    uint8_t pad[3];
+} gbdt_xgb_tree_t;
+
+/* Compact 16-byte numeric-only node (4 nodes per 64B cache line) for LightGBM f64 8-way traversal. */
 typedef struct gbdt_num_node {
-    double threshold;       /* exact f64 threshold (or leaf value when left_child == 0) */
-    uint16_t left_child;    /* 0 means leaf (root is 0 and internal nodes always have left_child > 0) */
-    uint16_t right_child;   /* right child index */
+    double threshold;       /* exact f64 threshold (or leaf value when leaf self-loops) */
+    uint16_t left_child;    /* internal: BFS left child; leaf: self */
+    uint16_t right_child;   /* internal: BFS right child; leaf: self */
     uint16_t feature_idx;   /* dense feature index 0..65535 */
-    uint8_t flags;          /* GBDT_NODE_DEFAULT_LEFT */
+    uint8_t flags;          /* GBDT_NODE_DEFAULT_LEFT | bit7: is_internal */
     uint8_t missing_type;   /* gbdt_missing_type_t */
 } gbdt_num_node_t;
 
 _Static_assert(sizeof(gbdt_num_node_t) == 16u, "gbdt_num_node_t must be 16 bytes (4 per cache line)");
 
+#define GBDT_NUM_INTERNAL ((uint8_t)0x80u)
+
 typedef struct gbdt_num_tree {
     const gbdt_num_node_t *nodes;
     uint32_t num_nodes;
     uint32_t class_idx;
+    uint8_t max_depth;
+    uint8_t pad[3];
 } gbdt_num_tree_t;
 
 typedef struct gbdt_tree {
@@ -133,7 +155,11 @@ typedef struct gbdt_model {
     /* Per-class initial margin (already transformed to margin space). */
     const double *base_margins; /* [num_classes] */
 
-    /* O(1) feature name lookup & per-feature type metadata. */
+    /* O(1) feature name lookup, L1-hot 4096-bit Bloom filter & per-feature type metadata. */
+    uint64_t feat_bloom[64];
+    uint8_t feat_has_empty;
+    uint8_t uniform_missing_type;       /* 0=NONE, 1=ZERO, 2=NAN, 3=MIXED (for LightGBM hoisting) */
+    uint8_t pad_m[6];
     const gbdt_str_slot_t *feat_ht;
     uint32_t feat_ht_mask;
     const uint8_t *feat_is_cat;         /* [num_features] */
@@ -147,7 +173,11 @@ typedef struct gbdt_model {
     const gbdt_qs_block_t *qs_blocks;
     uint32_t num_qs_blocks;
 
-    /* Backend B: 16-byte 4-way interleaved branchless cmov numeric trees (>32 leaves, <=65535 nodes). */
+    /* Backend B1: 8-byte XGBoost BFS self-looping branchless trees (>32 leaves, <=16383 feats). */
+    const gbdt_xgb_tree_t *xgb_trees;
+    uint32_t num_xgb_trees;
+
+    /* Backend B2: 16-byte BFS 8-way interleaved branchless numeric trees (>32 leaves). */
     const gbdt_num_tree_t *num_trees;
     uint32_t num_num_trees;
 
@@ -155,6 +185,47 @@ typedef struct gbdt_model {
     const gbdt_tree_t *fallback_trees;
     uint32_t num_fallback_trees;
 } gbdt_model_t;
+
+/* 2-cycle feature fingerprint & 4096-bit 3-bit blocked Bloom filter (L1-hot). */
+static inline uint32_t gbdt_feature_fp(const char *data, size_t len)
+{
+    if (len == 0u) {
+        return 2246822519u;
+    }
+    uint32_t tail4 = 0u;
+    if (len >= 4u) {
+        (void)memcpy(&tail4, data + len - 4u, 4u);
+    } else {
+        tail4 = (uint32_t)(unsigned char)data[len - 1u] |
+                ((len >= 2u) ? ((uint32_t)(unsigned char)data[len - 2u] << 8u) : 0u);
+    }
+    uint32_t mid4 = 0u;
+    if (len >= 8u) {
+        (void)memcpy(&mid4, data + (len >> 1u) - 2u, 4u);
+    }
+    uint32_t h = tail4 ^ (mid4 * 2246822519u) ^
+                 ((uint32_t)(unsigned char)data[0] * 2654435761u) ^
+                 ((uint32_t)len * 3266489917u);
+    h ^= h >> 16u;
+    h *= 2246822519u;
+    h ^= h >> 13u;
+    return h;
+}
+
+static inline bool gbdt_feat_bloom_may_contain(const gbdt_model_t *m,
+                                               const char *data,
+                                               size_t len)
+{
+    if (len == 0u) {
+        return m->feat_has_empty != 0u;
+    }
+    uint32_t h = gbdt_feature_fp(data, len);
+    uint32_t w = (h >> 26u) & 63u;
+    uint64_t bmask = (UINT64_C(1) << ((h >> 20u) & 63u)) |
+                     (UINT64_C(1) << ((h >> 14u) & 63u)) |
+                     (UINT64_C(1) << ((h >> 8u) & 63u));
+    return (m->feat_bloom[w] & bmask) == bmask;
+}
 
 /* Feature lookup helper (O(1) open-addressed FNV-1a). Returns UINT32_MAX if unused. */
 uint32_t gbdt_lookup_feature(const gbdt_model_t *m, const char *name, size_t len);

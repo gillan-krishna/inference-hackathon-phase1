@@ -40,7 +40,7 @@ static double ref_eval_tree(const gbdt_tree_t *tree,
         bool go_left;
         if ((nd->flags & GBDT_NODE_CAT) != 0u) {
             if (isnan(val) || val < 0.0) {
-                go_left = ((nd->flags & GBDT_NODE_DEFAULT_LEFT) != 0u);
+                go_left = use_f32_cmp ? ((nd->flags & GBDT_NODE_DEFAULT_LEFT) != 0u) : false;
             } else {
                 uint32_t u = (uint32_t)(int32_t)val;
                 uint32_t w = u >> 5u;

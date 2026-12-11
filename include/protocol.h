@@ -108,6 +108,8 @@ const char *infer_err_message(infer_err_t err);
 
 uint16_t infer_err_status(infer_err_t err);
 
+size_t format_double_fast(char *dst, size_t cap, double val);
+
 size_t format_infer_ok_json(char *dst, size_t cap, const parsed_request_t *req, double entity_score);
 
 size_t format_infer_err_json(char *dst,

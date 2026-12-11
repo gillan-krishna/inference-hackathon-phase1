@@ -33,14 +33,15 @@ wsl bash -c "make analyze && \
 
 ## Runs — Phase 2 GBDT Engine Microbenchmarks (1 Core, Exact `< 1e-11` Parity)
 
-| Workload | Baseline (`QS <= 64L`) | After (`QS <= 32L` + 16B BFS 8-way `cmov`) | Speedup | Compile Time | Raw Output |
-|---|---:|---:|---:|---:|---|
-| `xgb-small-100t-d5` (binary) | `2.66 µs` (`376k` RPS/c) | **`2.41 µs` (`414k` RPS/c)** | `1.10×` | `0.77 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `xgb-med-500t-d6` (binary) | `27.21 µs` (`36.8k` RPS/c) | **`10.70 µs` (`93.4k` RPS/c)** | **`2.54×`** | `0.45 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `xgb-heavy-3000t-d6` (5-class) | `314.98 µs` (`3.2k` RPS/c) | **`141.36 µs` (`7.1k` RPS/c)** | **`2.23×`** | `5.81 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `lgb-med-500t-d6` (binary) | `26.99 µs` (`37.1k` RPS/c) | **`12.27 µs` (`81.5k` RPS/c)** | **`2.20×`** | `1.19 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `lgb-heavy-3000t-d6` (5-class) | `299.93 µs` (`3.3k` RPS/c) | **`154.70 µs` (`6.5k` RPS/c)** | **`1.94×`** | `5.88 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
-| `lgb-deep-500t-d8` (binary) | `32.64 µs` (`30.6k` RPS/c) | **`17.99 µs` (`55.6k` RPS/c)** | **`1.81×`** | `4.58 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| Workload | Baseline (`QS <= 64L`) | Iter 1 (16B 8-way) | **Iter 2 (8B XGB + Self-Loop + Hoist)** | Total Speedup | Compile | Raw Output |
+|---|---:|---:|---:|---:|---:|---|
+| `xgb-small-100t-d5` (binary) | `2.66 µs` (`376k`/c) | `2.41 µs` | **`2.61 µs` (`383k` RPS/c)** | `1.02×` | `0.74 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `xgb-med-500t-d6` (binary) | `27.21 µs` (`36.8k`/c) | `10.70 µs` | **`8.66 µs` (`115.5k` RPS/c)** | **`3.14×`** | `0.62 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `xgb-heavy-3000t-d6` (5-class) | `314.98 µs` (`3.2k`/c) | `141.36 µs` | **`97.80 µs` (`10.2k` RPS/c)** | **`3.22×`** | `4.80 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-med-500t-d6` (binary) | `26.99 µs` (`37.1k`/c) | `12.27 µs` | **`7.39 µs` (`135.4k` RPS/c)** | **`3.65×`** | `0.51 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-heavy-3000t-d6` (5-class) | `299.93 µs` (`3.3k`/c) | `154.70 µs` | **`132.51 µs` (`7.5k` RPS/c)** | **`2.26×`** | `4.91 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-deep-500t-d8` (binary) | `32.64 µs` (`30.6k`/c) | `17.99 µs` | **`11.80 µs` (`84.8k` RPS/c)** | **`2.77×`** | `4.86 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
+| `lgb-zero-500t-d6` (binary) | `27.43 µs` (`36.5k`/c) | `16.48 µs` | **`7.14 µs` (`140.0k` RPS/c)** | **`3.84×`** | `2.16 ms` | [gbdt_bench_before_after.txt](results/phase2/gbdt_bench_before_after.txt) |
 
 ## Practice Runs on the Benchmark Host
 *(To be populated from Day P2-0 `benchmark` issue results on `c7i.metal-24xl`.)*

@@ -3,6 +3,7 @@
 #endif
 
 #include "gbdt.h"
+#include "protocol.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -107,6 +108,20 @@ static bool scan_str_fast(const char **pp,
     return false;
 }
 
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+static inline bool is_8_ascii_digits(uint64_t v)
+{
+    return (((v + UINT64_C(0x4646464646464646)) |
+             (v - UINT64_C(0x3030303030303030))) &
+            UINT64_C(0x8080808080808080)) == 0u;
+}
+
+static inline bool is_4_ascii_digits(uint32_t v)
+{
+    return (((v + 0x46464646u) | (v - 0x30303030u)) & 0x80808080u) == 0u;
+}
+#endif
+
 static bool skip_json_number_only(const char **pp, const char *end)
 {
     const char *p = *pp;
@@ -118,12 +133,29 @@ static bool skip_json_number_only(const char **pp, const char *end)
     }
     if (*p == '0') {
         p++;
-        if (p < end && *p >= '0' && *p <= '9') {
+        if (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
             return false;
         }
-    } else if (*p >= '1' && *p <= '9') {
+    } else if ((unsigned int)((unsigned char)*p - (unsigned char)'1') <= 8u) {
         p++;
-        while (p < end && *p >= '0' && *p <= '9') {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        while ((size_t)(end - p) >= 8u) {
+            uint64_t w8 = 0u;
+            (void)memcpy(&w8, p, 8u);
+            if (!is_8_ascii_digits(w8)) {
+                break;
+            }
+            p += 8;
+        }
+        if ((size_t)(end - p) >= 4u) {
+            uint32_t w4 = 0u;
+            (void)memcpy(&w4, p, 4u);
+            if (is_4_ascii_digits(w4)) {
+                p += 4;
+            }
+        }
+#endif
+        while (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
             p++;
         }
     } else {
@@ -131,10 +163,27 @@ static bool skip_json_number_only(const char **pp, const char *end)
     }
     if (p < end && *p == '.') {
         p++;
-        if (p >= end || *p < '0' || *p > '9') {
+        if (p >= end || (unsigned int)((unsigned char)*p - (unsigned char)'0') > 9u) {
             return false;
         }
-        while (p < end && *p >= '0' && *p <= '9') {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        while ((size_t)(end - p) >= 8u) {
+            uint64_t w8 = 0u;
+            (void)memcpy(&w8, p, 8u);
+            if (!is_8_ascii_digits(w8)) {
+                break;
+            }
+            p += 8;
+        }
+        if ((size_t)(end - p) >= 4u) {
+            uint32_t w4 = 0u;
+            (void)memcpy(&w4, p, 4u);
+            if (is_4_ascii_digits(w4)) {
+                p += 4;
+            }
+        }
+#endif
+        while (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
             p++;
         }
     }
@@ -143,10 +192,10 @@ static bool skip_json_number_only(const char **pp, const char *end)
         if (p < end && (*p == '+' || *p == '-')) {
             p++;
         }
-        if (p >= end || *p < '0' || *p > '9') {
+        if (p >= end || (unsigned int)((unsigned char)*p - (unsigned char)'0') > 9u) {
             return false;
         }
-        while (p < end && *p >= '0' && *p <= '9') {
+        while (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
             p++;
         }
     }
@@ -345,7 +394,9 @@ gbdt_json_rc_t gbdt_extract_json_features(const gbdt_model_t *m,
             klook_len = decode_simple_escapes(kstart, klen, dec_buf, sizeof(dec_buf));
             klook = dec_buf;
         }
-        uint32_t fidx = gbdt_lookup_feature(m, klook, klook_len);
+        uint32_t fidx = gbdt_feat_bloom_may_contain(m, klook, klook_len)
+                            ? gbdt_lookup_feature(m, klook, klook_len)
+                            : UINT32_MAX;
         bool used = (fidx < m->num_features);
         bool is_cat = used && (m->feat_is_cat != NULL) && (m->feat_is_cat[fidx] != 0u);
 
@@ -489,21 +540,21 @@ size_t gbdt_format_response_json(char *dst,
             if (c > 0u && !append_bytes(dst, cap, &pos, ",", 1u)) {
                 return 0u;
             }
-            int n = snprintf(dst + pos, cap - pos, "%.10g", preds[c]);
-            if (n < 0 || (size_t)n >= cap - pos) {
+            size_t dn = format_double_fast(dst + pos, cap - pos, preds[c]);
+            if (dn == 0u || pos + dn >= cap) {
                 return 0u;
             }
-            pos += (size_t)n;
+            pos += dn;
         }
         if (!append_bytes(dst, cap, &pos, "]}", 2u)) {
             return 0u;
         }
     } else {
-        int n = snprintf(dst + pos, cap - pos, "%.10g", preds[0]);
-        if (n < 0 || (size_t)n >= cap - pos) {
+        size_t dn = format_double_fast(dst + pos, cap - pos, preds[0]);
+        if (dn == 0u || pos + dn >= cap) {
             return 0u;
         }
-        pos += (size_t)n;
+        pos += dn;
         if (!append_bytes(dst, cap, &pos, "}", 1u)) {
             return 0u;
         }

@@ -2783,6 +2783,11 @@ static void drain_rx_socket(tr_worker_t *w, uint64_t now)
             w->rx_msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(w->rx_addrs[i]);
             w->rx_msgs[i].msg_hdr.msg_controllen = 0u;
             w->rx_msgs[i].msg_len = 0u;
+
+            if (w->models != NULL && w->models->loaded_count > 0u && w->dirty_count > 0u) {
+                /* Phase 2: flush response immediately to avoid HoL queuing across heavy models. */
+                flush_all_dirty(w, now);
+            }
         }
 
         if (w->pending_resp_count >= (TR_PENDING_RESP_CAP / 2u)) {
@@ -2884,6 +2889,10 @@ static int create_udp_socket(uint16_t port, struct sockaddr_in *out_local)
     int buf_sz = TR_SOCK_BUF_BYTES;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
+#ifdef SO_BUSY_POLL
+    int busy_us = 50;
+    (void)setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &busy_us, (socklen_t)sizeof(busy_us));
+#endif
 
     struct sockaddr_in addr;
     (void)memset(&addr, 0, sizeof(addr));
@@ -2913,7 +2922,13 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
 
     bool phase2_mode = (w->models != NULL && w->models->loaded_count > 0u);
     if (phase2_mode) {
-        w->feat_scratch_cap = 4096u;
+        uint32_t max_feat = 4096u;
+        for (uint32_t mi = 0u; mi < w->models->count; mi++) {
+            if (w->models->loaded[mi] != 0u && w->models->models[mi].num_features > max_feat) {
+                max_feat = w->models->models[mi].num_features;
+            }
+        }
+        w->feat_scratch_cap = max_feat;
         w->feat_scratch = (double *)alloc_aligned((size_t)w->feat_scratch_cap * sizeof(double), 64u);
         if (w->feat_scratch == NULL) {
             return -1;
@@ -3117,18 +3132,19 @@ static bool attach_reuseport_cbpf(int fd, uint32_t worker_count)
     }
     /*
      * Classic BPF QUIC DCID router (base offset 0 = UDP payload):
-     * - Long Header (pkt[0] & 0x80): if dcid_len (pkt[5]) > 0, route pkt[6] % N
+     * - Long Header (pkt[0] & 0x80): if dcid_len (pkt[5]) >= 2, route u16(pkt[6..7]) % N
+     *   (eliminates 256 % 96 = 50% worker skew on 96-vCPU bare-metal hosts)
      * - Short Header (!(pkt[0] & 0x80)): route pkt[1] % N (server SCID[0])
-     * - Short/malformed (< 7 bytes) or zero-len DCID: route worker 0
+     * - Short/malformed (< 8 bytes) or dcid_len < 2: route worker 0
      */
     struct sock_filter code[] = {
         BPF_STMT((uint16_t)(BPF_LD | BPF_W | BPF_LEN), 0u),
-        BPF_JUMP((uint16_t)(BPF_JMP | BPF_JGE | BPF_K), 7u, 0u, 9u),
+        BPF_JUMP((uint16_t)(BPF_JMP | BPF_JGE | BPF_K), 8u, 0u, 9u),
         BPF_STMT((uint16_t)(BPF_LD | BPF_B | BPF_ABS), 0u),
         BPF_JUMP((uint16_t)(BPF_JMP | BPF_JSET | BPF_K), 0x80u, 0u, 4u),
         BPF_STMT((uint16_t)(BPF_LD | BPF_B | BPF_ABS), 5u),
-        BPF_JUMP((uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 0u, 5u, 0u),
-        BPF_STMT((uint16_t)(BPF_LD | BPF_B | BPF_ABS), 6u),
+        BPF_JUMP((uint16_t)(BPF_JMP | BPF_JGE | BPF_K), 2u, 0u, 5u),
+        BPF_STMT((uint16_t)(BPF_LD | BPF_H | BPF_ABS), 6u),
         BPF_STMT((uint16_t)(BPF_JMP | BPF_JA), 1u),
         BPF_STMT((uint16_t)(BPF_LD | BPF_B | BPF_ABS), 1u),
         BPF_STMT((uint16_t)(BPF_ALU | BPF_MOD | BPF_K), worker_count),

@@ -21,3 +21,12 @@ lgb-med-500t-d6-qs            trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  1
 lgb-heavy-3000t-d6-qs         trees=3000 depth=6  qs_blk= 0 fb=   0  compile=  5.88 ms  lat= 154.70 us  1c_rps=     6464  (sink=98.423)
 lgb-deep-500t-d8-fb           trees= 500 depth=8  qs_blk= 0 fb=   0  compile=  4.58 ms  lat=  17.99 us  1c_rps=    55579  (sink=2197.425)
 lgb-zero-500t-d6-fb           trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  0.46 ms  lat=  16.48 us  1c_rps=    60670  (sink=2504.061)
+
+== Iter 2 (Council Hill-Climb: 8B XGB BFS Self-Looping + Flat Unrolled + Hoisted LightGBM Missing-Type) ==
+xgb-small-100t-d5-qs          trees= 100 depth=5  qs_blk= 2 fb=   0  compile=  0.74 ms  lat=   2.61 us  1c_rps=   383085  (sink=9163.252)
+xgb-med-500t-d6-qs            trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  0.62 ms  lat=   8.66 us  1c_rps=   115510  (sink=2190.091)
+xgb-heavy-3000t-d6-qs         trees=3000 depth=6  qs_blk= 0 fb=   0  compile=  4.80 ms  lat=  97.80 us  1c_rps=    10225  (sink=214.321)
+lgb-med-500t-d6-qs            trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  0.51 ms  lat=   7.39 us  1c_rps=   135361  (sink=3072.695)
+lgb-heavy-3000t-d6-qs         trees=3000 depth=6  qs_blk= 0 fb=   0  compile=  4.91 ms  lat= 132.51 us  1c_rps=     7546  (sink=98.423)
+lgb-deep-500t-d8-fb           trees= 500 depth=8  qs_blk= 0 fb=   0  compile=  4.86 ms  lat=  11.80 us  1c_rps=    84770  (sink=2197.425)
+lgb-zero-500t-d6-fb           trees= 500 depth=6  qs_blk= 0 fb=   0  compile=  2.16 ms  lat=   7.14 us  1c_rps=   139984  (sink=2504.061)
