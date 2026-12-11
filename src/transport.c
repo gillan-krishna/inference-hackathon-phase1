@@ -3171,13 +3171,10 @@ static void *worker_thread_main(void *arg)
 
 static bool enable_udp_gro(int fd)
 {
-#ifdef __linux__
-    int one = 1;
-    return setsockopt(fd, SOL_UDP, UDP_GRO, &one, (socklen_t)sizeof(one)) == 0;
-#else
+    /* Disabled by default: adds +30 MiB RSS and per-packet cmsg overhead when
+     * loopback/NIC does not coalesce; enable only when bare-metal profiling proves a win. */
     (void)fd;
     return false;
-#endif
 }
 
 static bool probe_udp_gso(int fd)
@@ -3200,19 +3197,18 @@ static bool attach_reuseport_cbpf(int fd, uint32_t worker_count)
     }
     /*
      * Classic BPF QUIC DCID router (base offset 0 = UDP payload):
-     * - Long Header (pkt[0] & 0x80): if dcid_len (pkt[5]) >= 2, route u16(pkt[6..7]) % N
-     *   (eliminates 256 % 96 = 50% worker skew on 96-vCPU bare-metal hosts)
+     * - Long Header (pkt[0] & 0x80): if dcid_len (pkt[5]) > 0, route pkt[6] % N (SCID[0])
      * - Short Header (!(pkt[0] & 0x80)): route pkt[1] % N (server SCID[0])
-     * - Short/malformed (< 8 bytes) or dcid_len < 2: route worker 0
+     * - Short/malformed (< 7 bytes) or zero-len DCID: route worker 0
      */
     struct sock_filter code[] = {
         BPF_STMT((uint16_t)(BPF_LD | BPF_W | BPF_LEN), 0u),
-        BPF_JUMP((uint16_t)(BPF_JMP | BPF_JGE | BPF_K), 8u, 0u, 9u),
+        BPF_JUMP((uint16_t)(BPF_JMP | BPF_JGE | BPF_K), 7u, 0u, 9u),
         BPF_STMT((uint16_t)(BPF_LD | BPF_B | BPF_ABS), 0u),
         BPF_JUMP((uint16_t)(BPF_JMP | BPF_JSET | BPF_K), 0x80u, 0u, 4u),
         BPF_STMT((uint16_t)(BPF_LD | BPF_B | BPF_ABS), 5u),
-        BPF_JUMP((uint16_t)(BPF_JMP | BPF_JGE | BPF_K), 2u, 0u, 5u),
-        BPF_STMT((uint16_t)(BPF_LD | BPF_H | BPF_ABS), 6u),
+        BPF_JUMP((uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 0u, 5u, 0u),
+        BPF_STMT((uint16_t)(BPF_LD | BPF_B | BPF_ABS), 6u),
         BPF_STMT((uint16_t)(BPF_JMP | BPF_JA), 1u),
         BPF_STMT((uint16_t)(BPF_LD | BPF_B | BPF_ABS), 1u),
         BPF_STMT((uint16_t)(BPF_ALU | BPF_MOD | BPF_K), worker_count),
