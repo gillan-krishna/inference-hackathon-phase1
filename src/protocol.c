@@ -3275,9 +3275,16 @@ infer_err_t parse_infer_request_phase2(const char *body,
 
     const char *end = body + body_len;
 
+    const char *trim_end = end;
+    while (trim_end > body && (trim_end[-1] == ' ' || trim_end[-1] == '\n' ||
+                               trim_end[-1] == '\r' || trim_end[-1] == '\t')) {
+        trim_end--;
+    }
+    size_t trim_len = (size_t)(trim_end - body);
+
     /* Compact Phase 2 §6.1 fast path:
      * {"request_id":"...","model_family":"...","model_version":"...","features":{...}} */
-    if (__builtin_expect(body_len >= 64u && memcmp(body, "{\"request_id\":\"", 15u) == 0, 1)) {
+    if (__builtin_expect(trim_len >= 64u && memcmp(body, "{\"request_id\":\"", 15u) == 0, 1)) {
         const char *p = body + 14;
         bytes_view_t rid_raw = {NULL, 0u};
         size_t rid_dec = 0u;
@@ -3289,17 +3296,17 @@ infer_err_t parse_infer_request_phase2(const char *body,
         size_t ver_dec = 0u;
         bool ver_esc = false;
 
-        if (scan_json_string_ptr(body, end, &p, &rid_raw, &rid_dec, &rid_esc) &&
-            (size_t)(end - p) >= 17u && memcmp(p, ",\"model_family\":\"", 17u) == 0) {
+        if (scan_json_string_ptr(body, trim_end, &p, &rid_raw, &rid_dec, &rid_esc) &&
+            (size_t)(trim_end - p) >= 17u && memcmp(p, ",\"model_family\":\"", 17u) == 0) {
             p += 16;
-            if (scan_json_string_ptr(body, end, &p, &fam_raw, &fam_dec, &fam_esc) &&
-                (size_t)(end - p) >= 18u && memcmp(p, ",\"model_version\":\"", 18u) == 0) {
+            if (scan_json_string_ptr(body, trim_end, &p, &fam_raw, &fam_dec, &fam_esc) &&
+                (size_t)(trim_end - p) >= 18u && memcmp(p, ",\"model_version\":\"", 18u) == 0) {
                 p += 17;
-                if (scan_json_string_ptr(body, end, &p, &ver_raw, &ver_dec, &ver_esc) &&
-                    (size_t)(end - p) >= 13u && memcmp(p, ",\"features\":{", 13u) == 0 &&
-                    body[body_len - 1u] == '}' && body[body_len - 2u] == '}') {
+                if (scan_json_string_ptr(body, trim_end, &p, &ver_raw, &ver_dec, &ver_esc) &&
+                    (size_t)(trim_end - p) >= 13u && memcmp(p, ",\"features\":{", 13u) == 0 &&
+                    trim_end[-1] == '}' && trim_end[-2] == '}') {
                     const char *feat_start = p + 12;
-                    size_t feat_len = (size_t)((end - 1) - feat_start);
+                    size_t feat_len = (size_t)((trim_end - 1) - feat_start);
                     uint32_t midx = manifest_find_route_index(manifest, fam_raw, fam_esc, ver_raw, ver_esc);
                     if (midx != UINT32_MAX) {
                         out->request_id_raw = rid_raw;
@@ -3309,6 +3316,7 @@ infer_err_t parse_infer_request_phase2(const char *body,
                         out->features_obj_raw.data = feat_start;
                         out->features_obj_raw.len = feat_len;
                         out->model_index = midx;
+                        out->fast_path = true;
                         return INFER_OK;
                     }
                     /* Unknown model on fast path: fall through to general parser for §6.3 validation. */
@@ -3317,7 +3325,33 @@ infer_err_t parse_infer_request_phase2(const char *body,
         }
     }
 
-    /* General fallback for arbitrary key order / whitespace / validation errors. */
+    return parse_infer_request_phase2_general(body, body_len, content_type, content_type_len, manifest, out);
+}
+
+infer_err_t parse_infer_request_phase2_general(const char *body,
+                                               size_t body_len,
+                                               const char *content_type,
+                                               size_t content_type_len,
+                                               const manifest_t *manifest,
+                                               parsed_phase2_request_t *out)
+{
+    if (out == NULL) {
+        return INFER_ERR_MALFORMED;
+    }
+    (void)memset(out, 0, sizeof(*out));
+    out->model_index = UINT32_MAX;
+
+    if (body_len > INFER_BODY_MAX_BYTES) {
+        return INFER_ERR_TOO_LARGE;
+    }
+    if (!content_type_is_json(content_type, content_type_len)) {
+        return INFER_ERR_CONTENT_TYPE;
+    }
+    if (body == NULL || body_len == 0u) {
+        return INFER_ERR_MALFORMED;
+    }
+
+    /* General fallback for arbitrary key order / whitespace / extra keys / validation errors. */
     size_t pos = 0u;
     skip_json_ws(body, body_len, &pos);
     if (pos >= body_len || body[pos] != '{') {

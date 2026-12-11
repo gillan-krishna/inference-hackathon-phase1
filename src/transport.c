@@ -34,6 +34,9 @@
 #ifndef UDP_SEGMENT
 #define UDP_SEGMENT 103
 #endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
 #ifndef SOL_UDP
 #define SOL_UDP 17
 #endif
@@ -180,6 +183,8 @@ struct tr_worker {
     uint32_t cpu_id;
     uint16_t scid_xor;
     bool gso_enabled;
+    bool gro_enabled;
+    uint32_t rx_slot_cap;
     bool tx_has_gso_cand;
     uint64_t rng_state;
 
@@ -244,6 +249,7 @@ struct tr_worker {
     struct mmsghdr rx_msgs[TR_IO_BATCH];
     struct iovec rx_iovs[TR_IO_BATCH];
     struct sockaddr_in rx_addrs[TR_IO_BATCH];
+    _Alignas(struct cmsghdr) uint8_t rx_cmsgs[TR_IO_BATCH][64u];
     uint8_t *rx_bufs;
 
     struct mmsghdr tx_msgs[TR_IO_BATCH];
@@ -1537,7 +1543,23 @@ static int handle_infer_request_phase2(tr_worker_t *w, tr_conn_slot_t *slot, tr_
             gbdt_json_rc_t jrc = gbdt_extract_json_features(
                 gm, p2.features_obj_raw.data, p2.features_obj_raw.len,
                 w->feat_scratch, w->feat_scratch_cap);
-            if (jrc == GBDT_JSON_ERR_MALFORMED) {
+            if (__builtin_expect(jrc == GBDT_JSON_ERR_MALFORMED && p2.fast_path, 0)) {
+                /* Re-parse with general parser in case an extra top-level object followed features. */
+                err = parse_infer_request_phase2_general(
+                    (const char *)st->req_buf, st->req_len,
+                    st->content_type, st->content_type_len,
+                    w->manifest, &p2);
+                if (err == INFER_OK && p2.model_index < w->models->count &&
+                    w->models->loaded[p2.model_index] != 0u) {
+                    gm = &w->models->models[p2.model_index];
+                    jrc = gbdt_extract_json_features(
+                        gm, p2.features_obj_raw.data, p2.features_obj_raw.len,
+                        w->feat_scratch, w->feat_scratch_cap);
+                }
+            }
+            if (err != INFER_OK) {
+                /* General re-parse returned a specific §6.3 error. */
+            } else if (jrc == GBDT_JSON_ERR_MALFORMED) {
                 err = INFER_ERR_MALFORMED;
             } else if (jrc == GBDT_JSON_ERR_FEATURE_VALUE) {
                 err = INFER_ERR_FEATURE_VALUE;
@@ -2774,15 +2796,45 @@ static void drain_rx_socket(tr_worker_t *w, uint64_t now)
         }
 
         for (int i = 0; i < nmsgs; i++) {
-            const uint8_t *pkt = w->rx_bufs + ((size_t)i * TR_RX_PKT_CAP);
+            const uint8_t *pkt = w->rx_bufs + ((size_t)i * (size_t)w->rx_slot_cap);
             size_t pktlen = (size_t)w->rx_msgs[i].msg_len;
             const struct sockaddr *ra = (const struct sockaddr *)&w->rx_addrs[i];
             socklen_t rlen = w->rx_msgs[i].msg_hdr.msg_namelen;
-            process_rx_packet(w, ra, rlen, pkt, pktlen, now);
 
-            w->rx_iovs[i].iov_len = TR_RX_PKT_CAP;
+            uint16_t gro_seg = 0u;
+            if (w->gro_enabled && w->rx_msgs[i].msg_hdr.msg_controllen > 0u) {
+                for (struct cmsghdr *cm = CMSG_FIRSTHDR(&w->rx_msgs[i].msg_hdr);
+                     cm != NULL;
+                     cm = CMSG_NXTHDR(&w->rx_msgs[i].msg_hdr, cm)) {
+                    if (cm->cmsg_level == SOL_UDP && cm->cmsg_type == UDP_GRO &&
+                        cm->cmsg_len >= CMSG_LEN(sizeof(uint16_t))) {
+                        (void)memcpy(&gro_seg, CMSG_DATA(cm), sizeof(gro_seg));
+                        break;
+                    }
+                }
+            }
+
+            if (gro_seg > 0u && pktlen > (size_t)gro_seg) {
+                for (size_t off = 0u; off < pktlen; off += (size_t)gro_seg) {
+                    size_t seg_len = pktlen - off;
+                    if (seg_len > (size_t)gro_seg) {
+                        seg_len = (size_t)gro_seg;
+                    }
+                    process_rx_packet(w, ra, rlen, pkt + off, seg_len, now);
+                }
+            } else {
+                process_rx_packet(w, ra, rlen, pkt, pktlen, now);
+            }
+
+            w->rx_iovs[i].iov_len = (size_t)w->rx_slot_cap;
             w->rx_msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(w->rx_addrs[i]);
-            w->rx_msgs[i].msg_hdr.msg_controllen = 0u;
+            if (w->gro_enabled) {
+                w->rx_msgs[i].msg_hdr.msg_control = w->rx_cmsgs[i];
+                w->rx_msgs[i].msg_hdr.msg_controllen = sizeof(w->rx_cmsgs[i]);
+            } else {
+                w->rx_msgs[i].msg_hdr.msg_control = NULL;
+                w->rx_msgs[i].msg_hdr.msg_controllen = 0u;
+            }
             w->rx_msgs[i].msg_len = 0u;
 
             if (w->models != NULL && w->models->loaded_count > 0u && w->dirty_count > 0u) {
@@ -2946,7 +2998,7 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
         return -1;
     }
 
-    size_t fixed = (TR_IO_BATCH * TR_RX_PKT_CAP) + (TR_IO_BATCH * TR_TX_PKT_CAP) +
+    size_t fixed = ((size_t)TR_IO_BATCH * (size_t)w->rx_slot_cap) + (TR_IO_BATCH * TR_TX_PKT_CAP) +
                    (sink_cap * SINK_FILE_COUNT);
     size_t rem = (budget_bytes > fixed) ? (budget_bytes - fixed) : 0u;
 
@@ -2997,7 +3049,7 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
     w->timer_heap = (tr_heap_node_t *)alloc_aligned(
         (size_t)w->max_conns * sizeof(tr_heap_node_t), 64u);
     w->dirty_conns = (uint32_t *)alloc_aligned((size_t)w->max_conns * sizeof(uint32_t), 64u);
-    w->rx_bufs = (uint8_t *)alloc_aligned((size_t)TR_IO_BATCH * TR_RX_PKT_CAP, 64u);
+    w->rx_bufs = (uint8_t *)alloc_aligned((size_t)TR_IO_BATCH * (size_t)w->rx_slot_cap, 64u);
     w->tx_bufs = (uint8_t *)alloc_aligned((size_t)TR_IO_BATCH * TR_TX_PKT_CAP, 64u);
 
     if (w->conns == NULL || w->odcid_ht == NULL || w->streams == NULL ||
@@ -3028,13 +3080,17 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
     w->close_buf_free_head = 0;
 
     for (uint32_t i = 0u; i < TR_IO_BATCH; i++) {
-        w->rx_iovs[i].iov_base = w->rx_bufs + ((size_t)i * TR_RX_PKT_CAP);
-        w->rx_iovs[i].iov_len = TR_RX_PKT_CAP;
+        w->rx_iovs[i].iov_base = w->rx_bufs + ((size_t)i * (size_t)w->rx_slot_cap);
+        w->rx_iovs[i].iov_len = (size_t)w->rx_slot_cap;
         (void)memset(&w->rx_msgs[i], 0, sizeof(w->rx_msgs[i]));
         w->rx_msgs[i].msg_hdr.msg_name = &w->rx_addrs[i];
         w->rx_msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(w->rx_addrs[i]);
         w->rx_msgs[i].msg_hdr.msg_iov = &w->rx_iovs[i];
         w->rx_msgs[i].msg_hdr.msg_iovlen = 1u;
+        if (w->gro_enabled) {
+            w->rx_msgs[i].msg_hdr.msg_control = w->rx_cmsgs[i];
+            w->rx_msgs[i].msg_hdr.msg_controllen = sizeof(w->rx_cmsgs[i]);
+        }
 
         w->tx_iovs[i].iov_base = w->tx_bufs + ((size_t)i * TR_TX_PKT_CAP);
         w->tx_iovs[i].iov_len = 0u;
@@ -3111,6 +3167,17 @@ static void *worker_thread_main(void *arg)
     }
 
     return NULL;
+}
+
+static bool enable_udp_gro(int fd)
+{
+#ifdef __linux__
+    int one = 1;
+    return setsockopt(fd, SOL_UDP, UDP_GRO, &one, (socklen_t)sizeof(one)) == 0;
+#else
+    (void)fd;
+    return false;
+#endif
 }
 
 static bool probe_udp_gso(int fd)
@@ -3297,6 +3364,8 @@ int transport_run(const transport_deps_t *deps)
             return -1;
         }
         w->gso_enabled = probe_udp_gso(w->udp_fd);
+        w->gro_enabled = enable_udp_gro(w->udp_fd);
+        w->rx_slot_cap = w->gro_enabled ? ((worker_count >= 16u) ? 8192u : 16384u) : TR_RX_PKT_CAP;
 
         struct epoll_event ev;
         (void)memset(&ev, 0, sizeof(ev));
@@ -3320,11 +3389,12 @@ int transport_run(const transport_deps_t *deps)
     bool cbpf_ok = attach_reuseport_cbpf(workers[0].udp_fd, worker_count);
 
     (void)fprintf(stderr,
-                  "transport: listening udp 0.0.0.0:%u workers=%u cbpf=%s gso=%s arena_used_mib=%zu/%zu\n",
+                  "transport: listening udp 0.0.0.0:%u workers=%u cbpf=%s gso=%s gro=%s arena_used_mib=%zu/%zu\n",
                   (unsigned int)cfg->port,
                   (unsigned int)worker_count,
                   cbpf_ok ? "on" : "off",
                   workers[0].gso_enabled ? "on" : "off",
+                  workers[0].gro_enabled ? "on" : "off",
                   alloc_used_bytes() / (1024u * 1024u),
                   alloc_capacity_bytes() / (1024u * 1024u));
 

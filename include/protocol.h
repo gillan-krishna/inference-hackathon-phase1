@@ -95,6 +95,7 @@ typedef struct parsed_phase2_request {
     bytes_view_t features_obj_raw;
     uint32_t model_index;
     bool has_request_id;
+    bool fast_path;
 } parsed_phase2_request_t;
 
 infer_err_t parse_infer_request_phase2(const char *body,
@@ -103,6 +104,13 @@ infer_err_t parse_infer_request_phase2(const char *body,
                                        size_t content_type_len,
                                        const manifest_t *manifest,
                                        parsed_phase2_request_t *out);
+
+infer_err_t parse_infer_request_phase2_general(const char *body,
+                                               size_t body_len,
+                                               const char *content_type,
+                                               size_t content_type_len,
+                                               const manifest_t *manifest,
+                                               parsed_phase2_request_t *out);
 
 const char *infer_err_message(infer_err_t err);
 
