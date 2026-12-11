@@ -2,15 +2,18 @@
 #   docker build --network=none -f Dockerfile.build --output type=local,dest=build .
 # so every dependency must be vendored and every base image pinned by digest.
 # The final stage must contain exactly one file: /server, a static linux/amd64 ELF.
-FROM gcc:14.2.0@sha256:b99b86a28812b1e6453a231a947dc43d76fe192788a12f344a9b568bf9f5d24c AS deps
-
+FROM gcc:14.2.0@sha256:b99b86a28812b1e6453a231a947dc43d76fe192788a12f344a9b568bf9f5d24c AS toolchain
 WORKDIR /src
-COPY dependencies /src/dependencies
 
+# Stage 1a: Build WolfSSL (runs in parallel with nghttp3 and ngtcp2 autoreconf)
+FROM toolchain AS build-wolfssl
+COPY dependencies/wolfssl /src/dependencies/wolfssl
 RUN set -eu; \
-    find /src/dependencies -type f \( -name '*.ac' -o -name '*.am' -o -name '*.m4' -o -name '*.sh' -o -name '*.in' -o -name 'autogen.sh' \) -exec sed -i 's/\r$//' {} +; \
-    mkdir -p /opt/deps; \
     cd /src/dependencies/wolfssl; \
+    if grep -q "$(printf '\r')" configure.ac 2>/dev/null; then \
+        find . -type f \( -name '*.ac' -o -name '*.am' -o -name '*.m4' -o -name '*.sh' -o -name '*.in' -o -name 'autogen.sh' \) -exec sed -i 's/\r$//' {} +; \
+    fi; \
+    mkdir -p /opt/deps; \
     autoreconf -fi; \
     ./configure --disable-dependency-tracking --prefix=/opt/deps \
         --enable-static --disable-shared --enable-quic --enable-tls13 \
@@ -27,22 +30,39 @@ RUN set -eu; \
         --disable-ocsp-responder --disable-crl --disable-crl-monitor \
         --disable-examples --disable-crypttests --disable-benchmark \
         CFLAGS="-O3 -march=x86-64-v3 -DNDEBUG -fPIC -ffunction-sections -fdata-sections -DWOLFSSL_NO_GETPID -DWC_RNG_SEED_CB"; \
-    make -j"$(nproc)"; \
-    make install
+    make -j"$(nproc)" install
 
+# Stage 1b: Build nghttp3 (runs in parallel with WolfSSL)
+FROM toolchain AS build-nghttp3
+COPY dependencies/nghttp3 /src/dependencies/nghttp3
 RUN set -eu; \
     cd /src/dependencies/nghttp3; \
+    if grep -q "$(printf '\r')" configure.ac 2>/dev/null; then \
+        find . -type f \( -name '*.ac' -o -name '*.am' -o -name '*.m4' -o -name '*.sh' -o -name '*.in' \) -exec sed -i 's/\r$//' {} +; \
+    fi; \
+    mkdir -p /opt/deps; \
     autoreconf -fi; \
     AR=gcc-ar RANLIB=gcc-ranlib NM=gcc-nm \
     ./configure --disable-dependency-tracking --prefix=/opt/deps \
         --enable-lib-only --enable-static --disable-shared \
-        CFLAGS="-O3 -march=x86-64-v3 -DNDEBUG -flto=auto -ffat-lto-objects -ffunction-sections -fdata-sections"; \
-    make -j"$(nproc)"; \
-    make install
+        CFLAGS="-O3 -march=x86-64-v3 -DNDEBUG -flto=auto -ffunction-sections -fdata-sections"; \
+    make -j"$(nproc)" install
 
+# Stage 1c: Run ngtcp2 autoreconf in parallel with WolfSSL
+FROM toolchain AS prep-ngtcp2
+COPY dependencies/ngtcp2 /src/dependencies/ngtcp2
 RUN set -eu; \
     cd /src/dependencies/ngtcp2; \
-    autoreconf -fi; \
+    if grep -q "$(printf '\r')" configure.ac 2>/dev/null; then \
+        find . -type f \( -name '*.ac' -o -name '*.am' -o -name '*.m4' -o -name '*.sh' -o -name '*.in' \) -exec sed -i 's/\r$//' {} +; \
+    fi; \
+    autoreconf -fi
+
+# Stage 2: Configure and build ngtcp2 against WolfSSL
+FROM prep-ngtcp2 AS build-ngtcp2
+COPY --from=build-wolfssl /opt/deps /opt/deps
+RUN set -eu; \
+    cd /src/dependencies/ngtcp2; \
     AR=gcc-ar RANLIB=gcc-ranlib NM=gcc-nm \
     PKG_CONFIG_PATH=/opt/deps/lib/pkgconfig \
     LIBS="-lm -pthread" \
@@ -50,11 +70,12 @@ RUN set -eu; \
         --disable-dependency-tracking --prefix=/opt/deps \
         --enable-lib-only --enable-static --disable-shared \
         --with-wolfssl --without-openssl \
-        CFLAGS="-O3 -march=x86-64-v3 -DNDEBUG -flto=auto -ffat-lto-objects -ffunction-sections -fdata-sections"; \
-    make -j"$(nproc)"; \
-    make install
+        CFLAGS="-O3 -march=x86-64-v3 -DNDEBUG -flto=auto -ffunction-sections -fdata-sections"; \
+    make -j"$(nproc)" install
 
-FROM deps AS build
+# Stage 3: Build static server binary
+FROM build-ngtcp2 AS build
+COPY --from=build-nghttp3 /opt/deps /opt/deps
 COPY Makefile hackathon.toml ./
 COPY vendor ./vendor
 COPY include ./include

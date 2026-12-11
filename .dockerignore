@@ -3,6 +3,10 @@
 build
 results
 transcripts
-kit/loadgen/target
-kit/sample/corpus-large.*
+kit
+tests
+docs
+tools
+*.zip
+*.md
 *.log
