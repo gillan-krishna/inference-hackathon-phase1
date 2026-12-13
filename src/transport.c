@@ -26,6 +26,7 @@
 
 #ifdef __linux__
 #include <linux/filter.h>
+#include <sys/syscall.h>
 #endif
 
 #ifndef SO_ATTACH_REUSEPORT_CBPF
@@ -181,6 +182,7 @@ struct tr_worker {
     uint16_t scid_xor;
     bool gso_enabled;
     bool tx_has_gso_cand;
+    bool epoll_pwait2_unsupported;
     uint64_t rng_state;
 
     const server_config_t *cfg;
@@ -195,6 +197,7 @@ struct tr_worker {
     WOLFSSL_CTX *ssl_ctx;
     int udp_fd;
     int epoll_fd;
+    int reload_wake_fd;
     struct sockaddr_in local_addr;
 
     uint8_t static_secret[TR_STATIC_SECRET_LEN];
@@ -2333,10 +2336,11 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
     settings.initial_ts = now;
-    settings.initial_rtt = 15u * NGTCP2_MILLISECONDS;
+    settings.initial_rtt = 1u * NGTCP2_MILLISECONDS;
     settings.cc_algo = NGTCP2_CC_ALGO_CUBIC;
     settings.no_pmtud = 1u;
-    settings.max_tx_udp_payload_size = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
+    settings.max_tx_udp_payload_size = NGTCP2_MAX_TX_UDP_PAYLOAD_SIZE;
+    settings.no_tx_udp_payload_size_shaping = 1u;
     settings.handshake_timeout = 15u * NGTCP2_SECONDS;
     settings.initial_pkt_num = (uint32_t)(worker_rand64(w) & 0x7fffffffu);
 
@@ -2349,7 +2353,7 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
     params.initial_max_streams_bidi = 256u;
     params.initial_max_streams_uni = 16u;
     params.max_idle_timeout = 60u * NGTCP2_SECONDS;
-    params.max_ack_delay = 5u * NGTCP2_MILLISECONDS;
+    params.max_ack_delay = 1u * NGTCP2_MILLISECONDS;
     params.active_connection_id_limit = 2u;
     params.grease_quic_bit = 0u;
     params.original_dcid = hd->dcid;
@@ -2659,20 +2663,38 @@ static void process_expired_timers(tr_worker_t *w, uint64_t now)
     }
 }
 
-static int compute_epoll_timeout_ms(const tr_worker_t *w, uint64_t now)
+static uint64_t compute_epoll_timeout_ns(const tr_worker_t *w, uint64_t now)
 {
+    static const uint64_t k_max_ns = 25000000ULL;
     if (w->timer_heap_len == 0u) {
-        return 25;
+        return k_max_ns;
     }
     uint64_t target = w->timer_heap[0].expiry_ns;
     if (target <= now) {
-        return 0;
+        return 0u;
     }
-    uint64_t ms = (target - now + 999999ULL) / 1000000ULL;
-    if (ms > 25ULL) {
-        ms = 25ULL;
+    uint64_t diff = target - now;
+    return (diff > k_max_ns) ? k_max_ns : diff;
+}
+
+static int worker_epoll_wait(tr_worker_t *w, struct epoll_event *events,
+                             int maxevents, uint64_t timeout_ns)
+{
+#if defined(__linux__) && defined(SYS_epoll_pwait2)
+    if (!w->epoll_pwait2_unsupported) {
+        struct timespec ts;
+        ts.tv_sec = (time_t)(timeout_ns / 1000000000ULL);
+        ts.tv_nsec = (long)(timeout_ns % 1000000000ULL);
+        long rc = syscall((long)SYS_epoll_pwait2, w->epoll_fd, events, maxevents,
+                          &ts, NULL, (size_t)0u);
+        if (rc >= 0L || errno != ENOSYS) {
+            return (int)rc;
+        }
+        w->epoll_pwait2_unsupported = true;
     }
-    return (int)ms;
+#endif
+    int timeout_ms = (timeout_ns == 0u) ? 0 : (int)((timeout_ns + 999999ULL) / 1000000ULL);
+    return epoll_wait(w->epoll_fd, events, maxevents, timeout_ms);
 }
 
 static inline void refresh_worker_manifest(tr_worker_t *w)
@@ -2974,8 +2996,8 @@ static void *worker_thread_main(void *arg)
             flush_all_dirty(w, now);
         }
 
-        int timeout_ms = compute_epoll_timeout_ms(w, now);
-        int nfds = epoll_wait(w->epoll_fd, events, 4, timeout_ms);
+        uint64_t timeout_ns = compute_epoll_timeout_ns(w, now);
+        int nfds = worker_epoll_wait(w, events, 4, timeout_ns);
         if (nfds < 0) {
             if (errno == EINTR) {
                 continue;
@@ -2986,6 +3008,21 @@ static void *worker_thread_main(void *arg)
             if (w->worker_id == 0u) {
                 store_pre_reduce_step(w->store);
             }
+            continue;
+        }
+
+        bool has_udp = false;
+        for (int ei = 0; ei < nfds; ei++) {
+            if (w->reload_wake_fd >= 0 && events[ei].data.fd == w->reload_wake_fd) {
+                char drain_buf[64];
+                while (read(w->reload_wake_fd, drain_buf, sizeof(drain_buf)) > 0) {
+                }
+                refresh_worker_manifest(w);
+            } else if (events[ei].data.fd == w->udp_fd) {
+                has_udp = true;
+            }
+        }
+        if (!has_udp) {
             continue;
         }
 
@@ -3152,6 +3189,7 @@ int transport_run(const transport_deps_t *deps)
         w->reload_ctx = deps->reload_ctx;
         w->udp_fd = -1;
         w->epoll_fd = -1;
+        w->reload_wake_fd = (i == 0u) ? deps->reload_wake_fd : -1;
 
         uint8_t seed_bytes[16];
         if (fill_secure_random(seed_bytes, sizeof(seed_bytes)) != 0 ||
@@ -3191,6 +3229,13 @@ int transport_run(const transport_deps_t *deps)
             cleanup_workers_before_run(workers, i + 1u);
             (void)wolfSSL_Cleanup();
             return -1;
+        }
+        if (w->reload_wake_fd >= 0) {
+            struct epoll_event rev;
+            (void)memset(&rev, 0, sizeof(rev));
+            rev.events = EPOLLIN;
+            rev.data.fd = w->reload_wake_fd;
+            (void)epoll_ctl(w->epoll_fd, EPOLL_CTL_ADD, w->reload_wake_fd, &rev);
         }
 
         if (init_worker_pools(w, budget_per_worker) != 0) {

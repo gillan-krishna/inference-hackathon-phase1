@@ -1,0 +1,285 @@
+# Direct from-source build for vendored WolfSSL, nghttp3, and ngtcp2.
+# Eliminates single-threaded autoreconf, ./configure, and libtool overhead
+# while compiling every vendored C/ASM source file with identical flags.
+
+CC ?= gcc
+AR ?= ar
+LTO_AR ?= gcc-ar
+DEPS_PREFIX ?= /opt/deps
+OBJ_DIR ?= /tmp/deps-obj
+ARCH_FLAGS ?= -march=x86-64-v3
+
+WOLF_DIR := dependencies/wolfssl
+H3_DIR := dependencies/nghttp3
+TCP2_DIR := dependencies/ngtcp2
+CFG_DIR := deps-config
+
+# ---------------------------------------------------------------------------
+# WolfSSL
+# ---------------------------------------------------------------------------
+WOLF_DEFS := -DHAVE_CONFIG_H -DHAVE_LIMITS_H=1 -DHAVE_SYS_UN_H=1 -DHAVE_SYS_TIME_H=1 \
+	-DWOLFSSL_HAVE_ATOMIC_H -DWOLFSSL_HAVE_ASSERT_H \
+	-fvisibility=hidden -DHAVE_C___ATOMIC=1 -DHAVE_THREAD_LS -DNDEBUG -DNO_DO178 \
+	-DWOLFSSL_X86_64_BUILD -DWOLFSSL_ASN_TEMPLATE -pthread -DWOLFSSL_QUIC \
+	-DHAVE_EX_DATA -DERROR_QUEUE_PER_THREAD -DTFM_TIMING_RESISTANT \
+	-DECC_TIMING_RESISTANT -DWC_RSA_BLINDING -DHAVE_AES_ECB -DHAVE_AESCCM \
+	-DWOLFSSL_ARMASM_NO_HW_CRYPTO -DUSE_INTEL_SPEEDUP -DWOLFSSL_AESNI -maes \
+	-DWOLFSSL_USE_ALIGN -DWOLFSSL_SHA224 -DWOLFSSL_SHA512 -DWOLFSSL_SHA384 \
+	-DHAVE_HKDF -DNO_DSA -DHAVE_ECC -DECC_SHAMIR -DECC_MIN_KEY_SZ=224 \
+	-DNO_OLD_TLS -DWC_RSA_PSS -DWOLFSSL_PSS_LONG_SALT -DNO_DH \
+	-DWOLFSSL_ASN_PRINT -DWOLFSSL_BASE64_ENCODE -DWOLFSSL_SHA3 \
+	-DWOLFSSL_SHAKE128 -DWOLFSSL_SHAKE256 -DWOLFSSL_HAVE_MLKEM \
+	-DWOLFSSL_TLS_NO_MLKEM_STANDALONE -DWOLFSSL_PQC_HYBRIDS -DHAVE_POLY1305 \
+	-DHAVE_CHACHA -DHAVE_HASHDRBG -DWOLFSSL_DRBG_SHA512 -DHAVE_TLS_EXTENSIONS \
+	-DHAVE_SNI -DHAVE_ALPN -DHAVE_SUPPORTED_CURVES -DWOLFSSL_TLS13 \
+	-DHAVE_SESSION_TICKET -DHAVE_EXTENDED_MASTER -DNO_RC4 \
+	-DHAVE_ENCRYPT_THEN_MAC -DNO_PSK -DNO_MD4 -DWOLFSSL_ENCRYPTED_KEYS \
+	-DNO_CRYPT_TEST -DWOLFSSL_HAVE_SP_RSA -DWOLFSSL_SP_4096 \
+	-DWOLFSSL_SP_LARGE_CODE -DWOLFSSL_HAVE_SP_ECC -DHAVE_ECC384 \
+	-DWOLFSSL_SP_384 -DHAVE_ECC521 -DWOLFSSL_SP_521 -DWOLFSSL_SP_MATH_ALL \
+	-DWOLFSSL_SP_X86_64 -DWOLFSSL_SP_ASM -DWOLFSSL_SP_X86_64_ASM \
+	-DWC_NO_ASYNC_THREADING -DHAVE_CURVE25519 -DWOLFSSL_SYS_CA_CERTS \
+	-DWOLFSSL_AES_COUNTER -DWOLFSSL_AES_DIRECT -DOPENSSL_EXTRA -DNO_DES3 \
+	-DNO_DES3_TLS_SUITES -DGCM_TABLE_4BIT -DHAVE_AESGCM \
+	-DHAVE_SERVER_RENEGOTIATION_INFO -DHAVE___UINT128_T=1 -DHAVE_GETPID=1 \
+	-DWOLFSSL_TEST_STATIC_BUILD \
+	-DWOLFSSL_NO_GETPID -DWC_RNG_SEED_CB
+
+WOLF_INC := -I$(CFG_DIR)/wolfssl -I$(WOLF_DIR)
+WOLF_CFLAGS := -O3 $(ARCH_FLAGS) -fPIC -ffunction-sections -fdata-sections \
+	-Wall -Wno-unused $(WOLF_DEFS) $(WOLF_INC)
+
+WOLF_ASFLAGS := -DNDEBUG -DHAVE_AES_ECB -DHAVE_AESCCM -DWOLFSSL_PPC64_ASM \
+	-DHAVE_AESGCM -DWOLFSSL_SM3 -DWOLFSSL_X86_64_BUILD -DWOLFSSL_SHA512 \
+	-DWOLFSSL_SHA384 -DWOLFSSL_SHA3 -DWOLFSSL_HAVE_MLKEM -DHAVE_CHACHA \
+	-DWOLFSSL_HAVE_SP_RSA -DWOLFSSL_SP_4096 -DWOLFSSL_HAVE_SP_ECC \
+	-DWOLFSSL_SP_384 -DWOLFSSL_SP_521 -DWOLFSSL_SP_ASM -DWOLFSSL_SP_X86_64_ASM \
+	-DHAVE_CURVE25519 -DGCM_TABLE_4BIT -DWOLFSSL_AES_COUNTER -DHAVE_CONFIG_H \
+	-fPIC $(WOLF_INC)
+
+# Order heaviest translation units first (LPT scheduling) so make -j
+# saturates all cores without a tail stall on ssl.c / internal.c / sp_x86_64.c.
+WOLF_C_SRCS := \
+	$(WOLF_DIR)/src/ssl.c \
+	$(WOLF_DIR)/src/internal.c \
+	$(WOLF_DIR)/wolfcrypt/src/sp_x86_64.c \
+	$(WOLF_DIR)/wolfcrypt/src/asn.c \
+	$(WOLF_DIR)/wolfcrypt/src/ecc.c \
+	$(WOLF_DIR)/src/tls13.c \
+	$(WOLF_DIR)/wolfcrypt/src/sp_int.c \
+	$(WOLF_DIR)/src/tls.c \
+	$(WOLF_DIR)/wolfcrypt/src/aes.c \
+	$(WOLF_DIR)/wolfcrypt/src/rsa.c \
+	$(WOLF_DIR)/wolfcrypt/src/hmac.c \
+	$(WOLF_DIR)/wolfcrypt/src/hash.c \
+	$(WOLF_DIR)/wolfcrypt/src/cpuid.c \
+	$(WOLF_DIR)/wolfcrypt/src/kdf.c \
+	$(WOLF_DIR)/wolfcrypt/src/random.c \
+	$(WOLF_DIR)/wolfcrypt/src/sha256.c \
+	$(WOLF_DIR)/wolfcrypt/src/sha.c \
+	$(WOLF_DIR)/wolfcrypt/src/sha512.c \
+	$(WOLF_DIR)/wolfcrypt/src/sha3.c \
+	$(WOLF_DIR)/wolfcrypt/src/logging.c \
+	$(WOLF_DIR)/wolfcrypt/src/wc_port.c \
+	$(WOLF_DIR)/wolfcrypt/src/error.c \
+	$(WOLF_DIR)/wolfcrypt/src/wc_encrypt.c \
+	$(WOLF_DIR)/wolfcrypt/src/signature.c \
+	$(WOLF_DIR)/wolfcrypt/src/wolfmath.c \
+	$(WOLF_DIR)/wolfcrypt/src/memory.c \
+	$(WOLF_DIR)/wolfcrypt/src/coding.c \
+	$(WOLF_DIR)/wolfcrypt/src/poly1305.c \
+	$(WOLF_DIR)/wolfcrypt/src/md5.c \
+	$(WOLF_DIR)/wolfcrypt/src/pwdbased.c \
+	$(WOLF_DIR)/wolfcrypt/src/pkcs12.c \
+	$(WOLF_DIR)/wolfcrypt/src/chacha.c \
+	$(WOLF_DIR)/wolfcrypt/src/chacha20_poly1305.c \
+	$(WOLF_DIR)/wolfcrypt/src/wc_mlkem.c \
+	$(WOLF_DIR)/wolfcrypt/src/wc_mlkem_poly.c \
+	$(WOLF_DIR)/wolfcrypt/src/curve25519.c \
+	$(WOLF_DIR)/wolfcrypt/src/fe_low_mem.c \
+	$(WOLF_DIR)/wolfcrypt/src/ge_operations.c \
+	$(WOLF_DIR)/src/wolfio.c \
+	$(WOLF_DIR)/src/keys.c \
+	$(WOLF_DIR)/src/quic.c
+
+WOLF_S_SRCS := \
+	$(WOLF_DIR)/wolfcrypt/src/sha256_asm.S \
+	$(WOLF_DIR)/wolfcrypt/src/sp_x86_64_asm.S \
+	$(WOLF_DIR)/wolfcrypt/src/sha512_asm.S \
+	$(WOLF_DIR)/wolfcrypt/src/sha3_asm.S \
+	$(WOLF_DIR)/wolfcrypt/src/poly1305_asm.S \
+	$(WOLF_DIR)/wolfcrypt/src/aes_asm.S \
+	$(WOLF_DIR)/wolfcrypt/src/aes_x86_64_asm.S \
+	$(WOLF_DIR)/wolfcrypt/src/aes_gcm_asm.S \
+	$(WOLF_DIR)/wolfcrypt/src/chacha_asm.S \
+	$(WOLF_DIR)/wolfcrypt/src/wc_mlkem_asm.S \
+	$(WOLF_DIR)/wolfcrypt/src/fe_x25519_asm.S
+
+WOLF_OBJS := $(patsubst $(WOLF_DIR)/%.c,$(OBJ_DIR)/wolf/%.o,$(WOLF_C_SRCS)) \
+             $(patsubst $(WOLF_DIR)/%.S,$(OBJ_DIR)/wolf/%.o,$(WOLF_S_SRCS))
+
+# ---------------------------------------------------------------------------
+# nghttp3
+# ---------------------------------------------------------------------------
+H3_CFLAGS := -O3 $(ARCH_FLAGS) -DNDEBUG -flto=auto -ffunction-sections -fdata-sections \
+	-DHAVE_CONFIG_H -DBUILDING_NGHTTP3 \
+	-I$(CFG_DIR)/nghttp3 -I$(H3_DIR)/lib/includes -I$(H3_DIR)/lib/sfparse
+
+H3_SRCS := \
+	$(H3_DIR)/lib/nghttp3_rcbuf.c \
+	$(H3_DIR)/lib/nghttp3_mem.c \
+	$(H3_DIR)/lib/nghttp3_str.c \
+	$(H3_DIR)/lib/nghttp3_conv.c \
+	$(H3_DIR)/lib/nghttp3_buf.c \
+	$(H3_DIR)/lib/nghttp3_ringbuf.c \
+	$(H3_DIR)/lib/nghttp3_pq.c \
+	$(H3_DIR)/lib/nghttp3_map.c \
+	$(H3_DIR)/lib/nghttp3_ksl.c \
+	$(H3_DIR)/lib/nghttp3_qpack.c \
+	$(H3_DIR)/lib/nghttp3_qpack_huffman.c \
+	$(H3_DIR)/lib/nghttp3_qpack_huffman_data.c \
+	$(H3_DIR)/lib/nghttp3_err.c \
+	$(H3_DIR)/lib/nghttp3_debug.c \
+	$(H3_DIR)/lib/nghttp3_conn.c \
+	$(H3_DIR)/lib/nghttp3_stream.c \
+	$(H3_DIR)/lib/nghttp3_frame.c \
+	$(H3_DIR)/lib/nghttp3_tnode.c \
+	$(H3_DIR)/lib/nghttp3_vec.c \
+	$(H3_DIR)/lib/nghttp3_gaptr.c \
+	$(H3_DIR)/lib/nghttp3_idtr.c \
+	$(H3_DIR)/lib/nghttp3_range.c \
+	$(H3_DIR)/lib/nghttp3_http.c \
+	$(H3_DIR)/lib/nghttp3_version.c \
+	$(H3_DIR)/lib/nghttp3_balloc.c \
+	$(H3_DIR)/lib/nghttp3_opl.c \
+	$(H3_DIR)/lib/nghttp3_objalloc.c \
+	$(H3_DIR)/lib/nghttp3_unreachable.c \
+	$(H3_DIR)/lib/nghttp3_settings.c \
+	$(H3_DIR)/lib/nghttp3_callbacks.c \
+	$(H3_DIR)/lib/nghttp3_ratelim.c \
+	$(H3_DIR)/lib/sfparse/sfparse.c
+
+H3_OBJS := $(patsubst $(H3_DIR)/lib/%.c,$(OBJ_DIR)/h3/%.o,$(H3_SRCS))
+
+# ---------------------------------------------------------------------------
+# ngtcp2 + ngtcp2_crypto_wolfssl
+# ---------------------------------------------------------------------------
+TCP2_CFLAGS := -O3 $(ARCH_FLAGS) -DNDEBUG -flto=auto -ffunction-sections -fdata-sections \
+	-DHAVE_CONFIG_H -DBUILDING_NGTCP2 \
+	-I$(CFG_DIR)/ngtcp2 -I$(TCP2_DIR)/lib/includes
+
+TCP2_CRYPTO_CFLAGS := $(TCP2_CFLAGS) \
+	-I$(TCP2_DIR)/lib -I$(TCP2_DIR)/crypto/includes -I$(TCP2_DIR)/crypto \
+	-I$(CFG_DIR)/wolfssl -I$(WOLF_DIR)
+
+TCP2_SRCS := \
+	$(TCP2_DIR)/lib/ngtcp2_pkt.c \
+	$(TCP2_DIR)/lib/ngtcp2_conv.c \
+	$(TCP2_DIR)/lib/ngtcp2_str.c \
+	$(TCP2_DIR)/lib/ngtcp2_vec.c \
+	$(TCP2_DIR)/lib/ngtcp2_buf.c \
+	$(TCP2_DIR)/lib/ngtcp2_conn.c \
+	$(TCP2_DIR)/lib/ngtcp2_mem.c \
+	$(TCP2_DIR)/lib/ngtcp2_pq.c \
+	$(TCP2_DIR)/lib/ngtcp2_map.c \
+	$(TCP2_DIR)/lib/ngtcp2_rob.c \
+	$(TCP2_DIR)/lib/ngtcp2_ppe.c \
+	$(TCP2_DIR)/lib/ngtcp2_crypto.c \
+	$(TCP2_DIR)/lib/ngtcp2_err.c \
+	$(TCP2_DIR)/lib/ngtcp2_range.c \
+	$(TCP2_DIR)/lib/ngtcp2_acktr.c \
+	$(TCP2_DIR)/lib/ngtcp2_rtb.c \
+	$(TCP2_DIR)/lib/ngtcp2_frame_chain.c \
+	$(TCP2_DIR)/lib/ngtcp2_strm.c \
+	$(TCP2_DIR)/lib/ngtcp2_idtr.c \
+	$(TCP2_DIR)/lib/ngtcp2_gaptr.c \
+	$(TCP2_DIR)/lib/ngtcp2_ringbuf.c \
+	$(TCP2_DIR)/lib/ngtcp2_log.c \
+	$(TCP2_DIR)/lib/ngtcp2_qlog.c \
+	$(TCP2_DIR)/lib/ngtcp2_cid.c \
+	$(TCP2_DIR)/lib/ngtcp2_ksl.c \
+	$(TCP2_DIR)/lib/ngtcp2_cc.c \
+	$(TCP2_DIR)/lib/ngtcp2_bbr.c \
+	$(TCP2_DIR)/lib/ngtcp2_addr.c \
+	$(TCP2_DIR)/lib/ngtcp2_path.c \
+	$(TCP2_DIR)/lib/ngtcp2_pv.c \
+	$(TCP2_DIR)/lib/ngtcp2_pmtud.c \
+	$(TCP2_DIR)/lib/ngtcp2_version.c \
+	$(TCP2_DIR)/lib/ngtcp2_rst.c \
+	$(TCP2_DIR)/lib/ngtcp2_wf.c \
+	$(TCP2_DIR)/lib/ngtcp2_opl.c \
+	$(TCP2_DIR)/lib/ngtcp2_balloc.c \
+	$(TCP2_DIR)/lib/ngtcp2_objalloc.c \
+	$(TCP2_DIR)/lib/ngtcp2_unreachable.c \
+	$(TCP2_DIR)/lib/ngtcp2_transport_params.c \
+	$(TCP2_DIR)/lib/ngtcp2_settings.c \
+	$(TCP2_DIR)/lib/ngtcp2_callbacks.c \
+	$(TCP2_DIR)/lib/ngtcp2_dcidtr.c \
+	$(TCP2_DIR)/lib/ngtcp2_pcg.c \
+	$(TCP2_DIR)/lib/ngtcp2_ratelim.c \
+	$(TCP2_DIR)/lib/ngtcp2_conn_info.c \
+	$(TCP2_DIR)/lib/ngtcp2_fmt.c
+
+TCP2_CRYPTO_SRCS := \
+	$(TCP2_DIR)/crypto/wolfssl/wolfssl.c \
+	$(TCP2_DIR)/crypto/shared.c
+
+TCP2_OBJS := $(patsubst $(TCP2_DIR)/lib/%.c,$(OBJ_DIR)/tcp2/%.o,$(TCP2_SRCS))
+TCP2_CRYPTO_OBJS := $(patsubst $(TCP2_DIR)/crypto/%.c,$(OBJ_DIR)/tcp2c/%.o,$(TCP2_CRYPTO_SRCS))
+
+.PHONY: all install
+
+all: install
+
+install: $(DEPS_PREFIX)/lib/libwolfssl.a \
+         $(DEPS_PREFIX)/lib/libnghttp3.a \
+         $(DEPS_PREFIX)/lib/libngtcp2.a \
+         $(DEPS_PREFIX)/lib/libngtcp2_crypto_wolfssl.a \
+         install-headers
+
+.PHONY: install-headers
+install-headers:
+	@mkdir -p $(DEPS_PREFIX)/include/wolfssl $(DEPS_PREFIX)/include/nghttp3 $(DEPS_PREFIX)/include/ngtcp2
+	@cp -r $(WOLF_DIR)/wolfssl/* $(DEPS_PREFIX)/include/wolfssl/
+	@cp $(CFG_DIR)/wolfssl/wolfssl/options.h $(DEPS_PREFIX)/include/wolfssl/options.h
+	@cp $(H3_DIR)/lib/includes/nghttp3/*.h $(DEPS_PREFIX)/include/nghttp3/
+	@cp $(CFG_DIR)/nghttp3/nghttp3/version.h $(DEPS_PREFIX)/include/nghttp3/version.h
+	@cp $(TCP2_DIR)/lib/includes/ngtcp2/*.h $(DEPS_PREFIX)/include/ngtcp2/
+	@cp $(TCP2_DIR)/crypto/includes/ngtcp2/*.h $(DEPS_PREFIX)/include/ngtcp2/
+	@cp $(CFG_DIR)/ngtcp2/ngtcp2/version.h $(DEPS_PREFIX)/include/ngtcp2/version.h
+
+$(DEPS_PREFIX)/lib/libwolfssl.a: $(WOLF_OBJS)
+	@mkdir -p $(DEPS_PREFIX)/lib
+	$(AR) rcs $@ $^
+
+$(DEPS_PREFIX)/lib/libnghttp3.a: $(H3_OBJS)
+	@mkdir -p $(DEPS_PREFIX)/lib
+	$(LTO_AR) rcs $@ $^
+
+$(DEPS_PREFIX)/lib/libngtcp2.a: $(TCP2_OBJS)
+	@mkdir -p $(DEPS_PREFIX)/lib
+	$(LTO_AR) rcs $@ $^
+
+$(DEPS_PREFIX)/lib/libngtcp2_crypto_wolfssl.a: $(TCP2_CRYPTO_OBJS)
+	@mkdir -p $(DEPS_PREFIX)/lib
+	$(LTO_AR) rcs $@ $^
+
+$(OBJ_DIR)/wolf/%.o: $(WOLF_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(WOLF_CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/wolf/%.o: $(WOLF_DIR)/%.S
+	@mkdir -p $(dir $@)
+	$(CC) $(WOLF_ASFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/h3/%.o: $(H3_DIR)/lib/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(H3_CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/tcp2/%.o: $(TCP2_DIR)/lib/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(TCP2_CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/tcp2c/%.o: $(TCP2_DIR)/crypto/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(TCP2_CRYPTO_CFLAGS) -c $< -o $@

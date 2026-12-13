@@ -17,6 +17,7 @@
 #include <string.h>
 
 #ifdef __linux__
+#include <fcntl.h>
 #include <sched.h>
 #include <unistd.h>
 #endif
@@ -27,6 +28,7 @@
 
 static volatile sig_atomic_t g_stop_flag = 0;
 static volatile sig_atomic_t g_reload_flag = 0;
+static int g_reload_pipe[2] = { -1, -1 };
 
 static void handle_signal(int sig)
 {
@@ -38,6 +40,14 @@ static void handle_sighup(int sig)
 {
     (void)sig;
     __atomic_store_n(&g_reload_flag, 1, __ATOMIC_RELEASE);
+#ifdef __linux__
+    int wfd = g_reload_pipe[1];
+    if (wfd >= 0) {
+        char b = 1;
+        ssize_t ignored = write(wfd, &b, 1u);
+        (void)ignored;
+    }
+#endif
 }
 
 typedef struct manifest_reloader {
@@ -253,6 +263,13 @@ int main(void)
         return EXIT_FAILURE;
     }
 
+#ifdef __linux__
+    if (pipe2(g_reload_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        g_reload_pipe[0] = -1;
+        g_reload_pipe[1] = -1;
+    }
+#endif
+
     transport_deps_t deps;
     deps.cfg = &cfg;
     deps.manifest = reloader.slots[0];
@@ -262,8 +279,20 @@ int main(void)
     deps.active_manifest = &reloader.active;
     deps.reload_fn = reload_manifest_cb;
     deps.reload_ctx = &reloader;
+    deps.reload_wake_fd = g_reload_pipe[0];
 
     int rc = transport_run(&deps);
+
+#ifdef __linux__
+    if (g_reload_pipe[0] >= 0) {
+        (void)close(g_reload_pipe[0]);
+        g_reload_pipe[0] = -1;
+    }
+    if (g_reload_pipe[1] >= 0) {
+        (void)close(g_reload_pipe[1]);
+        g_reload_pipe[1] = -1;
+    }
+#endif
 
     store_close(store);
     (void)pthread_mutex_destroy(&reloader.mu);

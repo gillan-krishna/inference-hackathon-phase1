@@ -18,6 +18,7 @@ typedef struct transport_deps {
     const manifest_t *const *active_manifest;
     transport_reload_fn reload_fn;
     void *reload_ctx;
+    int reload_wake_fd;
 } transport_deps_t;
 
 int transport_run(const transport_deps_t *deps);
