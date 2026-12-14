@@ -2890,28 +2890,59 @@ static bool grisu2_digit_gen(grisu_fp_t W, grisu_fp_t Mp, uint64_t delta,
         1u, 10u, 100u, 1000u, 10000u, 100000u, 1000000u, 10000000u, 100000000u, 1000000000u
     };
     grisu_fp_t one;
-    one.f = UINT64_C(1) << (unsigned int)(-Mp.e);
+    unsigned int neg_e = (unsigned int)(-Mp.e);
+    one.f = UINT64_C(1) << neg_e;
     one.e = Mp.e;
     grisu_fp_t wp_w = grisu_fp_sub(Mp, W);
-    uint32_t p1 = (uint32_t)(Mp.f >> (unsigned int)(-one.e));
+    uint32_t p1 = (uint32_t)(Mp.f >> neg_e);
     uint64_t p2 = Mp.f & (one.f - 1u);
     int len = 0;
-    int kappa = 10;
+
+    int kappa;
+    if (p1 < 100000u) {
+        if (p1 < 100u) {
+            kappa = (p1 < 10u) ? 1 : 2;
+        } else if (p1 < 10000u) {
+            kappa = (p1 < 1000u) ? 3 : 4;
+        } else {
+            kappa = 5;
+        }
+    } else if (p1 < 100000000u) {
+        if (p1 < 10000000u) {
+            kappa = (p1 < 1000000u) ? 6 : 7;
+        } else {
+            kappa = 8;
+        }
+    } else {
+        kappa = (p1 < 1000000000u) ? 9 : 10;
+    }
 
     while (kappa > 0) {
         uint32_t div = k_p10_32[kappa - 1];
-        uint32_t d = p1 / div;
+        uint32_t d = 0u;
+        switch (kappa) {
+            case 10: d = p1 / 1000000000u; p1 %= 1000000000u; break;
+            case 9:  d = p1 / 100000000u;  p1 %= 100000000u;  break;
+            case 8:  d = p1 / 10000000u;   p1 %= 10000000u;   break;
+            case 7:  d = p1 / 1000000u;    p1 %= 1000000u;    break;
+            case 6:  d = p1 / 100000u;     p1 %= 100000u;     break;
+            case 5:  d = p1 / 10000u;      p1 %= 10000u;      break;
+            case 4:  d = p1 / 1000u;       p1 %= 1000u;       break;
+            case 3:  d = p1 / 100u;        p1 %= 100u;        break;
+            case 2:  d = p1 / 10u;         p1 %= 10u;         break;
+            case 1:  d = p1;               p1 = 0u;           break;
+            default: d = 0u; break;
+        }
         if (d != 0u || len != 0) {
             buf[len++] = (char)('0' + (int)d);
         }
-        p1 %= div;
         kappa--;
-        uint64_t tmp = ((uint64_t)p1 << (unsigned int)(-one.e)) + p2;
+        uint64_t tmp = ((uint64_t)p1 << neg_e) + p2;
         if (tmp <= delta) {
             *out_K += kappa;
             *out_len = len;
             return grisu2_round(buf, len, delta, tmp,
-                                (uint64_t)div << (unsigned int)(-one.e), wp_w.f);
+                                (uint64_t)div << neg_e, wp_w.f);
         }
     }
 
@@ -2919,7 +2950,7 @@ static bool grisu2_digit_gen(grisu_fp_t W, grisu_fp_t Mp, uint64_t delta,
         p2 *= 10u;
         delta *= 10u;
         wp_w.f *= 10u;
-        uint32_t d = (uint32_t)(p2 >> (unsigned int)(-one.e));
+        uint32_t d = (uint32_t)(p2 >> neg_e);
         if (d != 0u || len != 0) {
             buf[len++] = (char)('0' + (int)d);
         }
