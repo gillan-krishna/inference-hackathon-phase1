@@ -41,6 +41,15 @@
 #ifndef SOL_UDP
 #define SOL_UDP 17
 #endif
+#ifndef SO_BUSY_POLL
+#define SO_BUSY_POLL 46
+#endif
+#ifndef SO_PREFER_BUSY_POLL
+#define SO_PREFER_BUSY_POLL 69
+#endif
+#ifndef SO_BUSY_POLL_BUDGET
+#define SO_BUSY_POLL_BUDGET 70
+#endif
 
 #ifndef SSL_TLSEXT_ERR_OK
 #define SSL_TLSEXT_ERR_OK 0
@@ -95,6 +104,7 @@ typedef struct tr_stream_ctx {
     uint32_t next_free;
 
     uint8_t *req_buf;
+    const uint8_t *req_zc_ptr;
     size_t req_len;
     size_t req_cap;
     int32_t req_large_slab_idx;
@@ -111,6 +121,7 @@ typedef struct tr_stream_ctx {
     bool body_too_large;
     bool has_content_type;
     bool content_type_exact_json;
+    bool req_zero_copy;
     bool resp_submitted;
     bool in_use;
 
@@ -158,6 +169,7 @@ struct tr_conn_slot {
     bool has_odcid;
     bool dirty;
     bool in_closing_list;
+    bool cur_rx_fin;
 };
 
 typedef struct tr_odcid_bucket {
@@ -752,6 +764,7 @@ static tr_stream_ctx_t *acquire_stream(tr_worker_t *w, tr_conn_slot_t *slot, int
     st->owner = slot;
     st->next_free = UINT32_MAX;
     st->req_buf = st->small_req_buf;
+    st->req_zc_ptr = NULL;
     st->req_len = 0u;
     st->req_cap = TR_SMALL_REQ_CAP;
     st->req_large_slab_idx = -1;
@@ -766,6 +779,7 @@ static tr_stream_ctx_t *acquire_stream(tr_worker_t *w, tr_conn_slot_t *slot, int
     st->body_too_large = false;
     st->has_content_type = false;
     st->content_type_exact_json = false;
+    st->req_zero_copy = false;
     st->resp_submitted = false;
     st->in_use = true;
     st->content_type_len = 0u;
@@ -799,6 +813,8 @@ static void release_stream(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t
     st->conn_next = NULL;
     st->conn_prev = NULL;
 
+    st->req_zero_copy = false;
+    st->req_zc_ptr = NULL;
     if (st->req_large_slab_idx >= 0) {
         release_large_slab(w, st->req_large_slab_idx);
         st->req_large_slab_idx = -1;
@@ -1488,12 +1504,40 @@ static int ensure_resp_buf_capacity(tr_worker_t *w, tr_stream_ctx_t *st, size_t 
 
 static void release_req_large_slab(tr_worker_t *w, tr_stream_ctx_t *st)
 {
+    st->req_zero_copy = false;
+    st->req_zc_ptr = NULL;
     if (st->req_large_slab_idx >= 0) {
         release_large_slab(w, st->req_large_slab_idx);
         st->req_large_slab_idx = -1;
         st->req_buf = st->small_req_buf;
         st->req_cap = TR_SMALL_REQ_CAP;
     }
+}
+
+static int materialize_req_zero_copy(tr_worker_t *w, tr_stream_ctx_t *st, size_t min_cap)
+{
+    if (!st->req_zero_copy) {
+        return 0;
+    }
+    size_t need = (min_cap > st->req_len) ? min_cap : st->req_len;
+    if (need > st->req_cap) {
+        int32_t slab_idx = acquire_large_slab(w);
+        if (slab_idx < 0) {
+            st->req_zero_copy = false;
+            st->req_zc_ptr = NULL;
+            st->req_len = 0u;
+            return -1;
+        }
+        st->req_buf = large_slab_ptr(w, slab_idx);
+        st->req_cap = (size_t)INFER_BODY_MAX_BYTES;
+        st->req_large_slab_idx = slab_idx;
+    }
+    if (st->req_len > 0u && st->req_zc_ptr != NULL) {
+        (void)memcpy(st->req_buf, st->req_zc_ptr, st->req_len);
+    }
+    st->req_zero_copy = false;
+    st->req_zc_ptr = NULL;
+    return 0;
 }
 
 static void flush_pending_responses(tr_worker_t *w)
@@ -1576,8 +1620,11 @@ static int handle_infer_request_phase2(tr_worker_t *w, tr_conn_slot_t *slot, tr_
     const char *ct = custom_ct ? st->content_type : NULL;
     size_t ct_len = custom_ct ? st->content_type_len : 0u;
 
+    const char *req_data = st->req_zero_copy
+                               ? (const char *)st->req_zc_ptr
+                               : (const char *)st->req_buf;
     parsed_phase2_request_t p2;
-    infer_err_t err = parse_infer_request_phase2((const char *)st->req_buf, st->req_len,
+    infer_err_t err = parse_infer_request_phase2(req_data, st->req_len,
                                                  ct, ct_len, w->manifest, &p2);
     if (err == INFER_OK) {
         if (p2.model_index >= w->models->count || w->models->loaded[p2.model_index] == 0u) {
@@ -1598,8 +1645,8 @@ static int handle_infer_request_phase2(tr_worker_t *w, tr_conn_slot_t *slot, tr_
             if (__builtin_expect(jrc == GBDT_JSON_ERR_MALFORMED && p2.fast_path, 0)) {
                 /* Re-parse with general parser in case an extra top-level object followed features. */
                 err = parse_infer_request_phase2_general(
-                    (const char *)st->req_buf, st->req_len,
-                    st->content_type, st->content_type_len,
+                    req_data, st->req_len,
+                    ct, ct_len,
                     w->manifest, &p2);
                 if (err == INFER_OK && p2.model_index < w->models->count &&
                     w->models->loaded[p2.model_index] != 0u) {
@@ -1693,7 +1740,10 @@ static int handle_infer_request(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_
     const char *ct = custom_ct ? st->content_type : NULL;
     size_t ct_len = custom_ct ? st->content_type_len : 0u;
 
-    infer_err_t err = parse_infer_request((const char *)st->req_buf, st->req_len,
+    const char *req_data = st->req_zero_copy
+                               ? (const char *)st->req_zc_ptr
+                               : (const char *)st->req_buf;
+    infer_err_t err = parse_infer_request(req_data, st->req_len,
                                           ct, ct_len, w->manifest, parsed);
     if (err == INFER_OK) {
         double score = 0.0;
@@ -1796,12 +1846,34 @@ static int h3_recv_data_cb(nghttp3_conn *conn, int64_t stream_id,
         return 0;
     }
 
+    /* Zero-copy single-frame fast path: FIN arrived in this QUIC STREAM frame,
+     * so h3_end_stream_cb will parse and consume `data` synchronously before
+     * nghttp3_conn_read_stream2 returns. */
+    if (__builtin_expect(st->req_len == 0u && slot->cur_rx_fin &&
+                         slot->cur_rx_stream == st && !st->req_zero_copy, 1)) {
+        st->req_zc_ptr = data;
+        st->req_len = datalen;
+        st->req_zero_copy = true;
+        return 0;
+    }
+
     size_t needed = st->req_len + datalen;
     size_t reserve = needed;
     if (st->req_len == 0u && st->has_cl &&
         st->content_length > (uint64_t)TR_SMALL_REQ_CAP &&
         st->content_length <= (uint64_t)INFER_BODY_MAX_BYTES) {
         reserve = (size_t)st->content_length;
+    }
+    if (__builtin_expect(st->req_zero_copy, 0)) {
+        if (materialize_req_zero_copy(w, st, reserve) != 0) {
+            static const char msg_503[] = "{\"request_id\":null,\"error\":\"server busy\"}";
+            prepare_static_json(st, 503u, msg_503, sizeof(msg_503) - 1u);
+            if (submit_stream_response(slot, st) != 0) {
+                return NGHTTP3_ERR_CALLBACK_FAILURE;
+            }
+            (void)ngtcp2_conn_shutdown_stream_read(slot->conn, 0u, stream_id, NGHTTP3_H3_NO_ERROR);
+            return 0;
+        }
     }
     if (reserve > st->req_cap) {
         int32_t slab_idx = acquire_large_slab(w);
@@ -2132,9 +2204,17 @@ static int q_recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags,
 
     int fin = ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0u) ? 1 : 0;
     slot->cur_rx_stream = (tr_stream_ctx_t *)stream_user_data;
+    slot->cur_rx_fin = (fin != 0);
     nghttp3_ssize nconsumed = nghttp3_conn_read_stream2(
         slot->httpconn, stream_id, data, datalen, fin, ngtcp2_conn_get_timestamp(conn));
+    tr_stream_ctx_t *rem_st = slot->cur_rx_stream;
     slot->cur_rx_stream = NULL;
+    slot->cur_rx_fin = false;
+    if (__builtin_expect(rem_st != NULL && rem_st->req_zero_copy, 0)) {
+        if (materialize_req_zero_copy(slot->worker, rem_st, rem_st->req_len) != 0) {
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+    }
     if (nconsumed < 0) {
         ngtcp2_ccerr_set_application_error(
             &slot->last_error, nghttp3_err_infer_quic_app_error_code((int)nconsumed), NULL, 0);
@@ -2890,9 +2970,11 @@ static inline void refresh_worker_manifest(tr_worker_t *w)
     }
 }
 
-static void drain_rx_socket(tr_worker_t *w, uint64_t now)
+static bool drain_rx_socket(tr_worker_t *w, uint64_t *now_io, bool refresh_clock)
 {
     refresh_worker_manifest(w);
+    uint64_t now = *now_io;
+    bool did_work = false;
     const int max_rounds = (w->worker_count > 1u) ? 4 : 8;
     const uint32_t resp_flush_thresh = (w->worker_count > 1u) ? 64u : (TR_PENDING_RESP_CAP / 2u);
     const uint32_t dirty_flush_thresh = (w->worker_count > 1u) ? 64u : 128u;
@@ -2907,6 +2989,10 @@ static void drain_rx_socket(tr_worker_t *w, uint64_t now)
         if (nmsgs == 0) {
             break;
         }
+        if (!did_work && refresh_clock) {
+            now = monotonic_ns();
+        }
+        did_work = true;
 
         for (int i = 0; i < nmsgs; i++) {
             const uint8_t *pkt = w->rx_bufs + ((size_t)i * (size_t)w->rx_slot_cap);
@@ -2971,8 +3057,12 @@ static void drain_rx_socket(tr_worker_t *w, uint64_t now)
         }
     }
 
-    flush_pending_responses(w);
-    flush_all_dirty(w, now);
+    if (did_work) {
+        flush_pending_responses(w);
+        flush_all_dirty(w, now);
+    }
+    *now_io = now;
+    return did_work;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -3055,9 +3145,14 @@ static int create_udp_socket(uint16_t port, struct sockaddr_in *out_local)
     int buf_sz = TR_SOCK_BUF_BYTES;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
-#ifdef SO_BUSY_POLL
+#ifdef __linux__
+    /* Best-effort NAPI busy polling for lower p50/p99 wakeup latency on bare metal. */
     int busy_us = 50;
+    int prefer_busy = 1;
+    int busy_budget = (int)TR_IO_BATCH;
     (void)setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &busy_us, (socklen_t)sizeof(busy_us));
+    (void)setsockopt(fd, SOL_SOCKET, SO_PREFER_BUSY_POLL, &prefer_busy, (socklen_t)sizeof(prefer_busy));
+    (void)setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL_BUDGET, &busy_budget, (socklen_t)sizeof(busy_budget));
 #endif
 
     struct sockaddr_in addr;
@@ -3287,7 +3382,18 @@ static void *worker_thread_main(void *arg)
         }
 
         now = monotonic_ns();
-        drain_rx_socket(w, now);
+        for (uint32_t pass = 0u; pass < 4u && *w->stop_flag == 0; pass++) {
+            if (!drain_rx_socket(w, &now, pass > 0u)) {
+                break;
+            }
+            if (w->timer_heap_len > 0u && w->timer_heap[0].expiry_ns <= now) {
+                now = monotonic_ns();
+                process_expired_timers(w, now);
+                if (w->dirty_count > 0u) {
+                    flush_all_dirty(w, now);
+                }
+            }
+        }
     }
 
     (void)sink_flush_all(&w->sinks);
