@@ -26,6 +26,7 @@
 
 #ifdef __linux__
 #include <linux/filter.h>
+#include <sys/syscall.h>
 #endif
 
 #ifndef SO_ATTACH_REUSEPORT_CBPF
@@ -189,6 +190,8 @@ struct tr_worker {
     bool gro_enabled;
     uint32_t rx_slot_cap;
     bool tx_has_gso_cand;
+    bool epoll_pwait2_unsupported;
+    uint32_t worker_fastmod_c;
     uint64_t rng_state;
 
     const server_config_t *cfg;
@@ -843,11 +846,11 @@ static void send_mmsg_range(tr_worker_t *w, uint32_t start, uint32_t count)
     }
 }
 
-static bool tx_same_peer(const tr_worker_t *w, uint32_t a, uint32_t b)
+static inline bool tx_same_peer(const tr_worker_t *w, uint32_t a, uint32_t b)
 {
-    socklen_t la = w->tx_msgs[a].msg_hdr.msg_namelen;
-    socklen_t lb = w->tx_msgs[b].msg_hdr.msg_namelen;
-    return (la == lb) && (memcmp(&w->tx_addrs[a], &w->tx_addrs[b], (size_t)la) == 0);
+    return w->tx_addrs[a].sin_addr.s_addr == w->tx_addrs[b].sin_addr.s_addr &&
+           w->tx_addrs[a].sin_port == w->tx_addrs[b].sin_port &&
+           w->tx_msgs[a].msg_hdr.msg_namelen == w->tx_msgs[b].msg_hdr.msg_namelen;
 }
 
 static void flush_tx_batch(tr_worker_t *w)
@@ -948,7 +951,11 @@ static void commit_tx_slot(tr_worker_t *w, const struct sockaddr *dst,
                            socklen_t dstlen, size_t len)
 {
     uint32_t idx = w->tx_count;
-    (void)memcpy(&w->tx_addrs[idx], dst, (size_t)dstlen);
+    if (__builtin_expect(dstlen == (socklen_t)sizeof(struct sockaddr_in), 1)) {
+        (void)memcpy(&w->tx_addrs[idx], dst, sizeof(struct sockaddr_in));
+    } else {
+        (void)memcpy(&w->tx_addrs[idx], dst, (size_t)dstlen);
+    }
     w->tx_iovs[idx].iov_len = len;
     w->tx_msgs[idx].msg_hdr.msg_namelen = dstlen;
     w->tx_msgs[idx].msg_len = 0u;
@@ -1270,13 +1277,19 @@ static void encode_scid(tr_worker_t *w, tr_conn_slot_t *slot,
     }
 }
 
+static inline uint32_t fastmod_u8(uint8_t x, uint32_t d, uint32_t fastmod_c)
+{
+    uint32_t q = (uint32_t)(((uint64_t)x * (uint64_t)fastmod_c) >> 32u);
+    return (uint32_t)x - (q * d);
+}
+
 static tr_conn_slot_t *lookup_slot_by_scid(tr_worker_t *w, const uint8_t *dcid, size_t dcidlen)
 {
     if (dcidlen != TR_SERVER_SCIDLEN) {
         return NULL;
     }
     if (w->worker_count > 1u && w->worker_count <= 256u &&
-        ((uint32_t)dcid[0] % w->worker_count) != w->worker_id) {
+        fastmod_u8(dcid[0], w->worker_count, w->worker_fastmod_c) != w->worker_id) {
         return NULL;
     }
     uint32_t obf = (uint32_t)dcid[1] | ((uint32_t)dcid[2] << 8);
@@ -1314,23 +1327,42 @@ static nghttp3_nv make_nv(const char *name, size_t namelen,
 
 static size_t format_size_dec(char *dst, size_t v)
 {
-    if (v < 10u) {
-        dst[0] = (char)('0' + (int)v);
-        dst[1] = '\0';
-        return 1u;
-    }
+    static const char k_dec2[200] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+
     if (v < 100u) {
-        dst[0] = (char)('0' + (int)(v / 10u));
-        dst[1] = (char)('0' + (int)(v % 10u));
+        if (v < 10u) {
+            dst[0] = (char)('0' + (int)v);
+            dst[1] = '\0';
+            return 1u;
+        }
+        size_t o = v * 2u;
+        dst[0] = k_dec2[o];
+        dst[1] = k_dec2[o + 1u];
         dst[2] = '\0';
         return 2u;
     }
-    if (v < 1000u) {
-        dst[0] = (char)('0' + (int)(v / 100u));
-        dst[1] = (char)('0' + (int)((v / 10u) % 10u));
-        dst[2] = (char)('0' + (int)(v % 10u));
-        dst[3] = '\0';
-        return 3u;
+    if (v < 10000u) {
+        size_t hi = v / 100u;
+        size_t lo = (v - hi * 100u) * 2u;
+        if (hi < 10u) {
+            dst[0] = (char)('0' + (int)hi);
+            dst[1] = k_dec2[lo];
+            dst[2] = k_dec2[lo + 1u];
+            dst[3] = '\0';
+            return 3u;
+        }
+        size_t ho = hi * 2u;
+        dst[0] = k_dec2[ho];
+        dst[1] = k_dec2[ho + 1u];
+        dst[2] = k_dec2[lo];
+        dst[3] = k_dec2[lo + 1u];
+        dst[4] = '\0';
+        return 4u;
     }
     char tmp[24];
     size_t n = 0u;
@@ -1609,12 +1641,19 @@ static int handle_infer_request_phase2(tr_worker_t *w, tr_conn_slot_t *slot, tr_
                     return submit_stream_response(slot, st);
                 }
                 size_t rcap = (st->resp_large_slab_idx >= 0) ? TR_LARGE_SLAB_CAP : sizeof(st->small_resp_buf);
-                st->resp_len = gbdt_format_response_json(
-                    (char *)st->resp_buf, rcap,
-                    p2.request_id_raw.data, p2.request_id_raw.len,
-                    p2.model_family_raw.data, p2.model_family_raw.len,
-                    p2.model_version_raw.data, p2.model_version_raw.len,
-                    gm, preds);
+                if (__builtin_expect(p2.ok_prefix_len > 0u && p2.body_base != NULL, 1)) {
+                    st->resp_len = gbdt_format_response_json_prefix(
+                        (char *)st->resp_buf, rcap,
+                        p2.body_base, (size_t)p2.ok_prefix_len,
+                        gm, preds);
+                } else {
+                    st->resp_len = gbdt_format_response_json(
+                        (char *)st->resp_buf, rcap,
+                        p2.request_id_raw.data, p2.request_id_raw.len,
+                        p2.model_family_raw.data, p2.model_family_raw.len,
+                        p2.model_version_raw.data, p2.model_version_raw.len,
+                        gm, preds);
+                }
                 st->resp_status = 200u;
                 release_req_large_slab(w, st);
                 return submit_stream_response(slot, st);
@@ -1758,7 +1797,13 @@ static int h3_recv_data_cb(nghttp3_conn *conn, int64_t stream_id,
     }
 
     size_t needed = st->req_len + datalen;
-    if (needed > st->req_cap) {
+    size_t reserve = needed;
+    if (st->req_len == 0u && st->has_cl &&
+        st->content_length > (uint64_t)TR_SMALL_REQ_CAP &&
+        st->content_length <= (uint64_t)INFER_BODY_MAX_BYTES) {
+        reserve = (size_t)st->content_length;
+    }
+    if (reserve > st->req_cap) {
         int32_t slab_idx = acquire_large_slab(w);
         if (slab_idx < 0) {
             static const char msg_503[] = "{\"request_id\":null,\"error\":\"server busy\"}";
@@ -1858,18 +1903,18 @@ static int h3_recv_header_cb(nghttp3_conn *conn, int64_t stream_id,
 
     nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
     if (token == (int32_t)NGHTTP3_QPACK_TOKEN__METHOD) {
-        if (v.len == 3u && memcmp(v.base, "GET", 3u) == 0) {
-            st->method = TR_METHOD_GET;
-        } else if (v.len == 4u && memcmp(v.base, "POST", 4u) == 0) {
+        if (__builtin_expect(v.len == 4u && memcmp(v.base, "POST", 4u) == 0, 1)) {
             st->method = TR_METHOD_POST;
+        } else if (v.len == 3u && memcmp(v.base, "GET", 3u) == 0) {
+            st->method = TR_METHOD_GET;
         } else {
             st->method = TR_METHOD_OTHER;
         }
     } else if (token == (int32_t)NGHTTP3_QPACK_TOKEN__PATH) {
-        if (v.len == 8u && memcmp(v.base, "/healthz", 8u) == 0) {
-            st->path_kind = TR_PATH_HEALTHZ;
-        } else if (v.len == 9u && memcmp(v.base, "/v1/infer", 9u) == 0) {
+        if (__builtin_expect(v.len == 9u && memcmp(v.base, "/v1/infer", 9u) == 0, 1)) {
             st->path_kind = TR_PATH_INFER;
+        } else if (v.len == 8u && memcmp(v.base, "/healthz", 8u) == 0) {
+            st->path_kind = TR_PATH_HEALTHZ;
         } else {
             st->path_kind = TR_PATH_OTHER;
         }
@@ -2467,10 +2512,11 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
     settings.initial_ts = now;
-    settings.initial_rtt = 15u * NGTCP2_MILLISECONDS;
+    settings.initial_rtt = 1u * NGTCP2_MILLISECONDS;
     settings.cc_algo = NGTCP2_CC_ALGO_CUBIC;
     settings.no_pmtud = 1u;
-    settings.max_tx_udp_payload_size = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
+    settings.max_tx_udp_payload_size = NGTCP2_MAX_TX_UDP_PAYLOAD_SIZE;
+    settings.no_tx_udp_payload_size_shaping = 1u;
     settings.handshake_timeout = 15u * NGTCP2_SECONDS;
     settings.initial_pkt_num = (uint32_t)(worker_rand64(w) & 0x7fffffffu);
 
@@ -2483,7 +2529,7 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
     params.initial_max_streams_bidi = 256u;
     params.initial_max_streams_uni = 16u;
     params.max_idle_timeout = 60u * NGTCP2_SECONDS;
-    params.max_ack_delay = 5u * NGTCP2_MILLISECONDS;
+    params.max_ack_delay = 1u * NGTCP2_MILLISECONDS;
     params.active_connection_id_limit = 2u;
     params.grease_quic_bit = 0u;
     params.original_dcid = hd->dcid;
@@ -2793,20 +2839,38 @@ static void process_expired_timers(tr_worker_t *w, uint64_t now)
     }
 }
 
-static int compute_epoll_timeout_ms(const tr_worker_t *w, uint64_t now)
+static uint64_t compute_epoll_timeout_ns(const tr_worker_t *w, uint64_t now)
 {
+    static const uint64_t k_max_ns = 25000000ULL;
     if (w->timer_heap_len == 0u) {
-        return 25;
+        return k_max_ns;
     }
     uint64_t target = w->timer_heap[0].expiry_ns;
     if (target <= now) {
-        return 0;
+        return 0u;
     }
-    uint64_t ms = (target - now + 999999ULL) / 1000000ULL;
-    if (ms > 25ULL) {
-        ms = 25ULL;
+    uint64_t diff = target - now;
+    return (diff > k_max_ns) ? k_max_ns : diff;
+}
+
+static int worker_epoll_wait(tr_worker_t *w, struct epoll_event *events,
+                             int maxevents, uint64_t timeout_ns)
+{
+#if defined(__linux__) && defined(SYS_epoll_pwait2)
+    if (!w->epoll_pwait2_unsupported) {
+        struct timespec ts;
+        ts.tv_sec = (time_t)(timeout_ns / 1000000000ULL);
+        ts.tv_nsec = (long)(timeout_ns % 1000000000ULL);
+        long rc = syscall((long)SYS_epoll_pwait2, w->epoll_fd, events, maxevents,
+                          &ts, NULL, (size_t)0u);
+        if (rc >= 0L || errno != ENOSYS) {
+            return (int)rc;
+        }
+        w->epoll_pwait2_unsupported = true;
     }
-    return (int)ms;
+#endif
+    int timeout_ms = (timeout_ns == 0u) ? 0 : (int)((timeout_ns + 999999ULL) / 1000000ULL);
+    return epoll_wait(w->epoll_fd, events, maxevents, timeout_ms);
 }
 
 static inline void refresh_worker_manifest(tr_worker_t *w)
@@ -3192,8 +3256,8 @@ static void *worker_thread_main(void *arg)
             flush_all_dirty(w, now);
         }
 
-        int timeout_ms = compute_epoll_timeout_ms(w, now);
-        int nfds = epoll_wait(w->epoll_fd, events, 4, timeout_ms);
+        uint64_t timeout_ns = compute_epoll_timeout_ns(w, now);
+        int nfds = worker_epoll_wait(w, events, 4, timeout_ns);
         if (nfds < 0) {
             if (errno == EINTR) {
                 continue;
@@ -3415,6 +3479,9 @@ int transport_run(const transport_deps_t *deps)
         tr_worker_t *w = &workers[i];
         w->worker_id = i;
         w->worker_count = worker_count;
+        w->worker_fastmod_c = (worker_count > 1u)
+                                  ? (uint32_t)((UINT64_C(0x100000000) / (uint64_t)worker_count) + 1u)
+                                  : 0u;
         w->cpu_id = cpu_ids[i % cpu_count];
         w->cfg = cfg;
         w->manifest = deps->manifest;

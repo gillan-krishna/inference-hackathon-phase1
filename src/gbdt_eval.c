@@ -24,12 +24,11 @@ static inline uint64_t gbdt_fnv1a(const char *data, size_t len)
     return gbdt_hash_str(data, len);
 }
 
-uint32_t gbdt_lookup_feature(const gbdt_model_t *m, const char *name, size_t len)
+uint32_t gbdt_lookup_feature_hashed(const gbdt_model_t *m, const char *name, size_t len, uint64_t h)
 {
     if (m == NULL || m->feat_ht == NULL || name == NULL) {
         return UINT32_MAX;
     }
-    uint64_t h = gbdt_fnv1a(name, len);
     uint32_t mask = m->feat_ht_mask;
     uint32_t idx = (uint32_t)h & mask;
     for (uint32_t step = 0u; step <= mask; step++) {
@@ -44,6 +43,14 @@ uint32_t gbdt_lookup_feature(const gbdt_model_t *m, const char *name, size_t len
         idx = (idx + 1u) & mask;
     }
     return UINT32_MAX;
+}
+
+uint32_t gbdt_lookup_feature(const gbdt_model_t *m, const char *name, size_t len)
+{
+    if (m == NULL || m->feat_ht == NULL || name == NULL) {
+        return UINT32_MAX;
+    }
+    return gbdt_lookup_feature_hashed(m, name, len, gbdt_fnv1a(name, len));
 }
 
 int32_t gbdt_lookup_category(const gbdt_model_t *m, uint32_t feat_idx,
@@ -76,13 +83,12 @@ int32_t gbdt_lookup_category(const gbdt_model_t *m, uint32_t feat_idx,
 static void eval_qs_block(const gbdt_qs_block_t *blk,
                           const double *features,
                           bool use_f32_cmp,
+                          bool single_class,
                           double *margins)
 {
     uint32_t bv[GBDT_QS_BLOCK_TREES];
     uint32_t ntrees = blk->num_trees;
-    for (uint32_t t = 0u; t < ntrees; t++) {
-        bv[t] = UINT32_MAX;
-    }
+    (void)memset(bv, 0xFF, sizeof(bv));
 
     const gbdt_qs_feat_slice_t *slices = blk->feat_slices;
     const uint32_t *masks = blk->masks;
@@ -205,10 +211,19 @@ static void eval_qs_block(const gbdt_qs_block_t *blk,
     }
 
     const double *leaves = blk->leaf_values;
-    const uint32_t *classes = blk->tree_classes;
-    for (uint32_t t = 0u; t < ntrees; t++) {
-        unsigned int leaf_idx = (unsigned int)__builtin_ctz(bv[t]);
-        margins[classes[t]] += leaves[((size_t)t * (size_t)GBDT_QS_MAX_LEAVES) + (size_t)leaf_idx];
+    if (single_class) {
+        double sum0 = 0.0;
+        for (uint32_t t = 0u; t < ntrees; t++) {
+            unsigned int leaf_idx = (unsigned int)__builtin_ctz(bv[t]);
+            sum0 += leaves[((size_t)t * (size_t)GBDT_QS_MAX_LEAVES) + (size_t)leaf_idx];
+        }
+        margins[0] += sum0;
+    } else {
+        const uint32_t *classes = blk->tree_classes;
+        for (uint32_t t = 0u; t < ntrees; t++) {
+            unsigned int leaf_idx = (unsigned int)__builtin_ctz(bv[t]);
+            margins[classes[t]] += leaves[((size_t)t * (size_t)GBDT_QS_MAX_LEAVES) + (size_t)leaf_idx];
+        }
     }
 }
 
@@ -276,13 +291,16 @@ static inline uint32_t step_fallback_node(const gbdt_node_t *nd,
     return go_left ? nd->left_child : nd->right_child;
 }
 
-static void eval_fallback_trees_8way(const gbdt_tree_t *trees,
-                                     uint32_t count,
-                                     const uint32_t *cat_bitsets,
-                                     const double *features,
-                                     bool use_f32_cmp,
-                                     double *margins)
+static inline __attribute__((always_inline)) void eval_fallback_trees_impl(
+    const gbdt_tree_t *trees,
+    uint32_t count,
+    const uint32_t *cat_bitsets,
+    const double *features,
+    const bool use_f32_cmp,
+    bool single_class,
+    double *margins)
 {
+    double sum0 = 0.0;
     uint32_t t = 0u;
     for (; t + 8u <= count; t += 8u) {
         const gbdt_node_t *n0 = trees[t + 0u].nodes;
@@ -331,14 +349,19 @@ static void eval_fallback_trees_8way(const gbdt_tree_t *trees,
                 i7 = step_fallback_node(&n7[i7], i7, cat_bitsets, features, use_f32_cmp);
             }
         }
-        margins[trees[t + 0u].class_idx] += n0[i0].threshold;
-        margins[trees[t + 1u].class_idx] += n1[i1].threshold;
-        margins[trees[t + 2u].class_idx] += n2[i2].threshold;
-        margins[trees[t + 3u].class_idx] += n3[i3].threshold;
-        margins[trees[t + 4u].class_idx] += n4[i4].threshold;
-        margins[trees[t + 5u].class_idx] += n5[i5].threshold;
-        margins[trees[t + 6u].class_idx] += n6[i6].threshold;
-        margins[trees[t + 7u].class_idx] += n7[i7].threshold;
+        if (single_class) {
+            sum0 += ((n0[i0].threshold + n1[i1].threshold) + (n2[i2].threshold + n3[i3].threshold)) +
+                    ((n4[i4].threshold + n5[i5].threshold) + (n6[i6].threshold + n7[i7].threshold));
+        } else {
+            margins[trees[t + 0u].class_idx] += n0[i0].threshold;
+            margins[trees[t + 1u].class_idx] += n1[i1].threshold;
+            margins[trees[t + 2u].class_idx] += n2[i2].threshold;
+            margins[trees[t + 3u].class_idx] += n3[i3].threshold;
+            margins[trees[t + 4u].class_idx] += n4[i4].threshold;
+            margins[trees[t + 5u].class_idx] += n5[i5].threshold;
+            margins[trees[t + 6u].class_idx] += n6[i6].threshold;
+            margins[trees[t + 7u].class_idx] += n7[i7].threshold;
+        }
     }
     for (; t < count; t++) {
         const gbdt_node_t *n0 = trees[t].nodes;
@@ -346,8 +369,38 @@ static void eval_fallback_trees_8way(const gbdt_tree_t *trees,
         while ((n0[i0].flags & GBDT_NODE_LEAF) == 0u) {
             i0 = step_fallback_node(&n0[i0], i0, cat_bitsets, features, use_f32_cmp);
         }
-        margins[trees[t].class_idx] += n0[i0].threshold;
+        if (single_class) {
+            sum0 += n0[i0].threshold;
+        } else {
+            margins[trees[t].class_idx] += n0[i0].threshold;
+        }
     }
+    if (single_class) {
+        margins[0] += sum0;
+    }
+}
+
+static void eval_fallback_trees_8way(const gbdt_tree_t *trees,
+                                     uint32_t count,
+                                     const uint32_t *cat_bitsets,
+                                     const double *features,
+                                     bool use_f32_cmp,
+                                     bool single_class,
+                                     double *margins)
+{
+    if (use_f32_cmp) {
+        eval_fallback_trees_impl(trees, count, cat_bitsets, features, true, single_class, margins);
+    } else {
+        eval_fallback_trees_impl(trees, count, cat_bitsets, features, false, single_class, margins);
+    }
+}
+
+static inline uint16_t step_xgb_8b_nonan(const gbdt_xgb_node_t *nd, const float *f32)
+{
+    uint16_t ff = nd->feat_flags;
+    uint32_t ge = (uint32_t)(f32[ff & 0x3FFFu] >= nd->threshold);
+    uint32_t is_int = (uint32_t)(ff >> 15u);
+    return (uint16_t)(nd->left_child + (ge & is_int));
 }
 
 static inline uint16_t step_xgb_8b(const gbdt_xgb_node_t *nd, const float *f32)
@@ -364,11 +417,15 @@ static inline uint16_t step_xgb_8b(const gbdt_xgb_node_t *nd, const float *f32)
     return (uint16_t)(nd->left_child + go_right);
 }
 
-static void eval_xgb_trees_8b(const gbdt_xgb_tree_t *trees,
-                              uint32_t count,
-                              const float *f32,
-                              double *margins)
+static inline __attribute__((always_inline)) void eval_xgb_trees_8b_impl(
+    const gbdt_xgb_tree_t *trees,
+    uint32_t count,
+    const float *f32,
+    const bool has_nan,
+    const bool single_class,
+    double *margins)
 {
+    double sum0 = 0.0;
     uint32_t t = 0u;
     for (; t + 8u <= count; t += 8u) {
         const gbdt_xgb_node_t *n0 = trees[t + 0u].nodes;
@@ -394,46 +451,82 @@ static void eval_xgb_trees_8b(const gbdt_xgb_tree_t *trees,
         uint32_t max_d = (uint32_t)trees[t + 7u].max_depth;
         if (max_d <= 10u) {
             for (uint32_t d = 0u; d < max_d; d++) {
-                i0 = step_xgb_8b(&n0[i0], f32);
-                i1 = step_xgb_8b(&n1[i1], f32);
-                i2 = step_xgb_8b(&n2[i2], f32);
-                i3 = step_xgb_8b(&n3[i3], f32);
-                i4 = step_xgb_8b(&n4[i4], f32);
-                i5 = step_xgb_8b(&n5[i5], f32);
-                i6 = step_xgb_8b(&n6[i6], f32);
-                i7 = step_xgb_8b(&n7[i7], f32);
+                i0 = has_nan ? step_xgb_8b(&n0[i0], f32) : step_xgb_8b_nonan(&n0[i0], f32);
+                i1 = has_nan ? step_xgb_8b(&n1[i1], f32) : step_xgb_8b_nonan(&n1[i1], f32);
+                i2 = has_nan ? step_xgb_8b(&n2[i2], f32) : step_xgb_8b_nonan(&n2[i2], f32);
+                i3 = has_nan ? step_xgb_8b(&n3[i3], f32) : step_xgb_8b_nonan(&n3[i3], f32);
+                i4 = has_nan ? step_xgb_8b(&n4[i4], f32) : step_xgb_8b_nonan(&n4[i4], f32);
+                i5 = has_nan ? step_xgb_8b(&n5[i5], f32) : step_xgb_8b_nonan(&n5[i5], f32);
+                i6 = has_nan ? step_xgb_8b(&n6[i6], f32) : step_xgb_8b_nonan(&n6[i6], f32);
+                i7 = has_nan ? step_xgb_8b(&n7[i7], f32) : step_xgb_8b_nonan(&n7[i7], f32);
             }
         } else {
             while (((n0[i0].feat_flags | n1[i1].feat_flags |
                      n2[i2].feat_flags | n3[i3].feat_flags |
                      n4[i4].feat_flags | n5[i5].feat_flags |
                      n6[i6].feat_flags | n7[i7].feat_flags) & 0x8000u) != 0u) {
-                i0 = step_xgb_8b(&n0[i0], f32);
-                i1 = step_xgb_8b(&n1[i1], f32);
-                i2 = step_xgb_8b(&n2[i2], f32);
-                i3 = step_xgb_8b(&n3[i3], f32);
-                i4 = step_xgb_8b(&n4[i4], f32);
-                i5 = step_xgb_8b(&n5[i5], f32);
-                i6 = step_xgb_8b(&n6[i6], f32);
-                i7 = step_xgb_8b(&n7[i7], f32);
+                i0 = has_nan ? step_xgb_8b(&n0[i0], f32) : step_xgb_8b_nonan(&n0[i0], f32);
+                i1 = has_nan ? step_xgb_8b(&n1[i1], f32) : step_xgb_8b_nonan(&n1[i1], f32);
+                i2 = has_nan ? step_xgb_8b(&n2[i2], f32) : step_xgb_8b_nonan(&n2[i2], f32);
+                i3 = has_nan ? step_xgb_8b(&n3[i3], f32) : step_xgb_8b_nonan(&n3[i3], f32);
+                i4 = has_nan ? step_xgb_8b(&n4[i4], f32) : step_xgb_8b_nonan(&n4[i4], f32);
+                i5 = has_nan ? step_xgb_8b(&n5[i5], f32) : step_xgb_8b_nonan(&n5[i5], f32);
+                i6 = has_nan ? step_xgb_8b(&n6[i6], f32) : step_xgb_8b_nonan(&n6[i6], f32);
+                i7 = has_nan ? step_xgb_8b(&n7[i7], f32) : step_xgb_8b_nonan(&n7[i7], f32);
             }
         }
-        margins[trees[t + 0u].class_idx] += (double)n0[i0].threshold;
-        margins[trees[t + 1u].class_idx] += (double)n1[i1].threshold;
-        margins[trees[t + 2u].class_idx] += (double)n2[i2].threshold;
-        margins[trees[t + 3u].class_idx] += (double)n3[i3].threshold;
-        margins[trees[t + 4u].class_idx] += (double)n4[i4].threshold;
-        margins[trees[t + 5u].class_idx] += (double)n5[i5].threshold;
-        margins[trees[t + 6u].class_idx] += (double)n6[i6].threshold;
-        margins[trees[t + 7u].class_idx] += (double)n7[i7].threshold;
+        if (single_class) {
+            sum0 += (((double)n0[i0].threshold + (double)n1[i1].threshold) +
+                     ((double)n2[i2].threshold + (double)n3[i3].threshold)) +
+                    (((double)n4[i4].threshold + (double)n5[i5].threshold) +
+                     ((double)n6[i6].threshold + (double)n7[i7].threshold));
+        } else {
+            margins[trees[t + 0u].class_idx] += (double)n0[i0].threshold;
+            margins[trees[t + 1u].class_idx] += (double)n1[i1].threshold;
+            margins[trees[t + 2u].class_idx] += (double)n2[i2].threshold;
+            margins[trees[t + 3u].class_idx] += (double)n3[i3].threshold;
+            margins[trees[t + 4u].class_idx] += (double)n4[i4].threshold;
+            margins[trees[t + 5u].class_idx] += (double)n5[i5].threshold;
+            margins[trees[t + 6u].class_idx] += (double)n6[i6].threshold;
+            margins[trees[t + 7u].class_idx] += (double)n7[i7].threshold;
+        }
     }
     for (; t < count; t++) {
         const gbdt_xgb_node_t *n0 = trees[t].nodes;
         uint16_t i0 = 0u;
         while ((n0[i0].feat_flags & 0x8000u) != 0u) {
-            i0 = step_xgb_8b(&n0[i0], f32);
+            i0 = has_nan ? step_xgb_8b(&n0[i0], f32) : step_xgb_8b_nonan(&n0[i0], f32);
         }
-        margins[trees[t].class_idx] += (double)n0[i0].threshold;
+        if (single_class) {
+            sum0 += (double)n0[i0].threshold;
+        } else {
+            margins[trees[t].class_idx] += (double)n0[i0].threshold;
+        }
+    }
+    if (single_class) {
+        margins[0] += sum0;
+    }
+}
+
+static void eval_xgb_trees_8b(const gbdt_xgb_tree_t *trees,
+                              uint32_t count,
+                              const float *f32,
+                              bool has_nan,
+                              bool single_class,
+                              double *margins)
+{
+    if (!has_nan) {
+        if (single_class) {
+            eval_xgb_trees_8b_impl(trees, count, f32, false, true, margins);
+        } else {
+            eval_xgb_trees_8b_impl(trees, count, f32, false, false, margins);
+        }
+    } else {
+        if (single_class) {
+            eval_xgb_trees_8b_impl(trees, count, f32, true, true, margins);
+        } else {
+            eval_xgb_trees_8b_impl(trees, count, f32, true, false, margins);
+        }
     }
 }
 
@@ -480,13 +573,54 @@ static inline uint16_t step_num_node_lgb(const gbdt_num_node_t *nd, const double
     return go_left ? nd->left_child : nd->right_child;
 }
 
+static inline bool f32_array_has_nan(const float *f32, uint32_t n)
+{
+    uint32_t i = 0u;
+#if defined(__AVX2__)
+    for (; i + 8u <= n; i += 8u) {
+        __m256 v = _mm256_loadu_ps(f32 + i);
+        if (_mm256_movemask_ps(_mm256_cmp_ps(v, v, _CMP_UNORD_Q)) != 0) {
+            return true;
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        if (f32[i] != f32[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline bool f64_array_has_nan(const double *f64, uint32_t n)
+{
+    uint32_t i = 0u;
+#if defined(__AVX2__)
+    for (; i + 4u <= n; i += 4u) {
+        __m256d v = _mm256_loadu_pd(f64 + i);
+        if (_mm256_movemask_pd(_mm256_cmp_pd(v, v, _CMP_UNORD_Q)) != 0) {
+            return true;
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        if (f64[i] != f64[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void eval_num_trees(const gbdt_num_tree_t *trees,
                            uint32_t count,
                            const double *features,
                            bool use_f32_cmp,
                            uint8_t uniform_miss,
+                           bool has_nan,
+                           bool single_class,
                            double *margins)
 {
+    double sum0 = 0.0;
     uint32_t t = 0u;
     if (use_f32_cmp) {
         for (; t + 8u <= count; t += 8u) {
@@ -536,14 +670,19 @@ static void eval_num_trees(const gbdt_num_tree_t *trees,
                     i7 = step_num_node_xgb(&n7[i7], features);
                 }
             }
-            margins[trees[t + 0u].class_idx] += n0[i0].threshold;
-            margins[trees[t + 1u].class_idx] += n1[i1].threshold;
-            margins[trees[t + 2u].class_idx] += n2[i2].threshold;
-            margins[trees[t + 3u].class_idx] += n3[i3].threshold;
-            margins[trees[t + 4u].class_idx] += n4[i4].threshold;
-            margins[trees[t + 5u].class_idx] += n5[i5].threshold;
-            margins[trees[t + 6u].class_idx] += n6[i6].threshold;
-            margins[trees[t + 7u].class_idx] += n7[i7].threshold;
+            if (single_class) {
+                sum0 += ((n0[i0].threshold + n1[i1].threshold) + (n2[i2].threshold + n3[i3].threshold)) +
+                        ((n4[i4].threshold + n5[i5].threshold) + (n6[i6].threshold + n7[i7].threshold));
+            } else {
+                margins[trees[t + 0u].class_idx] += n0[i0].threshold;
+                margins[trees[t + 1u].class_idx] += n1[i1].threshold;
+                margins[trees[t + 2u].class_idx] += n2[i2].threshold;
+                margins[trees[t + 3u].class_idx] += n3[i3].threshold;
+                margins[trees[t + 4u].class_idx] += n4[i4].threshold;
+                margins[trees[t + 5u].class_idx] += n5[i5].threshold;
+                margins[trees[t + 6u].class_idx] += n6[i6].threshold;
+                margins[trees[t + 7u].class_idx] += n7[i7].threshold;
+            }
         }
         for (; t < count; t++) {
             const gbdt_num_node_t *n0 = trees[t].nodes;
@@ -551,10 +690,16 @@ static void eval_num_trees(const gbdt_num_tree_t *trees,
             while ((n0[i0].flags & GBDT_NUM_INTERNAL) != 0u) {
                 i0 = step_num_node_xgb(&n0[i0], features);
             }
-            margins[trees[t].class_idx] += n0[i0].threshold;
+            if (single_class) {
+                sum0 += n0[i0].threshold;
+            } else {
+                margins[trees[t].class_idx] += n0[i0].threshold;
+            }
         }
-    } else if (uniform_miss == (uint8_t)GBDT_MISS_NONE) {
-        /* Hoisted LightGBM missing_type=NONE: NaNs pre-replaced by 0.0 -> pure f64 <=. */
+    } else if (uniform_miss == (uint8_t)GBDT_MISS_NONE ||
+               (!has_nan && (uniform_miss == (uint8_t)GBDT_MISS_ZERO ||
+                             uniform_miss == (uint8_t)GBDT_MISS_NAN))) {
+        /* Hoisted LightGBM pure f64 <= (missing_type=NONE, or ZERO/NAN with no NaNs present). */
         for (; t + 8u <= count; t += 8u) {
             const gbdt_num_node_t *n0 = trees[t + 0u].nodes;
             const gbdt_num_node_t *n1 = trees[t + 1u].nodes;
@@ -602,14 +747,19 @@ static void eval_num_trees(const gbdt_num_tree_t *trees,
                     i7 = step_num_node_lgb_fast_none(&n7[i7], features);
                 }
             }
-            margins[trees[t + 0u].class_idx] += n0[i0].threshold;
-            margins[trees[t + 1u].class_idx] += n1[i1].threshold;
-            margins[trees[t + 2u].class_idx] += n2[i2].threshold;
-            margins[trees[t + 3u].class_idx] += n3[i3].threshold;
-            margins[trees[t + 4u].class_idx] += n4[i4].threshold;
-            margins[trees[t + 5u].class_idx] += n5[i5].threshold;
-            margins[trees[t + 6u].class_idx] += n6[i6].threshold;
-            margins[trees[t + 7u].class_idx] += n7[i7].threshold;
+            if (single_class) {
+                sum0 += ((n0[i0].threshold + n1[i1].threshold) + (n2[i2].threshold + n3[i3].threshold)) +
+                        ((n4[i4].threshold + n5[i5].threshold) + (n6[i6].threshold + n7[i7].threshold));
+            } else {
+                margins[trees[t + 0u].class_idx] += n0[i0].threshold;
+                margins[trees[t + 1u].class_idx] += n1[i1].threshold;
+                margins[trees[t + 2u].class_idx] += n2[i2].threshold;
+                margins[trees[t + 3u].class_idx] += n3[i3].threshold;
+                margins[trees[t + 4u].class_idx] += n4[i4].threshold;
+                margins[trees[t + 5u].class_idx] += n5[i5].threshold;
+                margins[trees[t + 6u].class_idx] += n6[i6].threshold;
+                margins[trees[t + 7u].class_idx] += n7[i7].threshold;
+            }
         }
         for (; t < count; t++) {
             const gbdt_num_node_t *n0 = trees[t].nodes;
@@ -617,10 +767,14 @@ static void eval_num_trees(const gbdt_num_tree_t *trees,
             while ((n0[i0].flags & GBDT_NUM_INTERNAL) != 0u) {
                 i0 = step_num_node_lgb_fast_none(&n0[i0], features);
             }
-            margins[trees[t].class_idx] += n0[i0].threshold;
+            if (single_class) {
+                sum0 += n0[i0].threshold;
+            } else {
+                margins[trees[t].class_idx] += n0[i0].threshold;
+            }
         }
     } else if (uniform_miss == (uint8_t)GBDT_MISS_ZERO || uniform_miss == (uint8_t)GBDT_MISS_NAN) {
-        /* Hoisted LightGBM missing_type=ZERO (0.0 pre-mapped to NAN) or NAN. */
+        /* Hoisted LightGBM missing_type=ZERO (0.0 pre-mapped to NAN) or NAN with NaNs present. */
         for (; t + 8u <= count; t += 8u) {
             const gbdt_num_node_t *n0 = trees[t + 0u].nodes;
             const gbdt_num_node_t *n1 = trees[t + 1u].nodes;
@@ -668,14 +822,19 @@ static void eval_num_trees(const gbdt_num_tree_t *trees,
                     i7 = step_num_node_lgb_fast_nan(&n7[i7], features);
                 }
             }
-            margins[trees[t + 0u].class_idx] += n0[i0].threshold;
-            margins[trees[t + 1u].class_idx] += n1[i1].threshold;
-            margins[trees[t + 2u].class_idx] += n2[i2].threshold;
-            margins[trees[t + 3u].class_idx] += n3[i3].threshold;
-            margins[trees[t + 4u].class_idx] += n4[i4].threshold;
-            margins[trees[t + 5u].class_idx] += n5[i5].threshold;
-            margins[trees[t + 6u].class_idx] += n6[i6].threshold;
-            margins[trees[t + 7u].class_idx] += n7[i7].threshold;
+            if (single_class) {
+                sum0 += ((n0[i0].threshold + n1[i1].threshold) + (n2[i2].threshold + n3[i3].threshold)) +
+                        ((n4[i4].threshold + n5[i5].threshold) + (n6[i6].threshold + n7[i7].threshold));
+            } else {
+                margins[trees[t + 0u].class_idx] += n0[i0].threshold;
+                margins[trees[t + 1u].class_idx] += n1[i1].threshold;
+                margins[trees[t + 2u].class_idx] += n2[i2].threshold;
+                margins[trees[t + 3u].class_idx] += n3[i3].threshold;
+                margins[trees[t + 4u].class_idx] += n4[i4].threshold;
+                margins[trees[t + 5u].class_idx] += n5[i5].threshold;
+                margins[trees[t + 6u].class_idx] += n6[i6].threshold;
+                margins[trees[t + 7u].class_idx] += n7[i7].threshold;
+            }
         }
         for (; t < count; t++) {
             const gbdt_num_node_t *n0 = trees[t].nodes;
@@ -683,7 +842,11 @@ static void eval_num_trees(const gbdt_num_tree_t *trees,
             while ((n0[i0].flags & GBDT_NUM_INTERNAL) != 0u) {
                 i0 = step_num_node_lgb_fast_nan(&n0[i0], features);
             }
-            margins[trees[t].class_idx] += n0[i0].threshold;
+            if (single_class) {
+                sum0 += n0[i0].threshold;
+            } else {
+                margins[trees[t].class_idx] += n0[i0].threshold;
+            }
         }
     } else {
         for (; t + 8u <= count; t += 8u) {
@@ -709,14 +872,19 @@ static void eval_num_trees(const gbdt_num_tree_t *trees,
                 i6 = step_num_node_lgb(&n6[i6], features);
                 i7 = step_num_node_lgb(&n7[i7], features);
             }
-            margins[trees[t + 0u].class_idx] += n0[i0].threshold;
-            margins[trees[t + 1u].class_idx] += n1[i1].threshold;
-            margins[trees[t + 2u].class_idx] += n2[i2].threshold;
-            margins[trees[t + 3u].class_idx] += n3[i3].threshold;
-            margins[trees[t + 4u].class_idx] += n4[i4].threshold;
-            margins[trees[t + 5u].class_idx] += n5[i5].threshold;
-            margins[trees[t + 6u].class_idx] += n6[i6].threshold;
-            margins[trees[t + 7u].class_idx] += n7[i7].threshold;
+            if (single_class) {
+                sum0 += ((n0[i0].threshold + n1[i1].threshold) + (n2[i2].threshold + n3[i3].threshold)) +
+                        ((n4[i4].threshold + n5[i5].threshold) + (n6[i6].threshold + n7[i7].threshold));
+            } else {
+                margins[trees[t + 0u].class_idx] += n0[i0].threshold;
+                margins[trees[t + 1u].class_idx] += n1[i1].threshold;
+                margins[trees[t + 2u].class_idx] += n2[i2].threshold;
+                margins[trees[t + 3u].class_idx] += n3[i3].threshold;
+                margins[trees[t + 4u].class_idx] += n4[i4].threshold;
+                margins[trees[t + 5u].class_idx] += n5[i5].threshold;
+                margins[trees[t + 6u].class_idx] += n6[i6].threshold;
+                margins[trees[t + 7u].class_idx] += n7[i7].threshold;
+            }
         }
         for (; t < count; t++) {
             const gbdt_num_node_t *n0 = trees[t].nodes;
@@ -724,8 +892,15 @@ static void eval_num_trees(const gbdt_num_tree_t *trees,
             while ((n0[i0].flags & GBDT_NUM_INTERNAL) != 0u) {
                 i0 = step_num_node_lgb(&n0[i0], features);
             }
-            margins[trees[t].class_idx] += n0[i0].threshold;
+            if (single_class) {
+                sum0 += n0[i0].threshold;
+            } else {
+                margins[trees[t].class_idx] += n0[i0].threshold;
+            }
         }
+    }
+    if (single_class) {
+        margins[0] += sum0;
     }
 }
 
@@ -793,17 +968,21 @@ void gbdt_predict(const gbdt_model_t *m, const double *features, double *out_pre
         margins[c] = (m->base_margins != NULL) ? m->base_margins[c] : 0.0;
     }
 
+    bool single_class = (k == 1u);
     for (uint32_t b = 0u; b < m->num_qs_blocks; b++) {
-        eval_qs_block(&m->qs_blocks[b], features, m->use_f32_cmp, margins);
+        eval_qs_block(&m->qs_blocks[b], features, m->use_f32_cmp, single_class, margins);
     }
 
     if (m->num_xgb_trees > 0u) {
         if (m->num_features <= 4096u) {
             float f32[4096];
+            uint32_t nan_seen = 0u;
             for (uint32_t f = 0u; f < m->num_features; f++) {
-                f32[f] = (float)features[f];
+                float v = (float)features[f];
+                nan_seen |= (uint32_t)(v != v);
+                f32[f] = v;
             }
-            eval_xgb_trees_8b(m->xgb_trees, m->num_xgb_trees, f32, margins);
+            eval_xgb_trees_8b(m->xgb_trees, m->num_xgb_trees, f32, nan_seen != 0u, single_class, margins);
         } else {
             /* Rare >4096-feature XGBoost model: evaluate directly with f32 cast. */
             for (uint32_t t = 0u; t < m->num_xgb_trees; t++) {
@@ -826,27 +1005,35 @@ void gbdt_predict(const gbdt_model_t *m, const double *features, double *out_pre
         if (!m->use_f32_cmp && m->num_features <= 4096u &&
             (um == (uint8_t)GBDT_MISS_NONE || um == (uint8_t)GBDT_MISS_ZERO)) {
             double f64_clean[4096];
+            bool has_nan = false;
             if (um == (uint8_t)GBDT_MISS_NONE) {
                 for (uint32_t f = 0u; f < m->num_features; f++) {
                     double v = features[f];
                     f64_clean[f] = isnan(v) ? 0.0 : v;
                 }
             } else {
+                uint32_t nan_seen = 0u;
                 for (uint32_t f = 0u; f < m->num_features; f++) {
                     double v = features[f];
-                    f64_clean[f] = (v == 0.0) ? (double)NAN : v;
+                    double c = (v == 0.0) ? (double)NAN : v;
+                    nan_seen |= (uint32_t)(c != c);
+                    f64_clean[f] = c;
                 }
+                has_nan = (nan_seen != 0u);
             }
-            eval_num_trees(m->num_trees, m->num_num_trees, f64_clean, false, um, margins);
+            eval_num_trees(m->num_trees, m->num_num_trees, f64_clean, false, um, has_nan, single_class, margins);
         } else {
+            bool has_nan = (!m->use_f32_cmp && um == (uint8_t)GBDT_MISS_NAN)
+                               ? f64_array_has_nan(features, m->num_features)
+                               : true;
             eval_num_trees(m->num_trees, m->num_num_trees, features, m->use_f32_cmp,
-                           (um == (uint8_t)GBDT_MISS_NAN) ? um : 3u, margins);
+                           (um == (uint8_t)GBDT_MISS_NAN) ? um : 3u, has_nan, single_class, margins);
         }
     }
 
     if (m->num_fallback_trees > 0u) {
         eval_fallback_trees_8way(m->fallback_trees, m->num_fallback_trees,
-                                 m->cat_bitsets, features, m->use_f32_cmp, margins);
+                                 m->cat_bitsets, features, m->use_f32_cmp, single_class, margins);
     }
 
     gbdt_apply_objective(m, margins, k, out_preds);
@@ -896,7 +1083,7 @@ struct gbdt_shard_pool {
     uint8_t job_kind;
     uint8_t job_uniform_miss;
     uint8_t stop_flag;
-    uint8_t pad0;
+    uint8_t job_has_nan;
     const gbdt_model_t *job_model;
     const void *job_feats;
 
@@ -997,22 +1184,24 @@ static void *gbdt_shard_helper_main(void *arg)
         if (end > start) {
             uint32_t cnt = end - start;
             uint8_t kind = pool->job_kind;
+            bool has_nan = (pool->job_has_nan != 0u);
+            bool single_class = (k == 1u);
             if (kind == GBDT_JOB_XGB) {
                 eval_xgb_trees_8b(&m->xgb_trees[start], cnt,
-                                  (const float *)pool->job_feats, pm);
+                                  (const float *)pool->job_feats, has_nan, single_class, pm);
             } else if (kind == GBDT_JOB_NUM) {
                 eval_num_trees(&m->num_trees[start], cnt,
                                (const double *)pool->job_feats,
-                               m->use_f32_cmp, pool->job_uniform_miss, pm);
+                               m->use_f32_cmp, pool->job_uniform_miss, has_nan, single_class, pm);
             } else if (kind == GBDT_JOB_FB) {
                 eval_fallback_trees_8way(&m->fallback_trees[start], cnt,
                                          m->cat_bitsets,
                                          (const double *)pool->job_feats,
-                                         m->use_f32_cmp, pm);
+                                         m->use_f32_cmp, single_class, pm);
             } else {
                 const double *f64 = (const double *)pool->job_feats;
                 for (uint32_t b = start; b < end; b++) {
-                    eval_qs_block(&m->qs_blocks[b], f64, m->use_f32_cmp, pm);
+                    eval_qs_block(&m->qs_blocks[b], f64, m->use_f32_cmp, single_class, pm);
                 }
             }
         }
@@ -1123,9 +1312,11 @@ void gbdt_predict_sharded_f32(const gbdt_model_t *m,
     }
 
     uint32_t total = m->num_xgb_trees;
+    bool has_nan = f32_array_has_nan(features_f32, m->num_features);
+    bool single_class = (k == 1u);
     if (pool == NULL || pool->num_helpers == 0u || total < GBDT_SHARD_MIN_TREES ||
         !gbdt_shard_try_acquire(pool)) {
-        eval_xgb_trees_8b(m->xgb_trees, total, features_f32, margins);
+        eval_xgb_trees_8b(m->xgb_trees, total, features_f32, has_nan, single_class, margins);
         gbdt_apply_objective(m, margins, k, out_preds);
         return;
     }
@@ -1138,6 +1329,7 @@ void gbdt_predict_sharded_f32(const gbdt_model_t *m,
     pool->job_total = total;
     pool->job_kind = GBDT_JOB_XGB;
     pool->job_uniform_miss = 3u;
+    pool->job_has_nan = has_nan ? 1u : 0u;
     pool->job_model = m;
     pool->job_feats = features_f32;
 
@@ -1146,7 +1338,7 @@ void gbdt_predict_sharded_f32(const gbdt_model_t *m,
         gbdt_futex_wake_all(&pool->gen);
     }
 
-    eval_xgb_trees_8b(m->xgb_trees, s0_end, features_f32, margins);
+    eval_xgb_trees_8b(m->xgb_trees, s0_end, features_f32, has_nan, single_class, margins);
     gbdt_shard_collect_and_release(pool, target_gen, k, margins);
     gbdt_apply_objective(m, margins, k, out_preds);
 }
@@ -1209,11 +1401,17 @@ void gbdt_predict_sharded(const gbdt_model_t *m,
     const double *f64_ptr = features;
     const void *job_feats = features;
     uint8_t um_eff = 3u;
+    bool has_nan = true;
+    bool single_class = (k == 1u);
 
     if (kind == GBDT_JOB_XGB) {
+        uint32_t nan_seen = 0u;
         for (uint32_t f = 0u; f < m->num_features; f++) {
-            scratch.f32[f] = (float)features[f];
+            float v = (float)features[f];
+            nan_seen |= (uint32_t)(v != v);
+            scratch.f32[f] = v;
         }
+        has_nan = (nan_seen != 0u);
         job_feats = scratch.f32;
     } else if (kind == GBDT_JOB_NUM) {
         uint8_t um = m->uniform_missing_type;
@@ -1225,16 +1423,24 @@ void gbdt_predict_sharded(const gbdt_model_t *m,
             f64_ptr = scratch.f64_clean;
             job_feats = scratch.f64_clean;
             um_eff = um;
+            has_nan = false;
         } else if (!m->use_f32_cmp && um == (uint8_t)GBDT_MISS_ZERO) {
+            uint32_t nan_seen = 0u;
             for (uint32_t f = 0u; f < m->num_features; f++) {
                 double v = features[f];
-                scratch.f64_clean[f] = (v == 0.0) ? (double)NAN : v;
+                double c = (v == 0.0) ? (double)NAN : v;
+                nan_seen |= (uint32_t)(c != c);
+                scratch.f64_clean[f] = c;
             }
             f64_ptr = scratch.f64_clean;
             job_feats = scratch.f64_clean;
             um_eff = um;
+            has_nan = (nan_seen != 0u);
         } else {
             um_eff = (um == (uint8_t)GBDT_MISS_NAN) ? um : 3u;
+            if (!m->use_f32_cmp && um_eff == (uint8_t)GBDT_MISS_NAN) {
+                has_nan = f64_array_has_nan(features, m->num_features);
+            }
         }
     }
 
@@ -1242,6 +1448,7 @@ void gbdt_predict_sharded(const gbdt_model_t *m,
     pool->job_total = total;
     pool->job_kind = kind;
     pool->job_uniform_miss = um_eff;
+    pool->job_has_nan = has_nan ? 1u : 0u;
     pool->job_model = m;
     pool->job_feats = job_feats;
 
@@ -1252,38 +1459,41 @@ void gbdt_predict_sharded(const gbdt_model_t *m,
 
     /* Evaluate shard 0 plus any non-sharded backends on the calling core. */
     if (kind == GBDT_JOB_XGB) {
-        eval_xgb_trees_8b(m->xgb_trees, s0_end, scratch.f32, margins);
+        eval_xgb_trees_8b(m->xgb_trees, s0_end, scratch.f32, has_nan, single_class, margins);
     } else if (kind == GBDT_JOB_NUM) {
-        eval_num_trees(m->num_trees, s0_end, f64_ptr, m->use_f32_cmp, um_eff, margins);
+        eval_num_trees(m->num_trees, s0_end, f64_ptr, m->use_f32_cmp, um_eff, has_nan, single_class, margins);
     } else if (kind == GBDT_JOB_FB) {
         eval_fallback_trees_8way(m->fallback_trees, s0_end, m->cat_bitsets,
-                                 features, m->use_f32_cmp, margins);
+                                 features, m->use_f32_cmp, single_class, margins);
     } else {
         for (uint32_t b = 0u; b < s0_end; b++) {
-            eval_qs_block(&m->qs_blocks[b], features, m->use_f32_cmp, margins);
+            eval_qs_block(&m->qs_blocks[b], features, m->use_f32_cmp, single_class, margins);
         }
     }
 
     if (kind != GBDT_JOB_QS) {
         for (uint32_t b = 0u; b < m->num_qs_blocks; b++) {
-            eval_qs_block(&m->qs_blocks[b], features, m->use_f32_cmp, margins);
+            eval_qs_block(&m->qs_blocks[b], features, m->use_f32_cmp, single_class, margins);
         }
     }
     if (kind != GBDT_JOB_XGB && m->num_xgb_trees > 0u) {
         if (m->num_features <= 4096u) {
             float xgb_f32[4096];
+            uint32_t nan_seen = 0u;
             for (uint32_t f = 0u; f < m->num_features; f++) {
-                xgb_f32[f] = (float)features[f];
+                float v = (float)features[f];
+                nan_seen |= (uint32_t)(v != v);
+                xgb_f32[f] = v;
             }
-            eval_xgb_trees_8b(m->xgb_trees, m->num_xgb_trees, xgb_f32, margins);
+            eval_xgb_trees_8b(m->xgb_trees, m->num_xgb_trees, xgb_f32, nan_seen != 0u, single_class, margins);
         }
     }
     if (kind != GBDT_JOB_NUM && m->num_num_trees > 0u) {
-        eval_num_trees(m->num_trees, m->num_num_trees, features, m->use_f32_cmp, 3u, margins);
+        eval_num_trees(m->num_trees, m->num_num_trees, features, m->use_f32_cmp, 3u, true, single_class, margins);
     }
     if (kind != GBDT_JOB_FB && m->num_fallback_trees > 0u) {
         eval_fallback_trees_8way(m->fallback_trees, m->num_fallback_trees,
-                                 m->cat_bitsets, features, m->use_f32_cmp, margins);
+                                 m->cat_bitsets, features, m->use_f32_cmp, single_class, margins);
     }
 
     gbdt_shard_collect_and_release(pool, target_gen, k, margins);

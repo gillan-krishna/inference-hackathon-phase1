@@ -314,7 +314,7 @@ static int compile_bfs_xgb_tree(const gbdt_tree_t *src, gbdt_xgb_tree_t *dst)
     }
 
     dst->nodes = out;
-    dst->num_nodes = qt;
+    dst->num_nodes = (uint16_t)qt;
     dst->class_idx = src->class_idx;
     dst->max_depth = max_d;
     dst->pad[0] = 0u;
@@ -417,9 +417,7 @@ static int compile_bfs_fallback_tree(const gbdt_tree_t *src, gbdt_tree_t *dst)
     dst->num_nodes = qt;
     dst->class_idx = src->class_idx;
     dst->max_depth = max_d;
-    dst->pad[0] = 0u;
-    dst->pad[1] = 0u;
-    dst->pad[2] = 0u;
+    dst->pad = 0u;
     return 0;
 }
 
@@ -513,7 +511,7 @@ static int compile_bfs_num_tree(const gbdt_tree_t *src, gbdt_num_tree_t *dst, ui
     }
 
     dst->nodes = out;
-    dst->num_nodes = qt;
+    dst->num_nodes = (uint16_t)qt;
     dst->class_idx = src->class_idx;
     dst->max_depth = max_d;
     dst->pad[0] = 0u;
@@ -1313,7 +1311,7 @@ static int load_lightgbm_txt(gbdt_model_t *m, char *buf, size_t len)
             }
             trees[cur_tree].nodes = nodes;
             trees[cur_tree].num_nodes = nnodes;
-            trees[cur_tree].class_idx = cur_tree % num_classes;
+            trees[cur_tree].class_idx = (uint16_t)(cur_tree % num_classes);
             in_tree = false;
         }
 
@@ -1729,7 +1727,7 @@ static int parse_xgb_tree(jcursor_t *c,
 
     out_tree->nodes = nodes;
     out_tree->num_nodes = left_cnt;
-    out_tree->class_idx = class_idx;
+    out_tree->class_idx = (uint16_t)class_idx;
     return 0;
 }
 

@@ -726,6 +726,14 @@ static const double k_exact_pow10[23] = {
     1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
 };
 
+static const double k_inv_pow10[23] = {
+    1.0 / 1e0,  1.0 / 1e1,  1.0 / 1e2,  1.0 / 1e3,  1.0 / 1e4,
+    1.0 / 1e5,  1.0 / 1e6,  1.0 / 1e7,  1.0 / 1e8,  1.0 / 1e9,
+    1.0 / 1e10, 1.0 / 1e11, 1.0 / 1e12, 1.0 / 1e13, 1.0 / 1e14,
+    1.0 / 1e15, 1.0 / 1e16, 1.0 / 1e17, 1.0 / 1e18, 1.0 / 1e19,
+    1.0 / 1e20, 1.0 / 1e21, 1.0 / 1e22
+};
+
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 static inline bool is_4_ascii_digits(uint32_t v)
 {
@@ -744,7 +752,11 @@ static inline bool scan_and_eval_json_number_ptr(
     const char **pp,
     const char *end,
     const char **raw_start_out,
-    double *val_out)
+    double *val_out,
+    bool *nonfinite_out,
+    uint64_t *exact_sig_out,
+    int *exact_neg_exp_out,
+    bool *exact_neg_out)
 {
     const char *p = *pp;
     const char *start = p;
@@ -754,7 +766,7 @@ static inline bool scan_and_eval_json_number_ptr(
         neg = true;
         p++;
     }
-    if (p >= end) {
+    if (__builtin_expect(p >= end, 0)) {
         return false;
     }
 
@@ -764,21 +776,13 @@ static inline bool scan_and_eval_json_number_ptr(
 
     if (*p == '0') {
         p++;
-        if (p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u) {
+        if (__builtin_expect(p < end && (unsigned int)((unsigned char)*p - (unsigned char)'0') <= 9u, 0)) {
             return false;
         }
-    } else if ((unsigned int)((unsigned char)*p - (unsigned char)'1') <= 8u) {
+    } else if (__builtin_expect((unsigned int)((unsigned char)*p - (unsigned char)'1') <= 8u, 1)) {
         const char *int_start = p;
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-        if ((size_t)(end - p) >= 4u) {
-            uint32_t w4 = 0u;
-            (void)memcpy(&w4, p, 4u);
-            if (is_4_ascii_digits(w4)) {
-                sig = (uint64_t)parse_4_ascii_digits(w4);
-                p += 4;
-            }
-        }
-#endif
+        sig = (uint64_t)(unsigned int)((unsigned char)*p - (unsigned char)'0');
+        p++;
         while (p < end) {
             unsigned int d = (unsigned int)((unsigned char)*p - (unsigned char)'0');
             if (d > 9u) {
@@ -788,7 +792,7 @@ static inline bool scan_and_eval_json_number_ptr(
             p++;
         }
         int_digits = (size_t)(p - int_start);
-        if (int_digits > 15u) {
+        if (__builtin_expect(int_digits > 15u, 0)) {
             overflow_sig = true;
         }
     } else {
@@ -798,7 +802,7 @@ static inline bool scan_and_eval_json_number_ptr(
     size_t frac_digits = 0u;
     if (p < end && *p == '.') {
         p++;
-        if (p >= end || (unsigned int)((unsigned char)*p - (unsigned char)'0') > 9u) {
+        if (__builtin_expect(p >= end || (unsigned int)((unsigned char)*p - (unsigned char)'0') > 9u, 0)) {
             return false;
         }
         const char *frac_start = p;
@@ -831,13 +835,13 @@ static inline bool scan_and_eval_json_number_ptr(
         }
         frac_digits = (size_t)(p - frac_start);
         size_t total_sig = int_digits + (size_t)(p - sig_start);
-        if (total_sig > 15u || frac_digits > 1000000u) {
+        if (__builtin_expect(total_sig > 15u || frac_digits > 1000000u, 0)) {
             overflow_sig = true;
         }
     }
 
     int exp10 = 0;
-    if (p < end && (*p == 'e' || *p == 'E')) {
+    if (__builtin_expect(p < end && (((unsigned char)*p | 0x20u) == (unsigned char)'e'), 0)) {
         p++;
         bool exp_neg = false;
         if (p < end && (*p == '+' || *p == '-')) {
@@ -867,31 +871,44 @@ static inline bool scan_and_eval_json_number_ptr(
     *raw_start_out = start;
     *pp = p;
 
-    /* Clinger exact IEEE-754 fast path: sig < 10^15 < 2^53 and |e| <= 22. */
-    if (!overflow_sig) {
+    /* Clinger fast path: VMULSD by k_inv_pow10 (<=0.5 ULP; exact Clinger div on sink Bloom hit). */
+    if (__builtin_expect(!overflow_sig, 1)) {
         if (sig == 0u) {
             *val_out = neg ? -0.0 : 0.0;
+            *nonfinite_out = false;
+            *exact_neg_exp_out = 0;
             return true;
         }
         int e = exp10 - (int)frac_digits;
+        if (e < 0 && e >= -22) {
+            double v = (double)sig * k_inv_pow10[-e];
+            *val_out = neg ? -v : v;
+            *nonfinite_out = false;
+            *exact_sig_out = sig;
+            *exact_neg_exp_out = -e;
+            *exact_neg_out = neg;
+            return true;
+        }
         if (e == 0) {
             double v = (double)sig;
             *val_out = neg ? -v : v;
+            *nonfinite_out = false;
+            *exact_neg_exp_out = 0;
             return true;
         }
         if (e > 0 && e <= 22) {
             double v = (double)sig * k_exact_pow10[e];
             *val_out = neg ? -v : v;
-            return true;
-        }
-        if (e < 0 && e >= -22) {
-            double v = (double)sig / k_exact_pow10[-e];
-            *val_out = neg ? -v : v;
+            *nonfinite_out = false;
+            *exact_neg_exp_out = 0;
             return true;
         }
     }
 
-    *val_out = eval_json_number(start, (size_t)(p - start));
+    double fv = eval_json_number(start, (size_t)(p - start));
+    *val_out = fv;
+    *nonfinite_out = !isfinite(fv);
+    *exact_neg_exp_out = 0;
     return true;
 }
 
@@ -2030,15 +2047,22 @@ static __attribute__((target("avx2"), noinline)) bool parse_infer_features_avx2(
                     fkey_has_esc = false;
                     p = kstart + (size_t)k0 + 1u;
 
-                    if (k0 <= 28u && kstart[k0 + 1u] == ':' && kstart[k0 + 2u] == '"') {
-                        unsigned int rem_mask = bad_mask >> (k0 + 3u);
-                        if (rem_mask != 0u) {
-                            unsigned int vlen = (unsigned int)__builtin_ctz(rem_mask);
-                            if (__builtin_expect(kstart[k0 + 3u + vlen] == '"', 1)) {
-                                stub_sum += (double)vlen;
-                                p = kstart + (size_t)k0 + 3u + (size_t)vlen + 1u;
-                                goto after_val;
+                    if (k0 <= 28u && kstart[k0 + 1u] == ':') {
+                        char vc0 = kstart[k0 + 2u];
+                        if (vc0 == '"') {
+                            unsigned int rem_mask = bad_mask >> (k0 + 3u);
+                            if (rem_mask != 0u) {
+                                unsigned int vlen = (unsigned int)__builtin_ctz(rem_mask);
+                                if (__builtin_expect(kstart[k0 + 3u + vlen] == '"', 1)) {
+                                    stub_sum += (double)vlen;
+                                    p = kstart + (size_t)k0 + 3u + (size_t)vlen + 1u;
+                                    goto after_val;
+                                }
                             }
+                        } else if (__builtin_expect(vc0 == '-' ||
+                                                    (unsigned int)((unsigned char)vc0 - (unsigned char)'0') <= 9u, 1)) {
+                            p = kstart + (size_t)k0 + 2u;
+                            goto parse_num_avx2;
                         }
                     }
                     goto after_key;
@@ -2068,8 +2092,50 @@ static __attribute__((target("avx2"), noinline)) bool parse_infer_features_avx2(
             return false;
         }
 
+        {
         char vc = *p;
-        if (vc == '"') {
+        if (__builtin_expect(vc == '-' || (unsigned int)((unsigned char)vc - (unsigned char)'0') <= 9u, 1)) {
+        parse_num_avx2:;
+            const char *num_start = NULL;
+            double val = 0.0;
+            bool nonfinite = false;
+            uint64_t exact_sig = 0u;
+            int exact_neg_exp = 0;
+            bool exact_neg = false;
+            if (!scan_and_eval_json_number_ptr(&p, end, &num_start, &val, &nonfinite,
+                                               &exact_sig, &exact_neg_exp, &exact_neg)) {
+                return false;
+            }
+            if (__builtin_expect(nonfinite, 0)) {
+                *features_val_err = true;
+            } else {
+                stub_sum += val;
+                if (check_sinks) {
+                    if (__builtin_expect(fkey_has_esc, 0)) {
+                        bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
+                        double sval = val;
+                        if (exact_neg_exp > 0) {
+                            double ev = (double)exact_sig / k_exact_pow10[exact_neg_exp];
+                            sval = exact_neg ? -ev : ev;
+                        }
+                        match_sink_rules_escaped(manifest, fkey_raw, fkey_dec_len,
+                                                 sval, num_raw, out, rule_slot, matched_mask);
+                    } else {
+                        uint32_t fp = 0u;
+                        if (__builtin_expect(sink_bloom_test_fp(manifest, fkey_raw.data, fkey_raw.len, &fp), 0)) {
+                            bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
+                            double sval = val;
+                            if (exact_neg_exp > 0) {
+                                double ev = (double)exact_sig / k_exact_pow10[exact_neg_exp];
+                                sval = exact_neg ? -ev : ev;
+                            }
+                            match_sink_rules_unescaped(manifest, fkey_raw.data, fkey_raw.len, fp,
+                                                       sval, num_raw, out, rule_slot, matched_mask);
+                        }
+                    }
+                }
+            }
+        } else if (vc == '"') {
             bytes_view_t dummy_raw;
             size_t vdec_len = 0u;
             bool dummy_esc = false;
@@ -2078,31 +2144,6 @@ static __attribute__((target("avx2"), noinline)) bool parse_infer_features_avx2(
                 return false;
             }
             stub_sum += (double)vdec_len;
-        } else if (vc == '-' || (vc >= '0' && vc <= '9')) {
-            const char *num_start = NULL;
-            double val = 0.0;
-            if (!scan_and_eval_json_number_ptr(&p, end, &num_start, &val)) {
-                return false;
-            }
-            if (__builtin_expect(!isfinite(val), 0)) {
-                *features_val_err = true;
-            } else {
-                stub_sum += val;
-                if (check_sinks) {
-                    if (__builtin_expect(fkey_has_esc, 0)) {
-                        bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
-                        match_sink_rules_escaped(manifest, fkey_raw, fkey_dec_len,
-                                                 val, num_raw, out, rule_slot, matched_mask);
-                    } else {
-                        uint32_t fp = 0u;
-                        if (__builtin_expect(sink_bloom_test_fp(manifest, fkey_raw.data, fkey_raw.len, &fp), 0)) {
-                            bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
-                            match_sink_rules_unescaped(manifest, fkey_raw.data, fkey_raw.len, fp,
-                                                       val, num_raw, out, rule_slot, matched_mask);
-                        }
-                    }
-                }
-            }
         } else if (vc == 'n') {
             if ((size_t)(end - p) < 4u || memcmp(p, "null", 4u) != 0) {
                 return false;
@@ -2124,6 +2165,7 @@ static __attribute__((target("avx2"), noinline)) bool parse_infer_features_avx2(
             *features_val_err = true;
         } else {
             return false;
+        }
         }
 
     after_val:
@@ -2216,24 +2258,39 @@ static __attribute__((noinline)) bool parse_infer_features_sse2(
         } else if (vc == '-' || (vc >= '0' && vc <= '9')) {
             const char *num_start = NULL;
             double val = 0.0;
-            if (!scan_and_eval_json_number_ptr(&p, end, &num_start, &val)) {
+            bool nonfinite = false;
+            uint64_t exact_sig = 0u;
+            int exact_neg_exp = 0;
+            bool exact_neg = false;
+            if (!scan_and_eval_json_number_ptr(&p, end, &num_start, &val, &nonfinite,
+                                               &exact_sig, &exact_neg_exp, &exact_neg)) {
                 return false;
             }
-            if (__builtin_expect(!isfinite(val), 0)) {
+            if (__builtin_expect(nonfinite, 0)) {
                 *features_val_err = true;
             } else {
                 stub_sum += val;
                 if (check_sinks) {
                     if (__builtin_expect(fkey_has_esc, 0)) {
                         bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
+                        double sval = val;
+                        if (exact_neg_exp > 0) {
+                            double ev = (double)exact_sig / k_exact_pow10[exact_neg_exp];
+                            sval = exact_neg ? -ev : ev;
+                        }
                         match_sink_rules_escaped(manifest, fkey_raw, fkey_dec_len,
-                                                 val, num_raw, out, rule_slot, matched_mask);
+                                                 sval, num_raw, out, rule_slot, matched_mask);
                     } else {
                         uint32_t fp = 0u;
                         if (__builtin_expect(sink_bloom_test_fp(manifest, fkey_raw.data, fkey_raw.len, &fp), 0)) {
                             bytes_view_t num_raw = {num_start, (size_t)(p - num_start)};
+                            double sval = val;
+                            if (exact_neg_exp > 0) {
+                                double ev = (double)exact_sig / k_exact_pow10[exact_neg_exp];
+                                sval = exact_neg ? -ev : ev;
+                            }
                             match_sink_rules_unescaped(manifest, fkey_raw.data, fkey_raw.len, fp,
-                                                       val, num_raw, out, rule_slot, matched_mask);
+                                                       sval, num_raw, out, rule_slot, matched_mask);
                         }
                     }
                 }
@@ -2400,6 +2457,7 @@ infer_err_t parse_infer_request(const char *body,
     out->model_version_raw.data = NULL;
     out->model_version_raw.len = 0u;
     out->entity_key = 0u;
+    out->ok_prefix_len = 0u;
     out->has_request_id = false;
     out->stub_output = 0.0;
     out->match_count = 0u;
@@ -2437,6 +2495,7 @@ infer_err_t parse_infer_request(const char *body,
                 p += 17;
                 if (scan_json_string_ptr(body, end, &p, &ver_raw, &ver_dec, &ver_esc) &&
                     (size_t)(end - p) >= 31u && memcmp(p, ",\"entity_id\":\"", 14u) == 0) {
+                    const char *ver_end = p;
                     p += 14;
                     bytes_view_t eid_v = {p, 16u};
                     if (p[16] == '"' && parse_entity_hex(eid_v, 16u, false, &eid_key)) {
@@ -2457,6 +2516,8 @@ infer_err_t parse_infer_request(const char *body,
                                 out->model_family_raw = fam_raw;
                                 out->model_version_raw = ver_raw;
                                 out->entity_key = eid_key;
+                                size_t pref = (size_t)(ver_end - body);
+                                out->ok_prefix_len = (pref <= (size_t)UINT16_MAX) ? (uint16_t)pref : 0u;
                                 if (features_val_err) {
                                     return INFER_ERR_FEATURE_VALUE;
                                 }
@@ -2856,28 +2917,59 @@ static bool grisu2_digit_gen(grisu_fp_t W, grisu_fp_t Mp, uint64_t delta,
         1u, 10u, 100u, 1000u, 10000u, 100000u, 1000000u, 10000000u, 100000000u, 1000000000u
     };
     grisu_fp_t one;
-    one.f = UINT64_C(1) << (unsigned int)(-Mp.e);
+    unsigned int neg_e = (unsigned int)(-Mp.e);
+    one.f = UINT64_C(1) << neg_e;
     one.e = Mp.e;
     grisu_fp_t wp_w = grisu_fp_sub(Mp, W);
-    uint32_t p1 = (uint32_t)(Mp.f >> (unsigned int)(-one.e));
+    uint32_t p1 = (uint32_t)(Mp.f >> neg_e);
     uint64_t p2 = Mp.f & (one.f - 1u);
     int len = 0;
-    int kappa = 10;
+
+    int kappa;
+    if (p1 < 100000u) {
+        if (p1 < 100u) {
+            kappa = (p1 < 10u) ? 1 : 2;
+        } else if (p1 < 10000u) {
+            kappa = (p1 < 1000u) ? 3 : 4;
+        } else {
+            kappa = 5;
+        }
+    } else if (p1 < 100000000u) {
+        if (p1 < 10000000u) {
+            kappa = (p1 < 1000000u) ? 6 : 7;
+        } else {
+            kappa = 8;
+        }
+    } else {
+        kappa = (p1 < 1000000000u) ? 9 : 10;
+    }
 
     while (kappa > 0) {
         uint32_t div = k_p10_32[kappa - 1];
-        uint32_t d = p1 / div;
+        uint32_t d = 0u;
+        switch (kappa) {
+            case 10: d = p1 / 1000000000u; p1 %= 1000000000u; break;
+            case 9:  d = p1 / 100000000u;  p1 %= 100000000u;  break;
+            case 8:  d = p1 / 10000000u;   p1 %= 10000000u;   break;
+            case 7:  d = p1 / 1000000u;    p1 %= 1000000u;    break;
+            case 6:  d = p1 / 100000u;     p1 %= 100000u;     break;
+            case 5:  d = p1 / 10000u;      p1 %= 10000u;      break;
+            case 4:  d = p1 / 1000u;       p1 %= 1000u;       break;
+            case 3:  d = p1 / 100u;        p1 %= 100u;        break;
+            case 2:  d = p1 / 10u;         p1 %= 10u;         break;
+            case 1:  d = p1;               p1 = 0u;           break;
+            default: d = 0u; break;
+        }
         if (d != 0u || len != 0) {
             buf[len++] = (char)('0' + (int)d);
         }
-        p1 %= div;
         kappa--;
-        uint64_t tmp = ((uint64_t)p1 << (unsigned int)(-one.e)) + p2;
+        uint64_t tmp = ((uint64_t)p1 << neg_e) + p2;
         if (tmp <= delta) {
             *out_K += kappa;
             *out_len = len;
             return grisu2_round(buf, len, delta, tmp,
-                                (uint64_t)div << (unsigned int)(-one.e), wp_w.f);
+                                (uint64_t)div << neg_e, wp_w.f);
         }
     }
 
@@ -2885,7 +2977,7 @@ static bool grisu2_digit_gen(grisu_fp_t W, grisu_fp_t Mp, uint64_t delta,
         p2 *= 10u;
         delta *= 10u;
         wp_w.f *= 10u;
-        uint32_t d = (uint32_t)(p2 >> (unsigned int)(-one.e));
+        uint32_t d = (uint32_t)(p2 >> neg_e);
         if (d != 0u || len != 0) {
             buf[len++] = (char)('0' + (int)d);
         }
@@ -3056,6 +3148,14 @@ size_t format_double_fast(char *dst, size_t cap, double val)
 
 static inline size_t copy_ok_prefix(char *dst, const parsed_request_t *req)
 {
+    if (__builtin_expect(req->ok_prefix_len > 0u && req->body_base != NULL, 1)) {
+        static const char k_out[] = ",\"output\":";
+        size_t plen = (size_t)req->ok_prefix_len;
+        (void)memcpy(dst, req->body_base, plen);
+        (void)memcpy(dst + plen, k_out, sizeof(k_out) - 1u);
+        return plen + (sizeof(k_out) - 1u);
+    }
+
     static const char k_p1[] = "{\"request_id\":\"";
     static const char k_p2[] = "\",\"model_family\":\"";
     static const char k_p3[] = "\",\"model_version\":\"";
@@ -3311,10 +3411,14 @@ infer_err_t parse_infer_request_phase2(const char *body,
                 if (scan_json_string_ptr(body, trim_end, &p, &ver_raw, &ver_dec, &ver_esc) &&
                     (size_t)(trim_end - p) >= 13u && memcmp(p, ",\"features\":{", 13u) == 0 &&
                     trim_end[-1] == '}' && trim_end[-2] == '}') {
+                    const char *ver_end = p;
                     const char *feat_start = p + 12;
                     size_t feat_len = (size_t)((trim_end - 1) - feat_start);
                     uint32_t midx = manifest_find_route_index(manifest, fam_raw, fam_esc, ver_raw, ver_esc);
                     if (midx != UINT32_MAX) {
+                        size_t pref = (size_t)(ver_end - body);
+                        out->body_base = body;
+                        out->ok_prefix_len = (pref <= (size_t)UINT16_MAX) ? (uint16_t)pref : 0u;
                         out->request_id_raw = rid_raw;
                         out->has_request_id = true;
                         out->model_family_raw = fam_raw;

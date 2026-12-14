@@ -118,7 +118,7 @@ static gbdt_tree_t build_random_tree(uint32_t num_features,
     gbdt_tree_t t;
     t.nodes = nodes;
     t.num_nodes = num_nodes;
-    t.class_idx = class_idx;
+    t.class_idx = (uint16_t)class_idx;
     return t;
 }
 
@@ -509,7 +509,7 @@ static int test_sharded_and_nested_json(void)
             }
             trees[t].nodes = nodes;
             trees[t].num_nodes = n_nodes;
-            trees[t].class_idx = t % n_classes;
+            trees[t].class_idx = (uint16_t)(t % n_classes);
         }
 
         if (gbdt_compile_trees(&m, trees, n_trees) != 0) {

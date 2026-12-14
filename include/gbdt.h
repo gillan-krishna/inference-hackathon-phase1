@@ -61,11 +61,13 @@ _Static_assert(sizeof(gbdt_xgb_node_t) == 8u, "gbdt_xgb_node_t must be 8 bytes (
 
 typedef struct gbdt_xgb_tree {
     const gbdt_xgb_node_t *nodes;
-    uint32_t num_nodes;
-    uint32_t class_idx;
+    uint16_t num_nodes;
+    uint16_t class_idx;
     uint8_t max_depth;
     uint8_t pad[3];
 } gbdt_xgb_tree_t;
+
+_Static_assert(sizeof(gbdt_xgb_tree_t) == 16u, "gbdt_xgb_tree_t must be 16 bytes (4 per cache line)");
 
 /* Compact 16-byte numeric-only node (4 nodes per 64B cache line) for LightGBM f64 8-way traversal. */
 typedef struct gbdt_num_node {
@@ -83,19 +85,23 @@ _Static_assert(sizeof(gbdt_num_node_t) == 16u, "gbdt_num_node_t must be 16 bytes
 
 typedef struct gbdt_num_tree {
     const gbdt_num_node_t *nodes;
-    uint32_t num_nodes;
-    uint32_t class_idx;
+    uint16_t num_nodes;
+    uint16_t class_idx;
     uint8_t max_depth;
     uint8_t pad[3];
 } gbdt_num_tree_t;
 
+_Static_assert(sizeof(gbdt_num_tree_t) == 16u, "gbdt_num_tree_t must be 16 bytes (4 per cache line)");
+
 typedef struct gbdt_tree {
     const gbdt_node_t *nodes;
     uint32_t num_nodes;
-    uint32_t class_idx;
+    uint16_t class_idx;
     uint8_t max_depth;
-    uint8_t pad[3];
+    uint8_t pad;
 } gbdt_tree_t;
+
+_Static_assert(sizeof(gbdt_tree_t) == 16u, "gbdt_tree_t must be 16 bytes (4 per cache line)");
 
 typedef struct gbdt_qs_feat_slice {
     uint32_t feature_idx;
@@ -255,8 +261,9 @@ static inline uint64_t gbdt_hash_str(const char *data, size_t len)
 #endif
 }
 
-/* Feature lookup helper (O(1) open-addressed hash). Returns UINT32_MAX if unused. */
+/* Feature lookup helpers (O(1) open-addressed hash). Returns UINT32_MAX if unused. */
 uint32_t gbdt_lookup_feature(const gbdt_model_t *m, const char *name, size_t len);
+uint32_t gbdt_lookup_feature_hashed(const gbdt_model_t *m, const char *name, size_t len, uint64_t h);
 
 /* Categorical label lookup helper. Returns -1 (missing) if label not in model schema. */
 int32_t gbdt_lookup_category(const gbdt_model_t *m, uint32_t feat_idx,
@@ -349,6 +356,13 @@ size_t gbdt_format_response_json(char *dst,
                                  size_t version_len,
                                  const gbdt_model_t *m,
                                  const double *preds);
+
+size_t gbdt_format_response_json_prefix(char *dst,
+                                        size_t cap,
+                                        const char *ok_prefix,
+                                        size_t ok_prefix_len,
+                                        const gbdt_model_t *m,
+                                        const double *preds);
 
 typedef struct gbdt_model_spec {
     const char *path;

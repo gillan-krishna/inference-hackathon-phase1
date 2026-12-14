@@ -77,6 +77,7 @@ typedef struct parsed_request {
     bytes_view_t model_family_raw;
     bytes_view_t model_version_raw;
     uint64_t entity_key;
+    uint16_t ok_prefix_len;
     bool has_request_id;
     double stub_output;
     sink_match_t matches[REQUEST_MAX_SINK_MATCHES];
@@ -93,11 +94,13 @@ infer_err_t parse_infer_request(const char *body,
                                 parsed_request_t *out);
 
 typedef struct parsed_phase2_request {
+    const char *body_base;
     bytes_view_t request_id_raw;
     bytes_view_t model_family_raw;
     bytes_view_t model_version_raw;
     bytes_view_t features_obj_raw;
     uint32_t model_index;
+    uint16_t ok_prefix_len;
     bool has_request_id;
     bool fast_path;
 } parsed_phase2_request_t;

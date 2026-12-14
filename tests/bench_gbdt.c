@@ -61,7 +61,7 @@ static gbdt_tree_t make_tree(uint32_t nfeat, uint32_t cls, uint32_t depth, bool 
     gbdt_tree_t t;
     t.nodes = nodes;
     t.num_nodes = nnodes;
-    t.class_idx = cls;
+    t.class_idx = (uint16_t)cls;
     return t;
 }
 
