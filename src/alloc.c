@@ -71,8 +71,8 @@ static size_t g_arena_used = 0u;
 static bool g_arena_mmap = false;
 
 static _Alignas(64) alloc_pool_t g_pools[ALLOC_MAX_POOLS];
-static uint32_t g_pool_count = 0u;
-static uint32_t g_pool_gen = 1u;
+static _Alignas(64) uint32_t g_pool_count = 0u;
+static _Alignas(64) uint32_t g_pool_gen = 1u;
 
 static _Thread_local int32_t tls_pool_id = -1;
 static _Thread_local uint32_t tls_pool_gen = 0u;
@@ -303,6 +303,20 @@ static inline void write_req_size(unsigned char *payload, size_t req) {
     (void)memcpy(payload - sizeof(uint64_t), &req_sz, sizeof(req_sz));
 }
 
+typedef struct alloc_hdr_meta {
+    uint16_t magic;
+    uint8_t class_idx;
+    uint8_t pool_id;
+} alloc_hdr_meta_t;
+
+_Static_assert(sizeof(alloc_hdr_meta_t) == 4u, "alloc_hdr_meta_t must be 4 bytes");
+
+static inline alloc_hdr_meta_t read_hdr_meta(const unsigned char *payload) {
+    alloc_hdr_meta_t meta;
+    (void)memcpy(&meta, payload - ALLOC_HDR_SIZE, sizeof(meta));
+    return meta;
+}
+
 static alloc_hdr_t read_hdr(const unsigned char *payload) {
     alloc_hdr_t hdr;
     (void)memcpy(&hdr, payload - ALLOC_HDR_SIZE, sizeof(hdr));
@@ -449,7 +463,7 @@ void alloc_pool_free(void *ptr) {
     }
 
     unsigned char *payload = (unsigned char *)ptr;
-    alloc_hdr_t hdr = read_hdr(payload);
+    alloc_hdr_meta_t hdr = read_hdr_meta(payload);
 
     if (hdr.magic == ALLOC_MAGIC_HEAP) {
         free(payload - ALLOC_HDR_SIZE);

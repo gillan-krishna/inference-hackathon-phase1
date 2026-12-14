@@ -432,59 +432,34 @@ static int sink_write_dispatch(const sink_writer_t *w, size_t sink_idx, char *bu
                                  w->devs[sink_idx], w->inos[sink_idx], buf, len);
 }
 
-static size_t format_u32_dec(uint32_t val, char *out) {
-    if (val < 10u) {
-        out[0] = (char)('0' + (int)val);
-        return 1u;
-    }
-    if (val < 100u) {
-        out[0] = (char)('0' + (int)(val / 10u));
-        out[1] = (char)('0' + (int)(val % 10u));
-        return 2u;
-    }
-    if (val < 1000u) {
-        out[0] = (char)('0' + (int)(val / 100u));
-        out[1] = (char)('0' + (int)((val / 10u) % 10u));
-        out[2] = (char)('0' + (int)(val % 10u));
+static const char k_sink_dec2[200] =
+    "0001020304050607080910111213141516171819"
+    "2021222324252627282930313233343536373839"
+    "4041424344454647484950515253545556575859"
+    "6061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
+static inline size_t format_rule_tabbed(uint8_t rule_idx, char out[8]) {
+    out[0] = '\t';
+    if (rule_idx < 10u) {
+        out[1] = (char)('0' + (int)rule_idx);
+        out[2] = '\t';
         return 3u;
     }
-    char tmp[16];
-    size_t n = 0u;
-    do {
-        tmp[n] = (char)('0' + (int)(val % 10u));
-        n++;
-        val /= 10u;
-    } while (val != 0u);
-
-    for (size_t i = 0u; i < n; i++) {
-        out[i] = tmp[n - 1u - i];
+    if (rule_idx < 100u) {
+        size_t off = (size_t)rule_idx * 2u;
+        out[1] = k_sink_dec2[off];
+        out[2] = k_sink_dec2[off + 1u];
+        out[3] = '\t';
+        return 4u;
     }
-    return n;
-}
-
-static size_t format_line_into(char *dst,
-                               bytes_view_t req_id,
-                               const char *rule_buf,
-                               size_t rule_len,
-                               bytes_view_t raw_val) {
-    size_t pos = 0u;
-    if (req_id.len > 0u) {
-        (void)memcpy(dst + pos, req_id.data, req_id.len);
-        pos += req_id.len;
-    }
-    dst[pos] = '\t';
-    pos++;
-    (void)memcpy(dst + pos, rule_buf, rule_len);
-    pos += rule_len;
-    dst[pos] = '\t';
-    pos++;
-    if (raw_val.len > 0u) {
-        (void)memcpy(dst + pos, raw_val.data, raw_val.len);
-        pos += raw_val.len;
-    }
-    dst[pos] = '\n';
-    pos++;
-    return pos;
+    unsigned int h = (rule_idx >= 200u) ? 2u : 1u;
+    size_t off = (size_t)(rule_idx - (uint8_t)(h * 100u)) * 2u;
+    out[1] = (char)('0' + (int)h);
+    out[2] = k_sink_dec2[off];
+    out[3] = k_sink_dec2[off + 1u];
+    out[4] = '\t';
+    return 5u;
 }
 
 static bool sink_dir_has_atomic_append(const char *sink_dir) {
@@ -585,60 +560,76 @@ int sink_stage_matches(sink_writer_t *w,
                        const char *body_base,
                        const sink_match_t *matches,
                        size_t match_count) {
-    if (w == NULL) {
+    if (__builtin_expect(w == NULL, 0)) {
         return -1;
     }
     if (match_count == 0u) {
         return 0;
     }
-    if (matches == NULL || body_base == NULL) {
+    if (__builtin_expect(matches == NULL || body_base == NULL, 0)) {
         return -1;
     }
-    if (request_id_raw.len > 0u && request_id_raw.data == NULL) {
+    size_t rid_len = request_id_raw.len;
+    const char *rid_data = request_id_raw.data;
+    if (__builtin_expect(rid_len > 0u && rid_data == NULL, 0)) {
         return -1;
     }
+    size_t cap = w->batch_cap;
+    if (__builtin_expect(rid_len + 6u > cap, 0)) {
+        return -1;
+    }
+    uint8_t dirty = w->dirty_mask;
 
     for (size_t i = 0u; i < match_count; i++) {
         uint8_t s = matches[i].sink_idx;
-        if ((size_t)s >= (size_t)SINK_FILE_COUNT) {
+        if (__builtin_expect((size_t)s >= (size_t)SINK_FILE_COUNT, 0)) {
+            w->dirty_mask = dirty;
             return -1;
         }
-        if (w->fds[s] < 0 || w->batch_bufs[s] == NULL) {
+        char *bbuf = w->batch_bufs[s];
+        if (__builtin_expect(w->fds[s] < 0 || bbuf == NULL, 0)) {
+            w->dirty_mask = dirty;
             return -1;
         }
-        bytes_view_t raw_val;
-        raw_val.data = body_base + matches[i].val_off;
-        raw_val.len = (size_t)matches[i].val_len;
+        const char *val_data = body_base + matches[i].val_off;
+        size_t val_len = (size_t)matches[i].val_len;
 
-        char rule_buf[16];
-        size_t rule_len = format_u32_dec((uint32_t)matches[i].rule_idx, rule_buf);
-        if (request_id_raw.len > SIZE_MAX - (size_t)3u - rule_len ||
-            raw_val.len > SIZE_MAX - (size_t)3u - rule_len - request_id_raw.len) {
-            return -1;
-        }
-        size_t line_len = request_id_raw.len + (size_t)1u + rule_len +
-                          (size_t)1u + raw_val.len + (size_t)1u;
-        if (line_len > w->batch_cap) {
+        char rule_tab[8];
+        size_t rule_tab_len = format_rule_tabbed(matches[i].rule_idx, rule_tab);
+        size_t line_len = rid_len + rule_tab_len + val_len + (size_t)1u;
+        if (__builtin_expect(line_len > cap, 0)) {
+            w->dirty_mask = dirty;
             return -1;
         }
 
-        if (w->batch_len[s] > w->batch_cap - line_len) {
-            if (sink_write_dispatch(w, (size_t)s, w->batch_bufs[s], w->batch_len[s]) != 0) {
+        size_t cur_len = w->batch_len[s];
+        if (__builtin_expect(cur_len > cap - line_len, 0)) {
+            if (sink_write_dispatch(w, (size_t)s, bbuf, cur_len) != 0) {
+                w->dirty_mask = dirty;
                 return -1;
             }
-            w->batch_len[s] = 0u;
-            w->dirty_mask &= (uint8_t)~(1u << s);
+            cur_len = 0u;
+            dirty &= (uint8_t)~(1u << s);
         }
 
-        size_t written = format_line_into(w->batch_bufs[s] + w->batch_len[s],
-                                          request_id_raw,
-                                          rule_buf,
-                                          rule_len,
-                                          raw_val);
-        w->batch_len[s] += written;
-        w->dirty_mask |= (uint8_t)(1u << s);
+        char *dst = bbuf + cur_len;
+        if (rid_len > 0u) {
+            (void)memcpy(dst, rid_data, rid_len);
+            dst += rid_len;
+        }
+        (void)memcpy(dst, rule_tab, rule_tab_len);
+        dst += rule_tab_len;
+        if (val_len > 0u) {
+            (void)memcpy(dst, val_data, val_len);
+            dst += val_len;
+        }
+        *dst = '\n';
+
+        w->batch_len[s] = cur_len + line_len;
+        dirty |= (uint8_t)(1u << s);
     }
 
+    w->dirty_mask = dirty;
     return 0;
 }
 

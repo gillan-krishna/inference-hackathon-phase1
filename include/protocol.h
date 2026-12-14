@@ -75,8 +75,9 @@ typedef struct parsed_request {
     bytes_view_t model_family_raw;
     bytes_view_t model_version_raw;
     uint64_t entity_key;
-    bool has_request_id;
     double stub_output;
+    uint16_t ok_prefix_len;
+    bool has_request_id;
     sink_match_t matches[REQUEST_MAX_SINK_MATCHES];
     size_t match_count;
 } parsed_request_t;

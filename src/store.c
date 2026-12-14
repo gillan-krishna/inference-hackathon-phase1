@@ -71,15 +71,23 @@ static __attribute__((target("avx2"), noinline)) double sum_f32_le_avx2(const un
     size_t i = 0u;
     __m256d acc0 = _mm256_setzero_pd();
     __m256d acc1 = _mm256_setzero_pd();
+    __m256d acc2 = _mm256_setzero_pd();
+    __m256d acc3 = _mm256_setzero_pd();
+    for (; i + 16u <= count; i += 16u) {
+        float tmp[16];
+        (void)memcpy(tmp, p + (i * (size_t)4u), sizeof(tmp));
+        acc0 = _mm256_add_pd(acc0, _mm256_cvtps_pd(_mm_loadu_ps(tmp)));
+        acc1 = _mm256_add_pd(acc1, _mm256_cvtps_pd(_mm_loadu_ps(tmp + 4)));
+        acc2 = _mm256_add_pd(acc2, _mm256_cvtps_pd(_mm_loadu_ps(tmp + 8)));
+        acc3 = _mm256_add_pd(acc3, _mm256_cvtps_pd(_mm_loadu_ps(tmp + 12)));
+    }
     for (; i + 8u <= count; i += 8u) {
         float tmp[8];
         (void)memcpy(tmp, p + (i * (size_t)4u), sizeof(tmp));
-        __m128 vf0 = _mm_loadu_ps(tmp);
-        __m128 vf1 = _mm_loadu_ps(tmp + 4);
-        acc0 = _mm256_add_pd(acc0, _mm256_cvtps_pd(vf0));
-        acc1 = _mm256_add_pd(acc1, _mm256_cvtps_pd(vf1));
+        acc0 = _mm256_add_pd(acc0, _mm256_cvtps_pd(_mm_loadu_ps(tmp)));
+        acc1 = _mm256_add_pd(acc1, _mm256_cvtps_pd(_mm_loadu_ps(tmp + 4)));
     }
-    __m256d acc = _mm256_add_pd(acc0, acc1);
+    __m256d acc = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
     double lanes[4];
     _mm256_storeu_pd(lanes, acc);
     double sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
@@ -264,20 +272,20 @@ static int store_find_index(const entity_store_t *store,
             lo = (uint64_t)store->prefix_hi[bucket];
             hi = (uint64_t)store->prefix_hi[bucket + 1u];
         }
-        while (lo < hi) {
-            uint64_t mid = lo + ((hi - lo) >> 1u);
-            uint64_t mid_key = store->index_entries[mid].key;
-            if (mid_key == key) {
-                *out_idx = mid;
-                *out_offset = store->index_entries[mid].record_offset;
-                *out_found = true;
-                return 0;
-            }
-            if (mid_key < key) {
-                lo = mid + 1u;
-            } else {
-                hi = mid;
-            }
+        /* Branchless lower-bound binary search (CMOV, zero branch mispredictions). */
+        const store_index_entry_t *entries = store->index_entries;
+        uint64_t len = hi - lo;
+        while (len > 1u) {
+            uint64_t half = len >> 1u;
+            uint64_t mid = lo + half;
+            lo = (entries[mid].key <= key) ? mid : lo;
+            len -= half;
+        }
+        if (lo < hi && entries[lo].key == key) {
+            *out_idx = lo;
+            *out_offset = entries[lo].record_offset;
+            *out_found = true;
+            return 0;
         }
         *out_found = false;
         return 0;

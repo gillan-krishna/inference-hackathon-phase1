@@ -186,6 +186,7 @@ struct tr_worker {
     bool gso_enabled;
     bool tx_has_gso_cand;
     bool epoll_pwait2_unsupported;
+    uint32_t worker_fastmod_c;
     uint64_t rng_state;
 
     const server_config_t *cfg;
@@ -835,11 +836,11 @@ static void send_mmsg_range(tr_worker_t *w, uint32_t start, uint32_t count)
     }
 }
 
-static bool tx_same_peer(const tr_worker_t *w, uint32_t a, uint32_t b)
+static inline bool tx_same_peer(const tr_worker_t *w, uint32_t a, uint32_t b)
 {
-    socklen_t la = w->tx_msgs[a].msg_hdr.msg_namelen;
-    socklen_t lb = w->tx_msgs[b].msg_hdr.msg_namelen;
-    return (la == lb) && (memcmp(&w->tx_addrs[a], &w->tx_addrs[b], (size_t)la) == 0);
+    return w->tx_addrs[a].sin_addr.s_addr == w->tx_addrs[b].sin_addr.s_addr &&
+           w->tx_addrs[a].sin_port == w->tx_addrs[b].sin_port &&
+           w->tx_msgs[a].msg_hdr.msg_namelen == w->tx_msgs[b].msg_hdr.msg_namelen;
 }
 
 static void flush_tx_batch(tr_worker_t *w)
@@ -940,7 +941,11 @@ static void commit_tx_slot(tr_worker_t *w, const struct sockaddr *dst,
                            socklen_t dstlen, size_t len)
 {
     uint32_t idx = w->tx_count;
-    (void)memcpy(&w->tx_addrs[idx], dst, (size_t)dstlen);
+    if (__builtin_expect(dstlen == (socklen_t)sizeof(struct sockaddr_in), 1)) {
+        (void)memcpy(&w->tx_addrs[idx], dst, sizeof(struct sockaddr_in));
+    } else {
+        (void)memcpy(&w->tx_addrs[idx], dst, (size_t)dstlen);
+    }
     w->tx_iovs[idx].iov_len = len;
     w->tx_msgs[idx].msg_hdr.msg_namelen = dstlen;
     w->tx_msgs[idx].msg_len = 0u;
@@ -1262,13 +1267,19 @@ static void encode_scid(tr_worker_t *w, tr_conn_slot_t *slot,
     }
 }
 
+static inline uint32_t fastmod_u8(uint8_t x, uint32_t d, uint32_t fastmod_c)
+{
+    uint32_t q = (uint32_t)(((uint64_t)x * (uint64_t)fastmod_c) >> 32u);
+    return (uint32_t)x - (q * d);
+}
+
 static tr_conn_slot_t *lookup_slot_by_scid(tr_worker_t *w, const uint8_t *dcid, size_t dcidlen)
 {
     if (dcidlen != TR_SERVER_SCIDLEN) {
         return NULL;
     }
     if (w->worker_count > 1u && w->worker_count <= 256u &&
-        ((uint32_t)dcid[0] % w->worker_count) != w->worker_id) {
+        fastmod_u8(dcid[0], w->worker_count, w->worker_fastmod_c) != w->worker_id) {
         return NULL;
     }
     uint32_t obf = (uint32_t)dcid[1] | ((uint32_t)dcid[2] << 8);
@@ -1306,23 +1317,42 @@ static nghttp3_nv make_nv(const char *name, size_t namelen,
 
 static size_t format_size_dec(char *dst, size_t v)
 {
-    if (v < 10u) {
-        dst[0] = (char)('0' + (int)v);
-        dst[1] = '\0';
-        return 1u;
-    }
+    static const char k_dec2[200] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+
     if (v < 100u) {
-        dst[0] = (char)('0' + (int)(v / 10u));
-        dst[1] = (char)('0' + (int)(v % 10u));
+        if (v < 10u) {
+            dst[0] = (char)('0' + (int)v);
+            dst[1] = '\0';
+            return 1u;
+        }
+        size_t o = v * 2u;
+        dst[0] = k_dec2[o];
+        dst[1] = k_dec2[o + 1u];
         dst[2] = '\0';
         return 2u;
     }
-    if (v < 1000u) {
-        dst[0] = (char)('0' + (int)(v / 100u));
-        dst[1] = (char)('0' + (int)((v / 10u) % 10u));
-        dst[2] = (char)('0' + (int)(v % 10u));
-        dst[3] = '\0';
-        return 3u;
+    if (v < 10000u) {
+        size_t hi = v / 100u;
+        size_t lo = (v - hi * 100u) * 2u;
+        if (hi < 10u) {
+            dst[0] = (char)('0' + (int)hi);
+            dst[1] = k_dec2[lo];
+            dst[2] = k_dec2[lo + 1u];
+            dst[3] = '\0';
+            return 3u;
+        }
+        size_t ho = hi * 2u;
+        dst[0] = k_dec2[ho];
+        dst[1] = k_dec2[ho + 1u];
+        dst[2] = k_dec2[lo];
+        dst[3] = k_dec2[lo + 1u];
+        dst[4] = '\0';
+        return 4u;
     }
     char tmp[24];
     size_t n = 0u;
@@ -1639,7 +1669,13 @@ static int h3_recv_data_cb(nghttp3_conn *conn, int64_t stream_id,
     }
 
     size_t needed = st->req_len + datalen;
-    if (needed > st->req_cap) {
+    size_t reserve = needed;
+    if (st->req_len == 0u && st->has_cl &&
+        st->content_length > (uint64_t)TR_SMALL_REQ_CAP &&
+        st->content_length <= (uint64_t)INFER_BODY_MAX_BYTES) {
+        reserve = (size_t)st->content_length;
+    }
+    if (reserve > st->req_cap) {
         int32_t slab_idx = acquire_large_slab(w);
         if (slab_idx < 0) {
             static const char msg_503[] = "{\"request_id\":null,\"error\":\"server busy\"}";
@@ -1739,18 +1775,18 @@ static int h3_recv_header_cb(nghttp3_conn *conn, int64_t stream_id,
 
     nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
     if (token == (int32_t)NGHTTP3_QPACK_TOKEN__METHOD) {
-        if (v.len == 3u && memcmp(v.base, "GET", 3u) == 0) {
-            st->method = TR_METHOD_GET;
-        } else if (v.len == 4u && memcmp(v.base, "POST", 4u) == 0) {
+        if (__builtin_expect(v.len == 4u && memcmp(v.base, "POST", 4u) == 0, 1)) {
             st->method = TR_METHOD_POST;
+        } else if (v.len == 3u && memcmp(v.base, "GET", 3u) == 0) {
+            st->method = TR_METHOD_GET;
         } else {
             st->method = TR_METHOD_OTHER;
         }
     } else if (token == (int32_t)NGHTTP3_QPACK_TOKEN__PATH) {
-        if (v.len == 8u && memcmp(v.base, "/healthz", 8u) == 0) {
-            st->path_kind = TR_PATH_HEALTHZ;
-        } else if (v.len == 9u && memcmp(v.base, "/v1/infer", 9u) == 0) {
+        if (__builtin_expect(v.len == 9u && memcmp(v.base, "/v1/infer", 9u) == 0, 1)) {
             st->path_kind = TR_PATH_INFER;
+        } else if (v.len == 8u && memcmp(v.base, "/healthz", 8u) == 0) {
+            st->path_kind = TR_PATH_HEALTHZ;
         } else {
             st->path_kind = TR_PATH_OTHER;
         }
@@ -3193,6 +3229,9 @@ int transport_run(const transport_deps_t *deps)
         tr_worker_t *w = &workers[i];
         w->worker_id = i;
         w->worker_count = worker_count;
+        w->worker_fastmod_c = (worker_count > 1u)
+                                  ? (uint32_t)((UINT64_C(0x100000000) / (uint64_t)worker_count) + 1u)
+                                  : 0u;
         w->cpu_id = cpu_ids[i % cpu_count];
         w->cfg = cfg;
         w->manifest = deps->manifest;
