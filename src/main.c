@@ -26,8 +26,8 @@
 #define MAIN_MANIFEST_ARENA_BYTES ((size_t)262144u)
 #define MAIN_MANIFEST_SLOTS 4u
 
-static volatile sig_atomic_t g_stop_flag = 0;
-static volatile sig_atomic_t g_reload_flag = 0;
+static _Alignas(64) volatile sig_atomic_t g_stop_flag = 0;
+static _Alignas(64) volatile sig_atomic_t g_reload_flag = 0;
 static int g_reload_pipe[2] = { -1, -1 };
 
 static void handle_signal(int sig)
@@ -56,7 +56,7 @@ typedef struct manifest_reloader {
     manifest_t *slots[MAIN_MANIFEST_SLOTS];
     void *arenas[MAIN_MANIFEST_SLOTS];
     uint32_t current_idx;
-    const manifest_t *active;
+    _Alignas(64) const manifest_t *active;
 } manifest_reloader_t;
 
 static const manifest_t *reload_manifest_cb(void *ctx)

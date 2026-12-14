@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/futex.h>
@@ -26,7 +27,7 @@
 
 #define SINK_MAX_SLOTS 1024u
 #define SINK_BATCH_CAP (SINK_MAX_SLOTS + 1u)
-#define SINK_COALESCE_CAP ((size_t)65536u)
+#define SINK_IOV_BATCH 128u
 #define SINK_SPIN_ITERS 128u
 
 /* Sequence states offset from slot->ticket (monotonic multiple of 4). */
@@ -40,18 +41,21 @@ typedef struct sink_slot {
     uint32_t ticket;
     struct sink_slot *next;
     struct sink_slot *handoff;
-    const char *buf;
-    size_t len;
+    char *buf;
     uint64_t dev;
     uint64_t ino;
-    int fd;
-    int rc;
+    uint32_t len;
+    int32_t fd;
+    int8_t rc;
+    uint8_t pad[7];
 } sink_slot_t;
+
+_Static_assert(sizeof(sink_slot_t) == 64u, "sink_slot_t must be 64 bytes (1 cache line)");
 
 typedef struct sink_combiner {
     _Alignas(64) sink_slot_t *head;
     _Alignas(64) sink_slot_t *batch[SINK_BATCH_CAP];
-    _Alignas(64) char coalesce_buf[SINK_COALESCE_CAP];
+    _Alignas(64) struct iovec iovs[SINK_IOV_BATCH];
 } sink_combiner_t;
 
 /*
@@ -114,6 +118,32 @@ static int write_all_fd(int fd, const char *buf, size_t len) {
     return 0;
 }
 
+static int writev_all_fd(int fd, struct iovec *iov, int iovcnt) {
+    int idx = 0;
+    while (idx < iovcnt) {
+        ssize_t rc = writev(fd, iov + idx, iovcnt - idx);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (rc == 0) {
+            return -1;
+        }
+        size_t adv = (size_t)rc;
+        while (idx < iovcnt && adv >= iov[idx].iov_len) {
+            adv -= iov[idx].iov_len;
+            idx++;
+        }
+        if (idx < iovcnt && adv > 0u) {
+            iov[idx].iov_base = (char *)iov[idx].iov_base + adv;
+            iov[idx].iov_len -= adv;
+        }
+    }
+    return 0;
+}
+
 static size_t sink_collect_chain_fifo(sink_slot_t *node,
                                       sink_slot_t *stop,
                                       sink_slot_t **dst,
@@ -135,24 +165,28 @@ static size_t sink_collect_chain_fifo(sink_slot_t *node,
 static bool sink_entry_coalescible(const sink_slot_t *entry) {
     return entry != NULL &&
            entry->len > 0u &&
-           entry->len <= SINK_COALESCE_CAP &&
            (entry->dev != 0u || entry->ino != 0u);
 }
 
 static void sink_flush_run(sink_combiner_t *comb,
                            size_t run_start,
                            size_t run_end,
-                           size_t run_len,
                            int run_fd) {
     if (run_end <= run_start) {
         return;
     }
-    int run_rc = 0;
-    if (run_end - run_start == 1u) {
+    size_t n = run_end - run_start;
+    int8_t run_rc = 0;
+    if (n == 1u) {
         sink_slot_t *only = comb->batch[run_start];
-        run_rc = write_all_fd(run_fd, only->buf, only->len);
+        run_rc = (write_all_fd(run_fd, only->buf, (size_t)only->len) == 0) ? (int8_t)0 : (int8_t)-1;
     } else {
-        run_rc = write_all_fd(run_fd, comb->coalesce_buf, run_len);
+        for (size_t k = 0u; k < n; k++) {
+            sink_slot_t *e = comb->batch[run_start + k];
+            comb->iovs[k].iov_base = e->buf;
+            comb->iovs[k].iov_len = (size_t)e->len;
+        }
+        run_rc = (writev_all_fd(run_fd, comb->iovs, (int)n) == 0) ? (int8_t)0 : (int8_t)-1;
     }
     for (size_t k = run_start; k < run_end; k++) {
         comb->batch[k]->rc = run_rc;
@@ -162,13 +196,13 @@ static void sink_flush_run(sink_combiner_t *comb,
 static void sink_exec_batch(sink_combiner_t *comb, size_t count) {
     if (count == 1u) {
         sink_slot_t *only = comb->batch[0];
-        only->rc = write_all_fd(only->fd, only->buf, only->len);
+        only->rc = (write_all_fd((int)only->fd, only->buf, (size_t)only->len) == 0)
+                       ? (int8_t)0 : (int8_t)-1;
         return;
     }
 
     size_t run_start = 0u;
     size_t run_end = 0u;
-    size_t run_len = 0u;
     uint64_t run_dev = 0u;
     uint64_t run_ino = 0u;
     int run_fd = -1;
@@ -181,36 +215,29 @@ static void sink_exec_batch(sink_combiner_t *comb, size_t count) {
             if (can_coal &&
                 entry->dev == run_dev &&
                 entry->ino == run_ino &&
-                run_len <= SINK_COALESCE_CAP - entry->len) {
-                if (run_end - run_start == 1u) {
-                    const sink_slot_t *first = comb->batch[run_start];
-                    (void)memcpy(comb->coalesce_buf, first->buf, first->len);
-                }
-                (void)memcpy(comb->coalesce_buf + run_len, entry->buf, entry->len);
-                run_len += entry->len;
+                (run_end - run_start) < (size_t)SINK_IOV_BATCH) {
                 run_end = idx + 1u;
                 continue;
             }
-            sink_flush_run(comb, run_start, run_end, run_len, run_fd);
+            sink_flush_run(comb, run_start, run_end, run_fd);
             run_start = 0u;
             run_end = 0u;
-            run_len = 0u;
         }
 
         if (can_coal) {
             run_start = idx;
             run_end = idx + 1u;
-            run_len = entry->len;
             run_dev = entry->dev;
             run_ino = entry->ino;
-            run_fd = entry->fd;
+            run_fd = (int)entry->fd;
         } else {
-            entry->rc = write_all_fd(entry->fd, entry->buf, entry->len);
+            entry->rc = (write_all_fd((int)entry->fd, entry->buf, (size_t)entry->len) == 0)
+                            ? (int8_t)0 : (int8_t)-1;
         }
     }
 
     if (run_end > run_start) {
-        sink_flush_run(comb, run_start, run_end, run_len, run_fd);
+        sink_flush_run(comb, run_start, run_end, run_fd);
     }
 }
 
@@ -234,10 +261,14 @@ static int sink_submit_and_flush(size_t sink_idx,
                                  int fd,
                                  uint64_t dev,
                                  uint64_t ino,
-                                 const char *buf,
+                                 char *buf,
                                  size_t len) {
     sink_combiner_t *comb = &g_sink_comb[sink_idx];
     sink_slot_t *sentinel = &g_sink_sentinels[sink_idx];
+
+    if (len > (size_t)UINT32_MAX) {
+        return write_all_fd(fd, buf, len);
+    }
 
     bool overflow = false;
     sink_slot_t *slot = sink_acquire_thread_slot(&overflow);
@@ -252,10 +283,10 @@ static int sink_submit_and_flush(size_t sink_idx,
     slot->next = NULL;
     slot->handoff = NULL;
     slot->buf = buf;
-    slot->len = len;
     slot->dev = dev;
     slot->ino = ino;
-    slot->fd = fd;
+    slot->len = (uint32_t)len;
+    slot->fd = (int32_t)fd;
     slot->rc = 0;
     __atomic_store_n(&slot->seq, ticket + SINK_SEQ_PENDING, __ATOMIC_RELAXED);
 
@@ -393,7 +424,7 @@ static int sink_submit_and_flush(size_t sink_idx,
     return self_rc;
 }
 
-static int sink_write_dispatch(const sink_writer_t *w, size_t sink_idx, const char *buf, size_t len) {
+static int sink_write_dispatch(const sink_writer_t *w, size_t sink_idx, char *buf, size_t len) {
     if (!w->use_lock) {
         return write_all_fd(w->fds[sink_idx], buf, len);
     }
@@ -551,6 +582,7 @@ void sink_writer_close(sink_writer_t *w) {
 
 int sink_stage_matches(sink_writer_t *w,
                        bytes_view_t request_id_raw,
+                       const char *body_base,
                        const sink_match_t *matches,
                        size_t match_count) {
     if (w == NULL) {
@@ -559,7 +591,7 @@ int sink_stage_matches(sink_writer_t *w,
     if (match_count == 0u) {
         return 0;
     }
-    if (matches == NULL) {
+    if (matches == NULL || body_base == NULL) {
         return -1;
     }
     if (request_id_raw.len > 0u && request_id_raw.data == NULL) {
@@ -574,18 +606,18 @@ int sink_stage_matches(sink_writer_t *w,
         if (w->fds[s] < 0 || w->batch_bufs[s] == NULL) {
             return -1;
         }
-        if (matches[i].raw_value.len > 0u && matches[i].raw_value.data == NULL) {
-            return -1;
-        }
+        bytes_view_t raw_val;
+        raw_val.data = body_base + matches[i].val_off;
+        raw_val.len = (size_t)matches[i].val_len;
 
         char rule_buf[16];
-        size_t rule_len = format_u32_dec(matches[i].rule_idx, rule_buf);
+        size_t rule_len = format_u32_dec((uint32_t)matches[i].rule_idx, rule_buf);
         if (request_id_raw.len > SIZE_MAX - (size_t)3u - rule_len ||
-            matches[i].raw_value.len > SIZE_MAX - (size_t)3u - rule_len - request_id_raw.len) {
+            raw_val.len > SIZE_MAX - (size_t)3u - rule_len - request_id_raw.len) {
             return -1;
         }
         size_t line_len = request_id_raw.len + (size_t)1u + rule_len +
-                          (size_t)1u + matches[i].raw_value.len + (size_t)1u;
+                          (size_t)1u + raw_val.len + (size_t)1u;
         if (line_len > w->batch_cap) {
             return -1;
         }
@@ -602,7 +634,7 @@ int sink_stage_matches(sink_writer_t *w,
                                           request_id_raw,
                                           rule_buf,
                                           rule_len,
-                                          matches[i].raw_value);
+                                          raw_val);
         w->batch_len[s] += written;
         w->dirty_mask |= (uint8_t)(1u << s);
     }

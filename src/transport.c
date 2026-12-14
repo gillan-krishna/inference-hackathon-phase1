@@ -88,6 +88,7 @@ typedef struct tr_stream_ctx {
     struct tr_stream_ctx *conn_next;
     struct tr_stream_ctx *conn_prev;
     uint32_t stream_idx;
+    uint32_t stream_gen;
     uint32_t next_free;
 
     uint8_t *req_buf;
@@ -127,7 +128,7 @@ struct tr_conn_slot {
     ngtcp2_crypto_conn_ref conn_ref;
     ngtcp2_ccerr last_error;
     ngtcp2_cid odcid;
-    struct sockaddr_storage peer_addr;
+    struct sockaddr_in peer_addr;
     socklen_t peer_addrlen;
 
     tr_stream_ctx_t *streams_head;
@@ -172,11 +173,13 @@ typedef struct tr_pending_resp {
     uint32_t slot_idx;
     uint32_t gen;
     uint32_t stream_idx;
-    int64_t stream_id;
+    uint32_t stream_gen;
 } tr_pending_resp_t;
 
+_Static_assert(sizeof(tr_pending_resp_t) == 16u, "tr_pending_resp_t must be 16 bytes");
+
 struct tr_worker {
-    uint32_t worker_id;
+    _Alignas(64) uint32_t worker_id;
     uint32_t worker_count;
     uint32_t cpu_id;
     uint16_t scid_xor;
@@ -247,12 +250,15 @@ struct tr_worker {
 
     struct mmsghdr tx_msgs[TR_IO_BATCH];
     struct iovec tx_iovs[TR_IO_BATCH];
-    struct sockaddr_storage tx_addrs[TR_IO_BATCH];
+    struct sockaddr_in tx_addrs[TR_IO_BATCH];
     uint8_t *tx_bufs;
     uint32_t tx_count;
 
     uint8_t vn_buf[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
 };
+
+_Static_assert((sizeof(tr_worker_t) % 64u) == 0u,
+               "tr_worker_t must be a multiple of 64 bytes to prevent false sharing");
 
 static uint64_t monotonic_ns(void)
 {
@@ -725,6 +731,7 @@ static tr_stream_ctx_t *acquire_stream(tr_worker_t *w, tr_conn_slot_t *slot, int
         idx = w->stream_alloc_count;
         w->stream_alloc_count++;
         w->streams[idx].stream_idx = idx;
+        w->streams[idx].stream_gen = 1u;
     } else {
         return NULL;
     }
@@ -791,6 +798,7 @@ static void release_stream(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t
     }
 
     st->in_use = false;
+    st->stream_gen++;
     st->owner = NULL;
     st->next_free = w->stream_free_head;
     w->stream_free_head = st->stream_idx;
@@ -946,7 +954,7 @@ static void queue_tx_packet(tr_worker_t *w, const struct sockaddr *dst,
                             socklen_t dstlen, const uint8_t *data, size_t len)
 {
     if (len == 0u || len > TR_TX_PKT_CAP || dstlen == 0u ||
-        (size_t)dstlen > sizeof(struct sockaddr_storage)) {
+        (size_t)dstlen > sizeof(struct sockaddr_in)) {
         return;
     }
     if (w->tx_count >= TR_IO_BATCH) {
@@ -1472,7 +1480,7 @@ static void flush_pending_responses(tr_worker_t *w)
                                   ? &w->streams[pr->stream_idx]
                                   : NULL;
         if (st == NULL || !st->in_use || st->owner != slot ||
-            st->stream_id != pr->stream_id || st->resp_submitted) {
+            st->stream_gen != pr->stream_gen || st->resp_submitted) {
             continue;
         }
         if (!sink_ok) {
@@ -1501,7 +1509,7 @@ static int queue_pending_response(tr_worker_t *w, tr_conn_slot_t *slot, tr_strea
     pr->slot_idx = slot->slot_idx;
     pr->gen = slot->gen;
     pr->stream_idx = st->stream_idx;
-    pr->stream_id = st->stream_id;
+    pr->stream_gen = st->stream_gen;
     w->pending_resp_count++;
     return 0;
 }
@@ -1554,7 +1562,7 @@ static int handle_infer_request(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_
             st->resp_status = 200u;
 
             if (parsed->match_count > 0u) {
-                if (sink_stage_matches(&w->sinks, parsed->request_id_raw,
+                if (sink_stage_matches(&w->sinks, parsed->request_id_raw, parsed->body_base,
                                        parsed->matches, parsed->match_count) != 0) {
                     static const char msg_500[] = "{\"request_id\":null,\"error\":\"sink error\"}";
                     release_req_large_slab(w, st);
@@ -2326,6 +2334,10 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
         return NULL;
     }
 
+    if ((size_t)remote_addrlen > sizeof(slot->peer_addr)) {
+        destroy_conn_slot(w, slot);
+        return NULL;
+    }
     (void)memcpy(&slot->peer_addr, remote_addr, (size_t)remote_addrlen);
     slot->peer_addrlen = remote_addrlen;
 
@@ -2614,7 +2626,7 @@ static void flush_dirty_conn(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t now)
         }
 
         if (ps.path.remote.addrlen > 0u &&
-            (size_t)ps.path.remote.addrlen <= sizeof(struct sockaddr_storage)) {
+            (size_t)ps.path.remote.addrlen <= sizeof(struct sockaddr_in)) {
             commit_tx_slot(w, ps.path.remote.addr, ps.path.remote.addrlen, (size_t)nwrite);
         }
     }
@@ -2700,14 +2712,17 @@ static int worker_epoll_wait(tr_worker_t *w, struct epoll_event *events,
 static inline void refresh_worker_manifest(tr_worker_t *w)
 {
     if (__builtin_expect(w->reload_flag != NULL &&
-                         __atomic_load_n(w->reload_flag, __ATOMIC_ACQUIRE) != 0, 0)) {
+                         __atomic_load_n(w->reload_flag, __ATOMIC_RELAXED) != 0, 0)) {
         if (w->reload_fn != NULL) {
             w->manifest = w->reload_fn(w->reload_ctx);
         }
         return;
     }
     if (w->active_manifest != NULL) {
-        w->manifest = __atomic_load_n(w->active_manifest, __ATOMIC_ACQUIRE);
+        const manifest_t *cur = __atomic_load_n(w->active_manifest, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(cur != w->manifest, 0)) {
+            w->manifest = cur;
+        }
     }
 }
 
