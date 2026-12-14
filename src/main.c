@@ -18,6 +18,7 @@
 #include <string.h>
 
 #ifdef __linux__
+#include <fcntl.h>
 #include <sched.h>
 #include <unistd.h>
 #endif
@@ -26,8 +27,9 @@
 #define MAIN_MANIFEST_ARENA_BYTES ((size_t)262144u)
 #define MAIN_MANIFEST_SLOTS 4u
 
-static volatile sig_atomic_t g_stop_flag = 0;
-static volatile sig_atomic_t g_reload_flag = 0;
+static _Alignas(64) volatile sig_atomic_t g_stop_flag = 0;
+static _Alignas(64) volatile sig_atomic_t g_reload_flag = 0;
+static int g_reload_pipe[2] = { -1, -1 };
 
 static void handle_signal(int sig)
 {
@@ -39,6 +41,14 @@ static void handle_sighup(int sig)
 {
     (void)sig;
     __atomic_store_n(&g_reload_flag, 1, __ATOMIC_RELEASE);
+#ifdef __linux__
+    int wfd = g_reload_pipe[1];
+    if (wfd >= 0) {
+        char b = 1;
+        ssize_t ignored = write(wfd, &b, 1u);
+        (void)ignored;
+    }
+#endif
 }
 
 typedef struct manifest_reloader {
@@ -47,7 +57,7 @@ typedef struct manifest_reloader {
     manifest_t *slots[MAIN_MANIFEST_SLOTS];
     void *arenas[MAIN_MANIFEST_SLOTS];
     uint32_t current_idx;
-    const manifest_t *active;
+    _Alignas(64) const manifest_t *active;
 } manifest_reloader_t;
 
 static const manifest_t *reload_manifest_cb(void *ctx)
@@ -296,6 +306,13 @@ int main(void)
         store_opened = true;
     }
 
+#ifdef __linux__
+    if (pipe2(g_reload_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        g_reload_pipe[0] = -1;
+        g_reload_pipe[1] = -1;
+    }
+#endif
+
     transport_deps_t deps;
     deps.cfg = &cfg;
     deps.manifest = reloader.slots[0];
@@ -306,8 +323,20 @@ int main(void)
     deps.active_manifest = &reloader.active;
     deps.reload_fn = reload_manifest_cb;
     deps.reload_ctx = &reloader;
+    deps.reload_wake_fd = g_reload_pipe[0];
 
     int rc = transport_run(&deps);
+
+#ifdef __linux__
+    if (g_reload_pipe[0] >= 0) {
+        (void)close(g_reload_pipe[0]);
+        g_reload_pipe[0] = -1;
+    }
+    if (g_reload_pipe[1] >= 0) {
+        (void)close(g_reload_pipe[1]);
+        g_reload_pipe[1] = -1;
+    }
+#endif
 
     if (store_opened) {
         store_close(store);

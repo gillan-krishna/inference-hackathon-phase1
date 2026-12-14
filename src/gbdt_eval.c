@@ -861,38 +861,58 @@ void gbdt_predict(const gbdt_model_t *m, const double *features, double *out_pre
 #define GBDT_SHARD_MIN_TREES   1024u
 #define GBDT_SHARD_MIN_FB      512u
 #define GBDT_SHARD_MIN_QS_BLKS 8u
+#define GBDT_SHARD_SPIN_ITERS  2048u
 
 #define GBDT_JOB_XGB 0u
 #define GBDT_JOB_NUM 1u
 #define GBDT_JOB_FB  2u
 #define GBDT_JOB_QS  3u
 
-struct gbdt_shard_pool {
-    _Alignas(64) _Atomic uint32_t busy;
-    _Alignas(64) _Atomic uint32_t gen;
-    _Alignas(64) _Atomic uint32_t done_count;
-    _Alignas(64) _Atomic uint32_t sleeping;
-    _Alignas(64) _Atomic uint32_t stop;
+/*
+ * Per-helper completion + partial-sum slot (64B-aligned, zero false sharing).
+ * Packing done_gen with partials[0..6] in the first 64B cache line delivers
+ * both completion and scalar/<=7-class partial sums in a single L3 line transfer
+ * with zero LOCK RMW contention between helpers.
+ */
+typedef struct gbdt_shard_slot {
+    _Alignas(64) _Atomic uint32_t done_gen;
+    uint32_t pad0;
+    double partials[GBDT_MAX_CLASSES];
+} gbdt_shard_slot_t;
 
-    uint32_t num_helpers;
-    uint32_t job_k;
+_Static_assert((sizeof(gbdt_shard_slot_t) % 64u) == 0u,
+               "gbdt_shard_slot_t must be 64-byte aligned to avoid false sharing");
+
+struct gbdt_shard_pool {
+    /* Cache line 0: contention-checked lease flag (read-only pre-check before CAS). */
+    _Alignas(64) _Atomic uint32_t busy;
+
+    /* Cache line 1: spun-on generation / futex word (isolated from job writes). */
+    _Alignas(64) _Atomic uint32_t gen;
+
+    /* Cache line 2: compact 32B job descriptor (fits in 1 line, written contention-free before gen++). */
+    _Alignas(64) uint32_t job_chunk;
+    uint32_t job_total;
     uint8_t job_kind;
     uint8_t job_uniform_miss;
-    uint8_t job_use_f32_cmp;
+    uint8_t stop_flag;
     uint8_t pad0;
     const gbdt_model_t *job_model;
-    const float *job_f32;
-    const double *job_f64;
-    uint32_t job_starts[GBDT_MAX_SHARDS + 1u];
+    const void *job_feats;
 
+    /* Cache line 3: futex sleep counter (isolated from busy, gen & job descriptor). */
+    _Alignas(64) _Atomic uint32_t sleeping;
+
+    /* Cold init-only metadata. */
+    _Alignas(64) uint32_t num_helpers;
     pthread_t threads[GBDT_MAX_SHARD_HELPERS];
-    uint32_t helper_ids[GBDT_MAX_SHARD_HELPERS];
     struct {
         gbdt_shard_pool_t *pool;
-        uint32_t shard_idx;
+        uint32_t helper_idx;
     } args[GBDT_MAX_SHARD_HELPERS];
 
-    _Alignas(64) double partials[GBDT_MAX_SHARDS][GBDT_MAX_CLASSES];
+    /* Per-helper output slots (only helpers 0..GBDT_MAX_SHARD_HELPERS-1; no unused slot 0). */
+    gbdt_shard_slot_t slots[GBDT_MAX_SHARD_HELPERS];
 };
 
 static inline void gbdt_cpu_relax(void)
@@ -918,18 +938,20 @@ static void *gbdt_shard_helper_main(void *arg)
 {
     typedef struct {
         gbdt_shard_pool_t *pool;
-        uint32_t shard_idx;
+        uint32_t helper_idx;
     } helper_arg_t;
 
     const helper_arg_t *ha = (const helper_arg_t *)arg;
     gbdt_shard_pool_t *pool = ha->pool;
-    uint32_t sidx = ha->shard_idx;
+    uint32_t hidx = ha->helper_idx;
+    uint32_t sidx = hidx + 1u;
+    gbdt_shard_slot_t *slot = &pool->slots[hidx];
     uint32_t local_gen = 0u;
 
     for (;;) {
         uint32_t g = atomic_load_explicit(&pool->gen, memory_order_acquire);
         if (g == local_gen) {
-            for (uint32_t spin = 0u; spin < 2048u; spin++) {
+            for (uint32_t spin = 0u; spin < GBDT_SHARD_SPIN_ITERS; spin++) {
                 gbdt_cpu_relax();
                 g = atomic_load_explicit(&pool->gen, memory_order_acquire);
                 if (g != local_gen) {
@@ -948,39 +970,54 @@ static void *gbdt_shard_helper_main(void *arg)
         }
         local_gen = g;
 
-        if (atomic_load_explicit(&pool->stop, memory_order_acquire) != 0u) {
+        if (pool->stop_flag != 0u) {
             break;
         }
 
         const gbdt_model_t *m = pool->job_model;
-        uint32_t k = pool->job_k;
-        double *pm = pool->partials[sidx];
+        uint32_t k = m->num_classes;
+        if (k > GBDT_MAX_CLASSES) {
+            k = GBDT_MAX_CLASSES;
+        }
+        double *pm = slot->partials;
         for (uint32_t c = 0u; c < k; c++) {
             pm[c] = 0.0;
         }
 
-        uint32_t start = pool->job_starts[sidx];
-        uint32_t end = pool->job_starts[sidx + 1u];
+        uint32_t chunk = pool->job_chunk;
+        uint32_t total = pool->job_total;
+        uint32_t start = sidx * chunk;
+        if (start > total) {
+            start = total;
+        }
+        uint32_t end = (sidx == pool->num_helpers) ? total : (start + chunk);
+        if (end > total) {
+            end = total;
+        }
         if (end > start) {
             uint32_t cnt = end - start;
-            if (pool->job_kind == GBDT_JOB_XGB) {
-                eval_xgb_trees_8b(&m->xgb_trees[start], cnt, pool->job_f32, pm);
-            } else if (pool->job_kind == GBDT_JOB_NUM) {
-                eval_num_trees(&m->num_trees[start], cnt, pool->job_f64,
-                               pool->job_use_f32_cmp != 0u, pool->job_uniform_miss, pm);
-            } else if (pool->job_kind == GBDT_JOB_FB) {
+            uint8_t kind = pool->job_kind;
+            if (kind == GBDT_JOB_XGB) {
+                eval_xgb_trees_8b(&m->xgb_trees[start], cnt,
+                                  (const float *)pool->job_feats, pm);
+            } else if (kind == GBDT_JOB_NUM) {
+                eval_num_trees(&m->num_trees[start], cnt,
+                               (const double *)pool->job_feats,
+                               m->use_f32_cmp, pool->job_uniform_miss, pm);
+            } else if (kind == GBDT_JOB_FB) {
                 eval_fallback_trees_8way(&m->fallback_trees[start], cnt,
-                                         m->cat_bitsets, pool->job_f64,
-                                         pool->job_use_f32_cmp != 0u, pm);
+                                         m->cat_bitsets,
+                                         (const double *)pool->job_feats,
+                                         m->use_f32_cmp, pm);
             } else {
+                const double *f64 = (const double *)pool->job_feats;
                 for (uint32_t b = start; b < end; b++) {
-                    eval_qs_block(&m->qs_blocks[b], pool->job_f64,
-                                  pool->job_use_f32_cmp != 0u, pm);
+                    eval_qs_block(&m->qs_blocks[b], f64, m->use_f32_cmp, pm);
                 }
             }
         }
 
-        (void)atomic_fetch_add_explicit(&pool->done_count, 1u, memory_order_release);
+        atomic_store_explicit(&slot->done_gen, local_gen, memory_order_release);
     }
 
     return NULL;
@@ -1001,14 +1038,16 @@ gbdt_shard_pool_t *gbdt_shard_pool_create(uint32_t num_helpers)
     (void)memset(pool, 0, sizeof(*pool));
     atomic_init(&pool->busy, 0u);
     atomic_init(&pool->gen, 0u);
-    atomic_init(&pool->done_count, 0u);
     atomic_init(&pool->sleeping, 0u);
-    atomic_init(&pool->stop, 0u);
+    for (uint32_t h = 0u; h < GBDT_MAX_SHARD_HELPERS; h++) {
+        atomic_init(&pool->slots[h].done_gen, 0u);
+    }
 
+    pool->num_helpers = num_helpers;
     uint32_t started = 0u;
     for (uint32_t h = 0u; h < num_helpers; h++) {
         pool->args[h].pool = pool;
-        pool->args[h].shard_idx = h + 1u;
+        pool->args[h].helper_idx = h;
         if (pthread_create(&pool->threads[h], NULL, gbdt_shard_helper_main, &pool->args[h]) != 0) {
             break;
         }
@@ -1026,13 +1065,90 @@ void gbdt_shard_pool_destroy(gbdt_shard_pool_t *pool)
     if (pool == NULL || pool->num_helpers == 0u) {
         return;
     }
-    atomic_store_explicit(&pool->stop, 1u, memory_order_release);
+    pool->stop_flag = 1u;
     (void)atomic_fetch_add_explicit(&pool->gen, 1u, memory_order_acq_rel);
     gbdt_futex_wake_all(&pool->gen);
     for (uint32_t h = 0u; h < pool->num_helpers; h++) {
         (void)pthread_join(pool->threads[h], NULL);
     }
     pool->num_helpers = 0u;
+}
+
+static inline bool gbdt_shard_try_acquire(gbdt_shard_pool_t *pool)
+{
+    /* Read-only pre-check prevents RFO cache-line bouncing when pool is already busy. */
+    if (atomic_load_explicit(&pool->busy, memory_order_relaxed) != 0u) {
+        return false;
+    }
+    uint32_t expected = 0u;
+    return atomic_compare_exchange_strong_explicit(&pool->busy, &expected, 1u,
+                                                   memory_order_acquire, memory_order_relaxed);
+}
+
+static inline void gbdt_shard_collect_and_release(gbdt_shard_pool_t *pool,
+                                                  uint32_t target_gen,
+                                                  uint32_t k,
+                                                  double *margins)
+{
+    uint32_t nh = pool->num_helpers;
+    for (uint32_t h = 0u; h < nh; h++) {
+        gbdt_shard_slot_t *slot = &pool->slots[h];
+        while (atomic_load_explicit(&slot->done_gen, memory_order_acquire) != target_gen) {
+            gbdt_cpu_relax();
+        }
+        const double *pm = slot->partials;
+        for (uint32_t c = 0u; c < k; c++) {
+            margins[c] += pm[c];
+        }
+    }
+    atomic_store_explicit(&pool->busy, 0u, memory_order_release);
+}
+
+void gbdt_predict_sharded_f32(const gbdt_model_t *m,
+                              const float *features_f32,
+                              double *out_preds,
+                              gbdt_shard_pool_t *pool)
+{
+    if (m == NULL || features_f32 == NULL || out_preds == NULL || m->num_classes == 0u) {
+        return;
+    }
+
+    uint32_t k = m->num_classes;
+    if (k > GBDT_MAX_CLASSES) {
+        k = GBDT_MAX_CLASSES;
+    }
+    double margins[GBDT_MAX_CLASSES];
+    for (uint32_t c = 0u; c < k; c++) {
+        margins[c] = (m->base_margins != NULL) ? m->base_margins[c] : 0.0;
+    }
+
+    uint32_t total = m->num_xgb_trees;
+    if (pool == NULL || pool->num_helpers == 0u || total < GBDT_SHARD_MIN_TREES ||
+        !gbdt_shard_try_acquire(pool)) {
+        eval_xgb_trees_8b(m->xgb_trees, total, features_f32, margins);
+        gbdt_apply_objective(m, margins, k, out_preds);
+        return;
+    }
+
+    uint32_t nshards = pool->num_helpers + 1u;
+    uint32_t chunk = ((total / nshards) + 7u) & ~7u;
+    uint32_t s0_end = (chunk < total) ? chunk : total;
+
+    pool->job_chunk = chunk;
+    pool->job_total = total;
+    pool->job_kind = GBDT_JOB_XGB;
+    pool->job_uniform_miss = 3u;
+    pool->job_model = m;
+    pool->job_feats = features_f32;
+
+    uint32_t target_gen = atomic_fetch_add_explicit(&pool->gen, 1u, memory_order_release) + 1u;
+    if (atomic_load_explicit(&pool->sleeping, memory_order_acquire) > 0u) {
+        gbdt_futex_wake_all(&pool->gen);
+    }
+
+    eval_xgb_trees_8b(m->xgb_trees, s0_end, features_f32, margins);
+    gbdt_shard_collect_and_release(pool, target_gen, k, margins);
+    gbdt_apply_objective(m, margins, k, out_preds);
 }
 
 void gbdt_predict_sharded(const gbdt_model_t *m,
@@ -1065,9 +1181,7 @@ void gbdt_predict_sharded(const gbdt_model_t *m,
         return;
     }
 
-    uint32_t expected = 0u;
-    if (!atomic_compare_exchange_strong_explicit(&pool->busy, &expected, 1u,
-                                                 memory_order_acquire, memory_order_relaxed)) {
+    if (!gbdt_shard_try_acquire(pool)) {
         /* Pool busy under high concurrency: zero-overhead single-core fallback. */
         gbdt_predict(m, features, out_preds);
         return;
@@ -1086,64 +1200,59 @@ void gbdt_predict_sharded(const gbdt_model_t *m,
     uint32_t chunk = (kind == GBDT_JOB_QS)
                          ? ((total + nshards - 1u) / nshards)
                          : (((total / nshards) + 7u) & ~7u);
-    pool->job_starts[0] = 0u;
-    for (uint32_t s = 1u; s < nshards; s++) {
-        uint32_t pos = s * chunk;
-        pool->job_starts[s] = (pos < total) ? pos : total;
-    }
-    pool->job_starts[nshards] = total;
+    uint32_t s0_end = (chunk < total) ? chunk : total;
 
-    float f32[4096];
-    double f64_clean[4096];
+    union {
+        float f32[4096];
+        double f64_clean[4096];
+    } scratch;
     const double *f64_ptr = features;
+    const void *job_feats = features;
     uint8_t um_eff = 3u;
-
-    pool->job_kind = kind;
-    pool->job_use_f32_cmp = m->use_f32_cmp ? 1u : 0u;
-    pool->job_uniform_miss = 3u;
-    pool->job_f32 = NULL;
-    pool->job_f64 = features;
 
     if (kind == GBDT_JOB_XGB) {
         for (uint32_t f = 0u; f < m->num_features; f++) {
-            f32[f] = (float)features[f];
+            scratch.f32[f] = (float)features[f];
         }
-        pool->job_f32 = f32;
+        job_feats = scratch.f32;
     } else if (kind == GBDT_JOB_NUM) {
         uint8_t um = m->uniform_missing_type;
         if (!m->use_f32_cmp && um == (uint8_t)GBDT_MISS_NONE) {
             for (uint32_t f = 0u; f < m->num_features; f++) {
                 double v = features[f];
-                f64_clean[f] = isnan(v) ? 0.0 : v;
+                scratch.f64_clean[f] = isnan(v) ? 0.0 : v;
             }
-            f64_ptr = f64_clean;
+            f64_ptr = scratch.f64_clean;
+            job_feats = scratch.f64_clean;
             um_eff = um;
         } else if (!m->use_f32_cmp && um == (uint8_t)GBDT_MISS_ZERO) {
             for (uint32_t f = 0u; f < m->num_features; f++) {
                 double v = features[f];
-                f64_clean[f] = (v == 0.0) ? (double)NAN : v;
+                scratch.f64_clean[f] = (v == 0.0) ? (double)NAN : v;
             }
-            f64_ptr = f64_clean;
+            f64_ptr = scratch.f64_clean;
+            job_feats = scratch.f64_clean;
             um_eff = um;
         } else {
             um_eff = (um == (uint8_t)GBDT_MISS_NAN) ? um : 3u;
         }
-        pool->job_f64 = f64_ptr;
-        pool->job_uniform_miss = um_eff;
     }
 
+    pool->job_chunk = chunk;
+    pool->job_total = total;
+    pool->job_kind = kind;
+    pool->job_uniform_miss = um_eff;
     pool->job_model = m;
-    pool->job_k = k;
-    atomic_store_explicit(&pool->done_count, 0u, memory_order_relaxed);
-    (void)atomic_fetch_add_explicit(&pool->gen, 1u, memory_order_release);
+    pool->job_feats = job_feats;
+
+    uint32_t target_gen = atomic_fetch_add_explicit(&pool->gen, 1u, memory_order_release) + 1u;
     if (atomic_load_explicit(&pool->sleeping, memory_order_acquire) > 0u) {
         gbdt_futex_wake_all(&pool->gen);
     }
 
     /* Evaluate shard 0 plus any non-sharded backends on the calling core. */
-    uint32_t s0_end = pool->job_starts[1];
     if (kind == GBDT_JOB_XGB) {
-        eval_xgb_trees_8b(m->xgb_trees, s0_end, f32, margins);
+        eval_xgb_trees_8b(m->xgb_trees, s0_end, scratch.f32, margins);
     } else if (kind == GBDT_JOB_NUM) {
         eval_num_trees(m->num_trees, s0_end, f64_ptr, m->use_f32_cmp, um_eff, margins);
     } else if (kind == GBDT_JOB_FB) {
@@ -1162,10 +1271,11 @@ void gbdt_predict_sharded(const gbdt_model_t *m,
     }
     if (kind != GBDT_JOB_XGB && m->num_xgb_trees > 0u) {
         if (m->num_features <= 4096u) {
+            float xgb_f32[4096];
             for (uint32_t f = 0u; f < m->num_features; f++) {
-                f32[f] = (float)features[f];
+                xgb_f32[f] = (float)features[f];
             }
-            eval_xgb_trees_8b(m->xgb_trees, m->num_xgb_trees, f32, margins);
+            eval_xgb_trees_8b(m->xgb_trees, m->num_xgb_trees, xgb_f32, margins);
         }
     }
     if (kind != GBDT_JOB_NUM && m->num_num_trees > 0u) {
@@ -1176,17 +1286,6 @@ void gbdt_predict_sharded(const gbdt_model_t *m,
                                  m->cat_bitsets, features, m->use_f32_cmp, margins);
     }
 
-    while (atomic_load_explicit(&pool->done_count, memory_order_acquire) < pool->num_helpers) {
-        gbdt_cpu_relax();
-    }
-
-    /* Deterministic chunk-order reduction 1..nshards-1. */
-    for (uint32_t s = 1u; s < nshards; s++) {
-        for (uint32_t c = 0u; c < k; c++) {
-            margins[c] += pool->partials[s][c];
-        }
-    }
-
-    atomic_store_explicit(&pool->busy, 0u, memory_order_release);
+    gbdt_shard_collect_and_release(pool, target_gen, k, margins);
     gbdt_apply_objective(m, margins, k, out_preds);
 }

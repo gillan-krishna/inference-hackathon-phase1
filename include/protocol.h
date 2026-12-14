@@ -63,12 +63,16 @@ typedef struct manifest {
 } manifest_t;
 
 typedef struct sink_match {
+    uint32_t val_off;
+    uint16_t val_len;
     uint8_t sink_idx;
-    uint32_t rule_idx;
-    bytes_view_t raw_value;
+    uint8_t rule_idx;
 } sink_match_t;
 
+_Static_assert(sizeof(sink_match_t) == 8u, "sink_match_t must be 8 bytes");
+
 typedef struct parsed_request {
+    const char *body_base;
     bytes_view_t request_id_raw;
     bytes_view_t model_family_raw;
     bytes_view_t model_version_raw;

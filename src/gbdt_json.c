@@ -502,18 +502,27 @@ static size_t decode_simple_escapes(const char *src, size_t len, char *dst, size
     return o;
 }
 
-gbdt_json_rc_t gbdt_extract_json_features(const gbdt_model_t *m,
-                                          const char *features_obj,
-                                          size_t features_len,
-                                          double *out_features,
-                                          uint32_t out_cap)
+static inline gbdt_json_rc_t gbdt_extract_json_features_impl(const gbdt_model_t *m,
+                                                             const char *features_obj,
+                                                             size_t features_len,
+                                                             double *out_f64,
+                                                             float *out_f32,
+                                                             bool store_f32,
+                                                             uint32_t out_cap)
 {
-    if (m == NULL || features_obj == NULL || out_features == NULL || out_cap < m->num_features) {
+    if (m == NULL || features_obj == NULL || out_cap < m->num_features ||
+        (store_f32 ? (out_f32 == NULL) : (out_f64 == NULL))) {
         return GBDT_JSON_ERR_MALFORMED;
     }
 
-    for (uint32_t i = 0u; i < m->num_features; i++) {
-        out_features[i] = (double)NAN;
+    if (store_f32) {
+        for (uint32_t i = 0u; i < m->num_features; i++) {
+            out_f32[i] = (float)NAN;
+        }
+    } else {
+        for (uint32_t i = 0u; i < m->num_features; i++) {
+            out_f64[i] = (double)NAN;
+        }
     }
 
     const char *p = features_obj;
@@ -641,8 +650,10 @@ gbdt_json_rc_t gbdt_extract_json_features(const gbdt_model_t *m,
                 }
                 if (!isfinite(val)) {
                     saw_type_err = true;
+                } else if (store_f32) {
+                    out_f32[fidx] = (float)val;
                 } else {
-                    out_features[fidx] = val;
+                    out_f64[fidx] = val;
                 }
             }
         } else if (vc == '"') {
@@ -663,7 +674,11 @@ gbdt_json_rc_t gbdt_extract_json_features(const gbdt_model_t *m,
                         vlook = dec_buf;
                     }
                     int32_t code = gbdt_lookup_category(m, fidx, vlook, vlook_len);
-                    out_features[fidx] = (code >= 0) ? (double)code : (double)NAN;
+                    if (store_f32) {
+                        out_f32[fidx] = (code >= 0) ? (float)code : (float)NAN;
+                    } else {
+                        out_f64[fidx] = (code >= 0) ? (double)code : (double)NAN;
+                    }
                 }
             }
         } else if (vc == 'n') {
@@ -672,7 +687,11 @@ gbdt_json_rc_t gbdt_extract_json_features(const gbdt_model_t *m,
             }
             p += 4;
             if (used) {
-                out_features[fidx] = (double)NAN;
+                if (store_f32) {
+                    out_f32[fidx] = (float)NAN;
+                } else {
+                    out_f64[fidx] = (double)NAN;
+                }
             }
         } else if (vc == 't') {
             if ((size_t)(end - p) < 4u || memcmp(p, "true", 4u) != 0) {
@@ -715,6 +734,26 @@ gbdt_json_rc_t gbdt_extract_json_features(const gbdt_model_t *m,
         return GBDT_JSON_ERR_MALFORMED;
     }
     return saw_type_err ? GBDT_JSON_ERR_FEATURE_VALUE : GBDT_JSON_OK;
+}
+
+gbdt_json_rc_t gbdt_extract_json_features(const gbdt_model_t *m,
+                                          const char *features_obj,
+                                          size_t features_len,
+                                          double *out_features,
+                                          uint32_t out_cap)
+{
+    return gbdt_extract_json_features_impl(m, features_obj, features_len,
+                                           out_features, NULL, false, out_cap);
+}
+
+gbdt_json_rc_t gbdt_extract_json_features_f32(const gbdt_model_t *m,
+                                              const char *features_obj,
+                                              size_t features_len,
+                                              float *out_features,
+                                              uint32_t out_cap)
+{
+    return gbdt_extract_json_features_impl(m, features_obj, features_len,
+                                           NULL, out_features, true, out_cap);
 }
 
 static bool append_bytes(char *dst, size_t cap, size_t *pos, const char *src, size_t len)

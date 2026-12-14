@@ -90,6 +90,7 @@ typedef struct tr_stream_ctx {
     struct tr_stream_ctx *conn_next;
     struct tr_stream_ctx *conn_prev;
     uint32_t stream_idx;
+    uint32_t stream_gen;
     uint32_t next_free;
 
     uint8_t *req_buf;
@@ -129,7 +130,7 @@ struct tr_conn_slot {
     ngtcp2_crypto_conn_ref conn_ref;
     ngtcp2_ccerr last_error;
     ngtcp2_cid odcid;
-    struct sockaddr_storage peer_addr;
+    struct sockaddr_in peer_addr;
     socklen_t peer_addrlen;
 
     tr_stream_ctx_t *streams_head;
@@ -174,11 +175,13 @@ typedef struct tr_pending_resp {
     uint32_t slot_idx;
     uint32_t gen;
     uint32_t stream_idx;
-    int64_t stream_id;
+    uint32_t stream_gen;
 } tr_pending_resp_t;
 
+_Static_assert(sizeof(tr_pending_resp_t) == 16u, "tr_pending_resp_t must be 16 bytes");
+
 struct tr_worker {
-    uint32_t worker_id;
+    _Alignas(64) uint32_t worker_id;
     uint32_t worker_count;
     uint32_t cpu_id;
     uint16_t scid_xor;
@@ -204,11 +207,12 @@ struct tr_worker {
     WOLFSSL_CTX *ssl_ctx;
     int udp_fd;
     int epoll_fd;
+    int reload_wake_fd;
     struct sockaddr_in local_addr;
 
     uint8_t static_secret[TR_STATIC_SECRET_LEN];
     sink_writer_t sinks;
-    parsed_request_t scratch_parsed;
+    parsed_request_t *scratch_parsed;
 
     tr_conn_slot_t *conns;
     uint32_t max_conns;
@@ -243,23 +247,26 @@ struct tr_worker {
     uint32_t *dirty_conns;
     uint32_t dirty_count;
 
-    tr_pending_resp_t pending_resps[TR_PENDING_RESP_CAP];
+    tr_pending_resp_t *pending_resps;
     uint32_t pending_resp_count;
 
     struct mmsghdr rx_msgs[TR_IO_BATCH];
     struct iovec rx_iovs[TR_IO_BATCH];
     struct sockaddr_in rx_addrs[TR_IO_BATCH];
-    _Alignas(struct cmsghdr) uint8_t rx_cmsgs[TR_IO_BATCH][64u];
+    uint8_t *rx_cmsgs;
     uint8_t *rx_bufs;
 
     struct mmsghdr tx_msgs[TR_IO_BATCH];
     struct iovec tx_iovs[TR_IO_BATCH];
-    struct sockaddr_storage tx_addrs[TR_IO_BATCH];
+    struct sockaddr_in tx_addrs[TR_IO_BATCH];
     uint8_t *tx_bufs;
     uint32_t tx_count;
 
     uint8_t vn_buf[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
 };
+
+_Static_assert((sizeof(tr_worker_t) % 64u) == 0u,
+               "tr_worker_t must be a multiple of 64 bytes to prevent false sharing");
 
 static uint64_t monotonic_ns(void)
 {
@@ -732,6 +739,7 @@ static tr_stream_ctx_t *acquire_stream(tr_worker_t *w, tr_conn_slot_t *slot, int
         idx = w->stream_alloc_count;
         w->stream_alloc_count++;
         w->streams[idx].stream_idx = idx;
+        w->streams[idx].stream_gen = 1u;
     } else {
         return NULL;
     }
@@ -798,6 +806,7 @@ static void release_stream(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t
     }
 
     st->in_use = false;
+    st->stream_gen++;
     st->owner = NULL;
     st->next_free = w->stream_free_head;
     w->stream_free_head = st->stream_idx;
@@ -953,7 +962,7 @@ static void queue_tx_packet(tr_worker_t *w, const struct sockaddr *dst,
                             socklen_t dstlen, const uint8_t *data, size_t len)
 {
     if (len == 0u || len > TR_TX_PKT_CAP || dstlen == 0u ||
-        (size_t)dstlen > sizeof(struct sockaddr_storage)) {
+        (size_t)dstlen > sizeof(struct sockaddr_in)) {
         return;
     }
     if (w->tx_count >= TR_IO_BATCH) {
@@ -1457,7 +1466,7 @@ static void release_req_large_slab(tr_worker_t *w, tr_stream_ctx_t *st)
 
 static void flush_pending_responses(tr_worker_t *w)
 {
-    if (w->pending_resp_count == 0u) {
+    if (w->pending_resp_count == 0u || w->pending_resps == NULL) {
         return;
     }
 
@@ -1479,7 +1488,7 @@ static void flush_pending_responses(tr_worker_t *w)
                                   ? &w->streams[pr->stream_idx]
                                   : NULL;
         if (st == NULL || !st->in_use || st->owner != slot ||
-            st->stream_id != pr->stream_id || st->resp_submitted) {
+            st->stream_gen != pr->stream_gen || st->resp_submitted) {
             continue;
         }
         if (!sink_ok) {
@@ -1501,6 +1510,9 @@ static void flush_pending_responses(tr_worker_t *w)
 
 static int queue_pending_response(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t *st)
 {
+    if (w->pending_resps == NULL) {
+        return submit_stream_response(slot, st);
+    }
     if (w->pending_resp_count >= TR_PENDING_RESP_CAP) {
         flush_pending_responses(w);
     }
@@ -1508,7 +1520,7 @@ static int queue_pending_response(tr_worker_t *w, tr_conn_slot_t *slot, tr_strea
     pr->slot_idx = slot->slot_idx;
     pr->gen = slot->gen;
     pr->stream_idx = st->stream_idx;
-    pr->stream_id = st->stream_id;
+    pr->stream_gen = st->stream_gen;
     w->pending_resp_count++;
     return 0;
 }
@@ -1540,9 +1552,17 @@ static int handle_infer_request_phase2(tr_worker_t *w, tr_conn_slot_t *slot, tr_
             err = INFER_ERR_MODEL;
         } else {
             const gbdt_model_t *gm = &w->models->models[p2.model_index];
-            gbdt_json_rc_t jrc = gbdt_extract_json_features(
-                gm, p2.features_obj_raw.data, p2.features_obj_raw.len,
-                w->feat_scratch, w->feat_scratch_cap);
+            bool pure_xgb_f32 = gm->use_f32_cmp && gm->num_xgb_trees > 0u &&
+                                gm->num_xgb_trees == gm->total_trees &&
+                                gm->num_qs_blocks == 0u && gm->num_num_trees == 0u &&
+                                gm->num_fallback_trees == 0u;
+            gbdt_json_rc_t jrc = pure_xgb_f32
+                                     ? gbdt_extract_json_features_f32(
+                                           gm, p2.features_obj_raw.data, p2.features_obj_raw.len,
+                                           (float *)w->feat_scratch, w->feat_scratch_cap)
+                                     : gbdt_extract_json_features(
+                                           gm, p2.features_obj_raw.data, p2.features_obj_raw.len,
+                                           w->feat_scratch, w->feat_scratch_cap);
             if (__builtin_expect(jrc == GBDT_JSON_ERR_MALFORMED && p2.fast_path, 0)) {
                 /* Re-parse with general parser in case an extra top-level object followed features. */
                 err = parse_infer_request_phase2_general(
@@ -1552,9 +1572,17 @@ static int handle_infer_request_phase2(tr_worker_t *w, tr_conn_slot_t *slot, tr_
                 if (err == INFER_OK && p2.model_index < w->models->count &&
                     w->models->loaded[p2.model_index] != 0u) {
                     gm = &w->models->models[p2.model_index];
-                    jrc = gbdt_extract_json_features(
-                        gm, p2.features_obj_raw.data, p2.features_obj_raw.len,
-                        w->feat_scratch, w->feat_scratch_cap);
+                    pure_xgb_f32 = gm->use_f32_cmp && gm->num_xgb_trees > 0u &&
+                                   gm->num_xgb_trees == gm->total_trees &&
+                                   gm->num_qs_blocks == 0u && gm->num_num_trees == 0u &&
+                                   gm->num_fallback_trees == 0u;
+                    jrc = pure_xgb_f32
+                              ? gbdt_extract_json_features_f32(
+                                    gm, p2.features_obj_raw.data, p2.features_obj_raw.len,
+                                    (float *)w->feat_scratch, w->feat_scratch_cap)
+                              : gbdt_extract_json_features(
+                                    gm, p2.features_obj_raw.data, p2.features_obj_raw.len,
+                                    w->feat_scratch, w->feat_scratch_cap);
                 }
             }
             if (err != INFER_OK) {
@@ -1565,7 +1593,12 @@ static int handle_infer_request_phase2(tr_worker_t *w, tr_conn_slot_t *slot, tr_
                 err = INFER_ERR_FEATURE_VALUE;
             } else {
                 double preds[GBDT_MAX_CLASSES];
-                gbdt_predict_sharded(gm, w->feat_scratch, preds, w->shard_pool);
+                if (pure_xgb_f32) {
+                    gbdt_predict_sharded_f32(gm, (const float *)w->feat_scratch,
+                                             preds, w->shard_pool);
+                } else {
+                    gbdt_predict_sharded(gm, w->feat_scratch, preds, w->shard_pool);
+                }
 
                 size_t need = p2.request_id_raw.len + p2.model_family_raw.len +
                               p2.model_version_raw.len + ((size_t)gm->num_classes * 24u) + 128u;
@@ -1609,7 +1642,13 @@ static int handle_infer_request(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_
     if (w->models != NULL && w->models->loaded_count > 0u) {
         return handle_infer_request_phase2(w, slot, st);
     }
-    parsed_request_t *parsed = &w->scratch_parsed;
+    parsed_request_t *parsed = w->scratch_parsed;
+    if (parsed == NULL) {
+        static const char msg_500[] = "{\"request_id\":null,\"error\":\"internal error\"}";
+        release_req_large_slab(w, st);
+        prepare_static_json(st, 500u, msg_500, sizeof(msg_500) - 1u);
+        return submit_stream_response(slot, st);
+    }
 
     bool custom_ct = st->has_content_type && !st->content_type_exact_json;
     const char *ct = custom_ct ? st->content_type : NULL;
@@ -1642,7 +1681,7 @@ static int handle_infer_request(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_
             st->resp_status = 200u;
 
             if (parsed->match_count > 0u) {
-                if (sink_stage_matches(&w->sinks, parsed->request_id_raw,
+                if (sink_stage_matches(&w->sinks, parsed->request_id_raw, parsed->body_base,
                                        parsed->matches, parsed->match_count) != 0) {
                     static const char msg_500[] = "{\"request_id\":null,\"error\":\"sink error\"}";
                     release_req_large_slab(w, st);
@@ -2414,6 +2453,10 @@ static tr_conn_slot_t *create_new_conn(tr_worker_t *w, const ngtcp2_pkt_hd *hd,
         return NULL;
     }
 
+    if ((size_t)remote_addrlen > sizeof(slot->peer_addr)) {
+        destroy_conn_slot(w, slot);
+        return NULL;
+    }
     (void)memcpy(&slot->peer_addr, remote_addr, (size_t)remote_addrlen);
     slot->peer_addrlen = remote_addrlen;
 
@@ -2701,7 +2744,7 @@ static void flush_dirty_conn(tr_worker_t *w, tr_conn_slot_t *slot, uint64_t now)
         }
 
         if (ps.path.remote.addrlen > 0u &&
-            (size_t)ps.path.remote.addrlen <= sizeof(struct sockaddr_storage)) {
+            (size_t)ps.path.remote.addrlen <= sizeof(struct sockaddr_in)) {
             commit_tx_slot(w, ps.path.remote.addr, ps.path.remote.addrlen, (size_t)nwrite);
         }
     }
@@ -2769,14 +2812,17 @@ static int compute_epoll_timeout_ms(const tr_worker_t *w, uint64_t now)
 static inline void refresh_worker_manifest(tr_worker_t *w)
 {
     if (__builtin_expect(w->reload_flag != NULL &&
-                         __atomic_load_n(w->reload_flag, __ATOMIC_ACQUIRE) != 0, 0)) {
+                         __atomic_load_n(w->reload_flag, __ATOMIC_RELAXED) != 0, 0)) {
         if (w->reload_fn != NULL) {
             w->manifest = w->reload_fn(w->reload_ctx);
         }
         return;
     }
     if (w->active_manifest != NULL) {
-        w->manifest = __atomic_load_n(w->active_manifest, __ATOMIC_ACQUIRE);
+        const manifest_t *cur = __atomic_load_n(w->active_manifest, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(cur != w->manifest, 0)) {
+            w->manifest = cur;
+        }
     }
 }
 
@@ -2831,9 +2877,9 @@ static void drain_rx_socket(tr_worker_t *w, uint64_t now)
 
             w->rx_iovs[i].iov_len = (size_t)w->rx_slot_cap;
             w->rx_msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(w->rx_addrs[i]);
-            if (w->gro_enabled) {
-                w->rx_msgs[i].msg_hdr.msg_control = w->rx_cmsgs[i];
-                w->rx_msgs[i].msg_hdr.msg_controllen = sizeof(w->rx_cmsgs[i]);
+            if (w->gro_enabled && w->rx_cmsgs != NULL) {
+                w->rx_msgs[i].msg_hdr.msg_control = w->rx_cmsgs + ((size_t)i * 64u);
+                w->rx_msgs[i].msg_hdr.msg_controllen = 64u;
             } else {
                 w->rx_msgs[i].msg_hdr.msg_control = NULL;
                 w->rx_msgs[i].msg_hdr.msg_controllen = 0u;
@@ -2995,10 +3041,28 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
             w->sinks.batch_len[k] = 0u;
         }
         w->sinks.dirty_mask = 0u;
+        w->scratch_parsed = NULL;
+        w->pending_resps = NULL;
         sink_cap = 0u;
-    } else if (sink_writer_init(&w->sinks, w->cfg->sink_dir, sink_cap,
-                                w->worker_id, w->worker_count) != 0) {
-        return -1;
+    } else {
+        if (sink_writer_init(&w->sinks, w->cfg->sink_dir, sink_cap,
+                             w->worker_id, w->worker_count) != 0) {
+            return -1;
+        }
+        w->scratch_parsed = (parsed_request_t *)alloc_aligned(sizeof(parsed_request_t), 64u);
+        w->pending_resps = (tr_pending_resp_t *)alloc_aligned(
+            (size_t)TR_PENDING_RESP_CAP * sizeof(tr_pending_resp_t), 64u);
+        if (w->scratch_parsed == NULL || w->pending_resps == NULL) {
+            return -1;
+        }
+    }
+    if (w->gro_enabled) {
+        w->rx_cmsgs = (uint8_t *)alloc_aligned((size_t)TR_IO_BATCH * 64u, 64u);
+        if (w->rx_cmsgs == NULL) {
+            return -1;
+        }
+    } else {
+        w->rx_cmsgs = NULL;
     }
 
     size_t fixed = ((size_t)TR_IO_BATCH * (size_t)w->rx_slot_cap) + (TR_IO_BATCH * TR_TX_PKT_CAP) +
@@ -3090,9 +3154,9 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
         w->rx_msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(w->rx_addrs[i]);
         w->rx_msgs[i].msg_hdr.msg_iov = &w->rx_iovs[i];
         w->rx_msgs[i].msg_hdr.msg_iovlen = 1u;
-        if (w->gro_enabled) {
-            w->rx_msgs[i].msg_hdr.msg_control = w->rx_cmsgs[i];
-            w->rx_msgs[i].msg_hdr.msg_controllen = sizeof(w->rx_cmsgs[i]);
+        if (w->gro_enabled && w->rx_cmsgs != NULL) {
+            w->rx_msgs[i].msg_hdr.msg_control = w->rx_cmsgs + ((size_t)i * 64u);
+            w->rx_msgs[i].msg_hdr.msg_controllen = 64u;
         }
 
         w->tx_iovs[i].iov_base = w->tx_bufs + ((size_t)i * TR_TX_PKT_CAP);
@@ -3140,6 +3204,21 @@ static void *worker_thread_main(void *arg)
             if (w->worker_id == 0u) {
                 store_pre_reduce_step(w->store);
             }
+            continue;
+        }
+
+        bool has_udp = false;
+        for (int ei = 0; ei < nfds; ei++) {
+            if (w->reload_wake_fd >= 0 && events[ei].data.fd == w->reload_wake_fd) {
+                char drain_buf[64];
+                while (read(w->reload_wake_fd, drain_buf, sizeof(drain_buf)) > 0) {
+                }
+                refresh_worker_manifest(w);
+            } else if (events[ei].data.fd == w->udp_fd) {
+                has_udp = true;
+            }
+        }
+        if (!has_udp) {
             continue;
         }
 
@@ -3302,16 +3381,32 @@ int transport_run(const transport_deps_t *deps)
     gbdt_shard_pool_t *shard_pools[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
     uint32_t num_shard_pools = 0u;
     if (deps->models != NULL && deps->models->loaded_count > 0u && worker_count >= 4u) {
-        uint32_t want = worker_count / 4u;
-        if (want > 8u) {
-            want = 8u;
-        }
-        for (uint32_t p = 0u; p < want; p++) {
-            shard_pools[p] = gbdt_shard_pool_create(3u);
-            if (shard_pools[p] != NULL) {
-                num_shard_pools++;
-            } else {
+        bool has_shardable_model = false;
+        for (uint32_t mi = 0u; mi < deps->models->count; mi++) {
+            if (deps->models->loaded[mi] == 0u) {
+                continue;
+            }
+            const gbdt_model_t *gm = &deps->models->models[mi];
+            if ((gm->num_xgb_trees >= 1024u && gm->num_features <= 4096u) ||
+                (gm->num_num_trees >= 1024u && gm->num_features <= 4096u) ||
+                gm->num_fallback_trees >= 512u ||
+                gm->num_qs_blocks >= 8u) {
+                has_shardable_model = true;
                 break;
+            }
+        }
+        if (has_shardable_model) {
+            uint32_t want = worker_count / 4u;
+            if (want > 8u) {
+                want = 8u;
+            }
+            for (uint32_t p = 0u; p < want; p++) {
+                shard_pools[p] = gbdt_shard_pool_create(3u);
+                if (shard_pools[p] != NULL) {
+                    num_shard_pools++;
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -3333,6 +3428,7 @@ int transport_run(const transport_deps_t *deps)
         w->reload_ctx = deps->reload_ctx;
         w->udp_fd = -1;
         w->epoll_fd = -1;
+        w->reload_wake_fd = (i == 0u) ? deps->reload_wake_fd : -1;
 
         uint8_t seed_bytes[16];
         if (fill_secure_random(seed_bytes, sizeof(seed_bytes)) != 0 ||
@@ -3374,6 +3470,13 @@ int transport_run(const transport_deps_t *deps)
             cleanup_workers_before_run(workers, i + 1u);
             (void)wolfSSL_Cleanup();
             return -1;
+        }
+        if (w->reload_wake_fd >= 0) {
+            struct epoll_event rev;
+            (void)memset(&rev, 0, sizeof(rev));
+            rev.events = EPOLLIN;
+            rev.data.fd = w->reload_wake_fd;
+            (void)epoll_ctl(w->epoll_fd, EPOLL_CTL_ADD, w->reload_wake_fd, &rev);
         }
 
         if (init_worker_pools(w, budget_per_worker) != 0) {

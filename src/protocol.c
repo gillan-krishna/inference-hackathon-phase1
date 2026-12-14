@@ -1813,14 +1813,18 @@ static void match_sink_rules_unescaped(const manifest_t *manifest,
             unsigned int uidx = (unsigned int)idx;
             uint64_t bit = UINT64_C(1) << (uidx & 63u);
             size_t word = (size_t)(uidx >> 6u);
+            uint32_t voff = (uint32_t)(num_raw.data - out->body_base);
+            uint16_t vlen = (uint16_t)num_raw.len;
             if ((matched_mask[word] & bit) != 0u) {
                 int16_t existing = rule_slot[idx];
-                out->matches[existing].raw_value = num_raw;
+                out->matches[existing].val_off = voff;
+                out->matches[existing].val_len = vlen;
             } else if (out->match_count < REQUEST_MAX_SINK_MATCHES) {
                 size_t m_idx = out->match_count++;
+                out->matches[m_idx].val_off = voff;
+                out->matches[m_idx].val_len = vlen;
                 out->matches[m_idx].sink_idx = rule->sink_idx;
-                out->matches[m_idx].rule_idx = rule->rule_idx;
-                out->matches[m_idx].raw_value = num_raw;
+                out->matches[m_idx].rule_idx = (uint8_t)rule->rule_idx;
                 rule_slot[idx] = (int16_t)m_idx;
                 matched_mask[word] |= bit;
             }
@@ -2388,6 +2392,7 @@ infer_err_t parse_infer_request(const char *body,
         return INFER_ERR_MALFORMED;
     }
 
+    out->body_base = body;
     out->request_id_raw.data = NULL;
     out->request_id_raw.len = 0u;
     out->model_family_raw.data = NULL;
@@ -2534,7 +2539,8 @@ infer_err_t parse_infer_request(const char *body,
                             return INFER_ERR_MALFORMED;
                         }
                         rid_is_str = false;
-                        out->request_id_raw.data = NULL;
+                        out->body_base = body;
+    out->request_id_raw.data = NULL;
                         out->request_id_raw.len = 0u;
                     }
                     break;

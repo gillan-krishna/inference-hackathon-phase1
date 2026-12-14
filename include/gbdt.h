@@ -300,6 +300,16 @@ void gbdt_predict_sharded(const gbdt_model_t *m,
                           double *out_preds,
                           gbdt_shard_pool_t *pool);
 
+/*
+ * Zero-conversion direct-f32 sharded prediction for pure 8B XGBoost models
+ * (m->use_f32_cmp && m->num_xgb_trees == m->total_trees). Halves cross-core
+ * feature-vector bandwidth and eliminates the per-request f64->f32 copy.
+ */
+void gbdt_predict_sharded_f32(const gbdt_model_t *m,
+                              const float *features_f32,
+                              double *out_preds,
+                              gbdt_shard_pool_t *pool);
+
 typedef enum gbdt_json_rc {
     GBDT_JSON_OK = 0,
     GBDT_JSON_ERR_MALFORMED = 1,
@@ -317,6 +327,12 @@ gbdt_json_rc_t gbdt_extract_json_features(const gbdt_model_t *m,
                                           size_t features_len,
                                           double *out_features,
                                           uint32_t out_cap);
+
+gbdt_json_rc_t gbdt_extract_json_features_f32(const gbdt_model_t *m,
+                                              const char *features_obj,
+                                              size_t features_len,
+                                              float *out_features,
+                                              uint32_t out_cap);
 
 /*
  * Format a Phase 2 200 OK JSON response with byte-identical echoed routing fields

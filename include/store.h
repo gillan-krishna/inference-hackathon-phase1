@@ -38,7 +38,7 @@ typedef struct store_bg_state {
     pthread_t thread;
     uint32_t worker_count;
     bool thread_started;
-    int stop;
+    _Alignas(64) int stop;
     bool done;
 } store_bg_state_t;
 
