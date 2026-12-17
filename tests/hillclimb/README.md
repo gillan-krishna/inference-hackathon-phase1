@@ -60,7 +60,14 @@ docker run --rm -v "$(pwd):/work" hillclimb-lab:local \
 
 1. **Stage 1 (Safety)**: Static release build via `Dockerfile.build` (`--network=none --cpu-quota=400000`), `rulecheck` (`--cpus=2 --memory=1g`), GCC `-fanalyzer` (`make analyze`), ASan/UBSan build (`make sanitize`), and `kit/conformance.py` over loopback inside the server network namespace.
 2. **Stage 2 (Clean A/B Timing)**: Runs `build/server` and cached `starter-baseline-nginx:h3` at 1, 2, and 4 cores (`0`, `0-1`, `0-3`). `loadgen` executes inside `hillclimb-lab:local` pinned to cores `4-7` (`--threads 4`) with `--network container:<srv>`, eliminating Windows NAT / Docker Desktop port-forwarding overhead.
-3. **Stage 3 (Multi-Profiler)**: Builds `build/server-prof` (`-O3 -g -fno-omit-frame-pointer`) and runs `tests/hillclimb/collect_telemetry.sh` inside `hillclimb-lab:local` sharing `--pid=container:<srv> --network=container:<srv>`.
+3. **Stage 3 (Visual Multi-Profiler & Tracer)**:
+   - Builds `build/server-prof` (`-O3 -g -fno-omit-frame-pointer`) and `build/server-trace` (`-DPROFILE_TRACE`, R3/R9-clean static BSS ring buffer + HDR histograms) against lab dependencies compiled with `-g -fno-omit-frame-pointer`.
+   - Runs `tests/hillclimb/collect_telemetry.sh` staging `perf.data` in container-local `/tmp` (preventing WSL2 9p `EFAULT`), auto-detecting bare-metal hardware PMUs (`cycles`, `LLC-load-misses`, `branch-misses`, `dTLB-load-misses`, `--topdown`) vs WSL2 `cpu-clock`, and deleting raw `perf.data` after rendering.
+   - Emits the **3 browser-native Tier-1 visual profiles** under `<run-dir>/profiles/` (git-ignored to preserve the 1 GiB repo limit):
+     1. **`bottleneck_view.html`** + **`cpu_flamegraph.svg`** + **`cpu_diff.svg`** — double-click in Chrome/Edge for clickable/zoomable/searchable flamegraphs, red/blue diffs vs baseline, and stacked wall-clock stage/model latency tables.
+     2. **`firefox_profile.perf.gz`** — drag into [profiler.firefox.com](https://profiler.firefox.com) for interactive per-thread timelines, call trees, and assembly views.
+     3. **`trace_perfetto.json`** (+ committable `trace_summary.json`) — drag into [ui.perfetto.dev](https://ui.perfetto.dev) to inspect off-CPU stalls (`sink_futex_wait`, `sink_write_io`, `store_cold_pread`, `epoll_wait`), per-request waterfalls, and Phase 2 48-core startup Gantts.
+   - **Tier-2 on-demand QUIC wire timeline**: `make release-qlog` + `QLOG_OUT_FILE=/tmp/conn0.sqlog` → drag into [qvis.quictools.info](https://qvis.quictools.info) whenever client `loadgen` p99 diverges from server-side `trace_summary.json` p99.
 4. **Stage 4 (Scaled Physics & Gates)**: Mode-specific stress & durability verification (`cold-io` page-cache eviction, `full-gate` slow-client C12, 60 KiB bodies, and mid-load `SIGKILL` + `kit/sinkcheck.py` C18).
 
 ## Profiler Signal Table

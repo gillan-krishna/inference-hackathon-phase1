@@ -1,0 +1,36 @@
+{
+  "active_threads": 9,
+  "stages": [
+    {"name":"startup_manifest","cat":"startup","count":1,"total_us":3363.847,"avg_us":3363.847,"p50_us":3363.847,"p95_us":3363.847,"p99_us":3363.847,"max_us":3363.847,"arg_avg":8.00,"arg_max":8}
+    ,{"name":"startup_store","cat":"startup","count":1,"total_us":622474.189,"avg_us":622474.189,"p50_us":622474.189,"p95_us":622474.189,"p99_us":622474.189,"max_us":622474.189,"arg_avg":50000.00,"arg_max":50000}
+    ,{"name":"epoll_wait","cat":"offcpu","count":79966,"total_us":19059963.375,"avg_us":238.351,"p50_us":98.304,"p95_us":393.216,"p99_us":2621.440,"max_us":27130.646,"arg_avg":0.86,"arg_max":2}
+    ,{"name":"rx_recvmmsg","cat":"net","count":113105,"total_us":761292.993,"avg_us":6.731,"p50_us":5.120,"p95_us":16.384,"p99_us":49.152,"max_us":4240.085,"arg_avg":5.86,"arg_max":128}
+    ,{"name":"rx_quic_h3","cat":"quic","count":113105,"total_us":4511972.066,"avg_us":39.892,"p50_us":24.576,"p95_us":114.688,"p99_us":229.376,"max_us":20634.513,"arg_avg":5.86,"arg_max":128}
+    ,{"name":"json_parse","cat":"cpu","count":196411,"total_us":1736851.013,"avg_us":8.843,"p50_us":7.168,"p95_us":14.336,"p99_us":49.152,"max_us":4677.008,"arg_avg":3793.75,"arg_max":7369}
+    ,{"name":"store_hit","cat":"store","count":189726,"total_us":63205.306,"avg_us":0.333,"p50_us":0.224,"p95_us":0.384,"p99_us":1.792,"max_us":1970.816,"arg_avg":0.00,"arg_max":0}
+    ,{"name":"store_precomp","cat":"store","count":216,"total_us":203.434,"avg_us":0.942,"p50_us":0.896,"p95_us":1.280,"p99_us":4.002,"max_us":4.002,"arg_avg":0.00,"arg_max":0}
+    ,{"name":"resp_format","cat":"cpu","count":189942,"total_us":132666.249,"avg_us":0.698,"p50_us":0.512,"p95_us":1.280,"p99_us":5.120,"max_us":972.015,"arg_avg":148.99,"arg_max":153}
+    ,{"name":"sink_stage","cat":"sink","count":116915,"total_us":38144.055,"avg_us":0.326,"p50_us":0.256,"p95_us":0.512,"p99_us":0.640,"max_us":436.276,"arg_avg":2.52,"arg_max":6}
+    ,{"name":"sink_flush","cat":"sink","count":10214,"total_us":49615.535,"avg_us":4.858,"p50_us":0.384,"p95_us":28.672,"p99_us":57.344,"max_us":516.627,"arg_avg":11.45,"arg_max":33}
+    ,{"name":"sink_write_io","cat":"offcpu","count":20046,"total_us":17408536.756,"avg_us":868.429,"p50_us":917.504,"p95_us":1310.720,"p99_us":2097.152,"max_us":9126.590,"arg_avg":566.92,"arg_max":6286}
+    ,{"name":"tx_flush_dirty","cat":"net","count":139328,"total_us":2508739.909,"avg_us":18.006,"p50_us":7.168,"p95_us":81.920,"p99_us":163.840,"max_us":5538.350,"arg_avg":2.54,"arg_max":34}
+    ,{"name":"timer_expire","cat":"quic","count":80187,"total_us":31079.540,"avg_us":0.388,"p50_us":0.080,"p95_us":1.792,"p99_us":3.584,"max_us":157.934,"arg_avg":31.94,"arg_max":34}
+    ,{"name":"req_total","cat":"req","count":196411,"total_us":2103011.646,"avg_us":10.707,"p50_us":8.192,"p95_us":16.384,"p99_us":57.344,"max_us":4679.589,"arg_avg":206.68,"arg_max":404}
+  ],
+  "workers": [
+    {"tid":6,"name":"worker-1","active_us":1878521.093,"idle_us":4847071.220,"total_us":6725592.313,"active_pct":27.93,"req_count":51835,"req_us":502064.783,"rx_quic_us":1080945.748,"sink_flush_us":13599.583,"tx_flush_us":593436.270,"gbdt_us":0.000,"store_cold_us":0.000}
+    ,{"tid":7,"name":"worker-2","active_us":2010985.722,"idle_us":4708001.937,"total_us":6718987.659,"active_pct":29.93,"req_count":53828,"req_us":538066.361,"rx_quic_us":1156036.680,"sink_flush_us":13808.141,"tx_flush_us":639125.107,"gbdt_us":0.000,"store_cold_us":0.000}
+    ,{"tid":8,"name":"worker-3","active_us":1633391.794,"idle_us":5110498.086,"total_us":6743889.880,"active_pct":24.22,"req_count":42342,"req_us":427116.651,"rx_quic_us":911980.789,"sink_flush_us":11740.022,"tx_flush_us":533483.049,"gbdt_us":0.000,"store_cold_us":0.000}
+    ,{"tid":9,"name":"worker-0","active_us":2339801.434,"idle_us":4394392.132,"total_us":6734193.566,"active_pct":34.75,"req_count":48406,"req_us":635763.851,"rx_quic_us":1363008.849,"sink_flush_us":10467.789,"tx_flush_us":742695.483,"gbdt_us":0.000,"store_cold_us":0.000}
+  ],
+  "models": [
+    {"id":9,"name":"spend/v5","count":15920,"total_us":145544.544,"avg_us":9.142,"p50_us":7.168,"p99_us":49.152,"max_us":3466.940}
+    ,{"id":26,"name":"default/v1","count":18711,"total_us":193414.065,"avg_us":10.337,"p50_us":8.192,"p99_us":65.536,"max_us":3769.457}
+    ,{"id":28,"name":"credit/v1","count":16600,"total_us":292205.919,"avg_us":17.603,"p50_us":14.336,"p99_us":81.920,"max_us":4679.310}
+    ,{"id":32,"name":"limit/v5","count":6605,"total_us":100310.721,"avg_us":15.187,"p50_us":12.288,"p99_us":81.920,"max_us":1775.901}
+    ,{"id":43,"name":"churn/v1","count":109216,"total_us":1102552.097,"avg_us":10.095,"p50_us":8.192,"p99_us":57.344,"max_us":4415.683}
+    ,{"id":52,"name":"credit/v9","count":9749,"total_us":61212.197,"avg_us":6.279,"p50_us":5.120,"p99_us":40.960,"max_us":915.386}
+    ,{"id":79,"name":"upsell/v8","count":6441,"total_us":64697.419,"avg_us":10.045,"p50_us":8.192,"p99_us":49.152,"max_us":1624.219}
+    ,{"id":119,"name":"fraud/v9","count":6700,"total_us":34532.209,"avg_us":5.154,"p50_us":4.096,"p99_us":28.672,"max_us":1033.355}
+  ]
+}

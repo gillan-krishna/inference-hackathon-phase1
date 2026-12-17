@@ -9,7 +9,8 @@ ENTITIES=""
 DURATION=5
 CONNECTIONS=128
 THREADS=4
-GPROF_BIN=""
+DIFF_BASE=""
+USE_DWARF=0
 ENTITY_MIX="0.7,20000,0.01"
 ENTITY_SEED="1"
 
@@ -22,7 +23,9 @@ Options:
   --duration S        Perf burst duration in seconds (default: 5)
   --connections N     Concurrent QUIC connections for bursts (default: 128)
   --threads N         loadgen worker threads (default: 4)
-  --gprof-bin PATH    Optional gprof/debug server binary path for symbol check
+  --diff-base PATH    Optional baseline cpu_folded.txt for differential flamegraph
+  --dwarf             Use --call-graph dwarf,16384 instead of fp (deeper ASM stacks, larger temp file)
+  --gprof-bin PATH    Deprecated no-op (gprof removed per council decision)
   -h, --help          Show this help message
 EOF
 }
@@ -37,7 +40,9 @@ while [ $# -gt 0 ]; do
         --duration) DURATION="$2"; shift 2 ;;
         --connections) CONNECTIONS="$2"; shift 2 ;;
         --threads) THREADS="$2"; shift 2 ;;
-        --gprof-bin) GPROF_BIN="$2"; shift 2 ;;
+        --diff-base) DIFF_BASE="$2"; shift 2 ;;
+        --dwarf) USE_DWARF=1; shift ;;
+        --gprof-bin) shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -52,7 +57,16 @@ for req_var in OUT_DIR CA TARGET CORPUS ENTITIES; do
 done
 
 RAW_DIR="$OUT_DIR/telemetry_raw"
-mkdir -p "$RAW_DIR"
+PROF_DIR="$OUT_DIR/profiles"
+mkdir -p "$RAW_DIR" "$PROF_DIR"
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+TMP_PERF_DATA="/tmp/perf_$$.data"
+TMP_PERF_SCRIPT="/tmp/perf_script_$$.txt"
+cleanup_tmp() {
+    rm -f "$TMP_PERF_DATA" "$TMP_PERF_SCRIPT"
+}
+trap cleanup_tmp EXIT
 
 find_server_pid() {
     local f comm base pid=""
@@ -97,17 +111,13 @@ fi
     printf 'cmdline=%s\n' "$(tr '\0' ' ' < "/proc/$SRV_PID/cmdline" 2>/dev/null || echo unknown)"
     printf 'exe=%s\n' "$(readlink -f "/proc/$SRV_PID/exe" 2>/dev/null || echo unreadable)"
     NM_TARGET=""
-    if [ -n "$GPROF_BIN" ] && [ -f "$GPROF_BIN" ]; then
-        NM_TARGET="$GPROF_BIN"
-    elif [ -r "/proc/$SRV_PID/exe" ]; then
+    if [ -r "/proc/$SRV_PID/exe" ]; then
         NM_TARGET="/proc/$SRV_PID/exe"
     fi
     printf 'nm_target=%s\n' "${NM_TARGET:-none}"
     if [ -n "$NM_TARGET" ] && command -v nm >/dev/null 2>&1; then
         sym_count=$(nm -n "$NM_TARGET" 2>/dev/null | wc -l || echo 0)
         printf 'nm_symbol_count=%s\n' "$sym_count"
-        printf -- '--- nm head ---\n'
-        nm -n "$NM_TARGET" 2>/dev/null | head -n 30 || true
     else
         printf 'nm_symbol_count=0\n'
     fi
@@ -157,6 +167,21 @@ capture_snapshot "before"
 perf_unavailable=0
 perf_stat_unavailable=0
 strace_unavailable=0
+hw_pmu_available=0
+perf_callgraph_mode="fp"
+perf_events="cpu-clock"
+
+if [ "$USE_DWARF" -eq 1 ]; then
+    perf_callgraph_mode="dwarf,16384"
+fi
+
+# Auto-detect bare-metal hardware PMUs (available on c7i.metal-24xl / native Linux; absent on WSL2)
+if command -v perf >/dev/null 2>&1; then
+    if perf stat -e cycles -p "$SRV_PID" -- sleep 0.1 >/dev/null 2>&1; then
+        hw_pmu_available=1
+        perf_events="cycles,LLC-load-misses,branch-misses,dTLB-load-misses"
+    fi
+fi
 
 loadgen \
     --ca "$CA" --target "$TARGET" --corpus "$CORPUS" \
@@ -168,9 +193,23 @@ LG_PID=$!
 
 sleep 1
 if command -v perf >/dev/null 2>&1; then
-    if ! perf record -e cpu-clock -F 999 -g -p "$SRV_PID" -o "$OUT_DIR/perf.data" -- sleep "$DURATION" \
+    # IMPORTANT: Write perf.data to native Linux /tmp (NEVER directly to Windows 9p/drvfs /out,
+    # which rejects perf ring-buffer mmap page writes with EFAULT: Bad address).
+    if ! perf record -e "$perf_events" -F 999 --call-graph "$perf_callgraph_mode" \
+        -p "$SRV_PID" -o "$TMP_PERF_DATA" -- sleep "$DURATION" \
         > "$RAW_DIR/perf_record.log" 2>&1; then
-        perf_unavailable=1
+        # Fallback to single software cpu-clock event if multi-PMU recording failed
+        if [ "$hw_pmu_available" -eq 1 ]; then
+            hw_pmu_available=0
+            perf_events="cpu-clock"
+            if ! perf record -e cpu-clock -F 999 --call-graph "$perf_callgraph_mode" \
+                -p "$SRV_PID" -o "$TMP_PERF_DATA" -- sleep "$DURATION" \
+                >> "$RAW_DIR/perf_record.log" 2>&1; then
+                perf_unavailable=1
+            fi
+        else
+            perf_unavailable=1
+        fi
     fi
 else
     perf_unavailable=1
@@ -180,9 +219,33 @@ fi
 wait "$LG_PID" || true
 capture_snapshot "after"
 
-if [ "$perf_unavailable" -eq 0 ] && [ -s "$OUT_DIR/perf.data" ]; then
-    perf report -i "$OUT_DIR/perf.data" --stdio --no-children --percent-limit 0.5 \
+flamegraph_generated=0
+firefox_profile_generated=0
+
+if [ "$perf_unavailable" -eq 0 ] && [ -s "$TMP_PERF_DATA" ]; then
+    perf report -i "$TMP_PERF_DATA" --stdio --no-children --percent-limit 0.5 \
         > "$OUT_DIR/perf_hotspots.txt" 2> "$RAW_DIR/perf_report.err" || true
+
+    if perf script -i "$TMP_PERF_DATA" -F +pid > "$TMP_PERF_SCRIPT" 2> "$RAW_DIR/perf_script.err"; then
+        if [ -s "$TMP_PERF_SCRIPT" ]; then
+            gzip -c "$TMP_PERF_SCRIPT" > "$PROF_DIR/firefox_profile.perf.gz" && firefox_profile_generated=1
+            DIFF_ARG=()
+            if [ -n "$DIFF_BASE" ] && [ -f "$DIFF_BASE" ]; then
+                DIFF_ARG=(--diff-base "$DIFF_BASE")
+            fi
+            if python3 "$SCRIPT_DIR/render_flamegraph.py" \
+                --perf-script "$TMP_PERF_SCRIPT" \
+                --out-dir "$PROF_DIR" \
+                --run-dir "$OUT_DIR" \
+                --title "Server Profile ($(basename "$OUT_DIR"))" \
+                "${DIFF_ARG[@]}" > "$RAW_DIR/flamegraph.log" 2>&1; then
+                [ -s "$PROF_DIR/cpu_flamegraph.svg" ] && flamegraph_generated=1
+            fi
+        fi
+    fi
+
+    # Delete large temporary perf.data immediately after rendering visuals
+    rm -f "$TMP_PERF_DATA" "$TMP_PERF_SCRIPT"
 
     loadgen \
         --ca "$CA" --target "$TARGET" --corpus "$CORPUS" \
@@ -191,12 +254,22 @@ if [ "$perf_unavailable" -eq 0 ] && [ -s "$OUT_DIR/perf.data" ]; then
         --entities "$ENTITIES" --entity-mix "$ENTITY_MIX" --entity-seed "$ENTITY_SEED" \
         > "$OUT_DIR/perf_stat_loadgen.json" 2> "$RAW_DIR/perf_stat_loadgen.err" &
     LG_STAT_PID=$!
-    if ! perf stat -e task-clock,context-switches,cpu-migrations,page-faults,minor-faults,major-faults \
+    STAT_EVENTS="task-clock,context-switches,cpu-migrations,page-faults,minor-faults,major-faults"
+    if [ "$hw_pmu_available" -eq 1 ]; then
+        STAT_EVENTS="cycles,instructions,branches,branch-misses,LLC-loads,LLC-load-misses,dTLB-load-misses,$STAT_EVENTS"
+    fi
+    if ! perf stat -e "$STAT_EVENTS" \
         -p "$SRV_PID" -o "$OUT_DIR/perf_stat.txt" -- sleep 3 \
         > "$RAW_DIR/perf_stat.log" 2>&1; then
         perf_stat_unavailable=1
     fi
     wait "$LG_STAT_PID" || true
+
+    # Optional Intel Top-Down (TMA) pass on bare-metal Xeon
+    if [ "$hw_pmu_available" -eq 1 ]; then
+        perf stat --topdown -p "$SRV_PID" -o "$OUT_DIR/perf_topdown.txt" -- sleep 1 \
+            > "$RAW_DIR/perf_topdown.log" 2>&1 || rm -f "$OUT_DIR/perf_topdown.txt"
+    fi
 else
     perf_stat_unavailable=1
     printf '# perf_unavailable=1\n' > "$OUT_DIR/perf_hotspots.txt"
@@ -232,23 +305,19 @@ else
     printf 'strace binary not found\n' > "$RAW_DIR/strace.err"
 fi
 
-gprof_bin_exists=0
-gprof_has_mcount=0
-if [ -n "$GPROF_BIN" ] && [ -f "$GPROF_BIN" ]; then
-    gprof_bin_exists=1
-    if command -v nm >/dev/null 2>&1 && nm -n "$GPROF_BIN" 2>/dev/null | grep -qE '(mcount|__fentry__)'; then
-        gprof_has_mcount=1
-    fi
-fi
-
 {
     printf 'perf_unavailable=%s\n' "$perf_unavailable"
     printf 'perf_stat_unavailable=%s\n' "$perf_stat_unavailable"
+    printf 'hw_pmu_available=%s\n' "$hw_pmu_available"
+    printf 'perf_events=%s\n' "$perf_events"
+    printf 'perf_callgraph=%s\n' "$perf_callgraph_mode"
+    printf 'flamegraph_generated=%s\n' "$flamegraph_generated"
+    printf 'firefox_profile_generated=%s\n' "$firefox_profile_generated"
     printf 'strace_unavailable=%s\n' "$strace_unavailable"
-    printf 'gprof_bin=%s\n' "${GPROF_BIN:-none}"
-    printf 'gprof_bin_exists=%s\n' "$gprof_bin_exists"
-    printf 'gprof_has_pg_mcount=%s\n' "$gprof_has_mcount"
-    if [ "$perf_unavailable" -eq 1 ] && [ "$gprof_bin_exists" -eq 1 ]; then
-        printf 'fallback_note=perf_event_open unavailable; gprof binary available at %s (mcount=%s)\n' "$GPROF_BIN" "$gprof_has_mcount"
-    fi
 } > "$RAW_DIR/profiler_status.txt"
+
+# Refresh bottleneck_view.html so it includes perf_stat, perf_topdown, and strace tables
+python3 "$SCRIPT_DIR/render_flamegraph.py" \
+    --out-dir "$PROF_DIR" \
+    --run-dir "$OUT_DIR" \
+    --title "Server Profile ($(basename "$OUT_DIR"))" >> "$RAW_DIR/flamegraph.log" 2>&1 || true

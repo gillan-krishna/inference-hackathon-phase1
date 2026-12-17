@@ -120,23 +120,44 @@ def parse_strace(run_dir):
         return None
 
     counts = {}
+    by_time = []
     total_calls = 0
-    pat = re.compile(r"^\s*[\d.]+\s+[\d.]+\s+[\d.]+\s+(\d+)\s+(?:(\d+)\s+)?([A-Za-z0-9_]+)\s*$")
+    pat = re.compile(
+        r"^\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s+(?:(\d+)\s+)?([A-Za-z0-9_]+)\s*$"
+    )
     for line in txt.splitlines():
         m = pat.match(line)
         if not m:
             continue
-        calls = int(m.group(1))
-        name = m.group(3)
+        time_pct = float(m.group(1))
+        seconds = float(m.group(2))
+        us_per_call = round(float(m.group(3)))
+        calls = int(m.group(4))
+        errors = int(m.group(5) or 0)
+        name = m.group(6)
         if name == "total":
             total_calls = calls
         else:
             counts[name] = counts.get(name, 0) + calls
+            by_time.append(
+                {
+                    "syscall": name,
+                    "time_pct": time_pct,
+                    "seconds": seconds,
+                    "us_per_call": us_per_call,
+                    "calls": calls,
+                    "errors": errors,
+                    "calls_per_req": round(calls / req_ok, 4),
+                }
+            )
     if total_calls == 0:
         total_calls = sum(counts.values())
+    by_time.sort(key=lambda r: r["time_pct"], reverse=True)
 
     def rate(name):
         return round(counts.get(name, 0) / req_ok, 4)
+
+    epoll_calls = counts.get("epoll_wait", 0) + counts.get("epoll_pwait", 0) + counts.get("epoll_pwait2", 0)
 
     return {
         "requests_ok": req_ok,
@@ -153,8 +174,9 @@ def parse_strace(run_dir):
         "write_per_req": rate("write"),
         "writev_per_req": rate("writev"),
         "futex_per_req": rate("futex"),
-        "epoll_wait_per_req": rate("epoll_wait"),
+        "epoll_wait_per_req": round(epoll_calls / req_ok, 4),
         "raw_counts": counts,
+        "by_time": by_time,
     }
 
 
@@ -284,19 +306,23 @@ def parse_telemetry_raw(run_dir):
         for tid, a in after_threads.items():
             b = before_threads.get(tid, {"utime": 0, "stime": 0})
             d = max(0, (a["utime"] + a["stime"]) - (b["utime"] + b["stime"]))
-            deltas.append((tid, d))
+            deltas.append((tid, str(a.get("comm", "")), d))
         if len(deltas) == 1:
             worker_cpu_skew_ratio = 1.0
         elif len(deltas) >= 2:
-            worker_deltas = [d for tid, d in deltas if tid != srv_pid]
-            if worker_deltas and max(worker_deltas) > 20:
-                main_delta = next((d for tid, d in deltas if tid == srv_pid), None)
-                if main_delta is not None and main_delta <= 2:
-                    active = worker_deltas
-                else:
-                    active = [d for _, d in deltas]
+            named_workers = [d for _, comm, d in deltas if comm.startswith("worker-")]
+            if len(named_workers) >= 2:
+                active = named_workers
             else:
-                active = [d for _, d in deltas]
+                worker_deltas = [d for tid, comm, d in deltas if tid != srv_pid and not comm.startswith("sink-")]
+                if worker_deltas and max(worker_deltas) > 20:
+                    main_delta = next((d for tid, _, d in deltas if tid == srv_pid), None)
+                    if main_delta is not None and main_delta <= 2:
+                        active = worker_deltas
+                    else:
+                        active = [d for _, _, d in deltas]
+                else:
+                    active = [d for _, _, d in deltas]
             max_d = max(active)
             min_d = min(active)
             if max_d == 0:
@@ -372,7 +398,167 @@ def compute_core_metrics(run_dir):
     return cores_tested, cand_by_core, base_by_core, ratios_by_core, cap_ratios
 
 
-def build_diagnostic_flags(nginx_gate, ratios_by_core, cand_by_core, syscalls, telemetry, hotspots):
+STAGE_CHILDREN = {
+    "rx_quic_h3": ("req_total",),
+    "req_total": (
+        "json_parse",
+        "store_hit",
+        "store_precomp",
+        "store_cold_pread",
+        "gbdt_infer",
+        "resp_format",
+        "sink_stage",
+    ),
+    "sink_flush": ("sink_write_io", "sink_writev_io", "sink_futex_wait"),
+}
+TOP_LEVEL_ACTIVE_STAGES = (
+    "rx_recvmmsg",
+    "rx_quic_h3",
+    "sink_flush",
+    "tx_flush_dirty",
+    "timer_expire",
+)
+
+
+def compute_stage_breakdown(trace_summary):
+    """Compute non-double-counted Exclusive (Self) vs Inclusive wall-clock breakdown."""
+    if not trace_summary or not isinstance(trace_summary.get("stages"), list):
+        return None
+    stages = [s for s in trace_summary["stages"] if int(s.get("count", 0)) > 0]
+    by_name = {str(s.get("name", "")): s for s in stages}
+    startup = [s for s in stages if str(s.get("cat", "")) == "startup"]
+    idle = by_name.get("epoll_wait")
+    idle_us = float(idle.get("total_us", 0.0)) if idle else 0.0
+
+    active_total_us = sum(
+        float(by_name[n].get("total_us", 0.0)) for n in TOP_LEVEL_ACTIVE_STAGES if n in by_name
+    )
+    if active_total_us <= 0.0:
+        active_total_us = sum(
+            float(s.get("total_us", 0.0))
+            for s in stages
+            if str(s.get("cat", "")) != "startup" and str(s.get("name", "")) != "epoll_wait"
+        ) or 1.0
+
+    steady = []
+    for name, s in by_name.items():
+        if str(s.get("cat", "")) == "startup" or name == "epoll_wait":
+            continue
+        incl_us = float(s.get("total_us", 0.0))
+        children = STAGE_CHILDREN.get(name, ())
+        child_us = sum(float(by_name[c].get("total_us", 0.0)) for c in children if c in by_name)
+        excl_us = max(0.0, incl_us - child_us)
+        steady.append(
+            {
+                "name": name,
+                "cat": str(s.get("cat", "")),
+                "count": int(s.get("count", 0)),
+                "incl_us": round(incl_us, 3),
+                "excl_us": round(excl_us, 3),
+                "excl_share_pct": round(100.0 * excl_us / active_total_us, 2),
+                "incl_share_pct": round(100.0 * incl_us / active_total_us, 2),
+                "avg_us": round(float(s.get("avg_us", 0.0)), 3),
+                "p50_us": round(float(s.get("p50_us", 0.0)), 3),
+                "p95_us": round(float(s.get("p95_us", 0.0)), 3),
+                "p99_us": round(float(s.get("p99_us", 0.0)), 3),
+                "max_us": round(float(s.get("max_us", 0.0)), 3),
+                "arg_avg": s.get("arg_avg"),
+                "arg_max": s.get("arg_max"),
+            }
+        )
+    steady.sort(key=lambda r: (r["excl_us"], r["incl_us"]), reverse=True)
+    tot_wall_us = active_total_us + idle_us
+    return {
+        "active_total_us": round(active_total_us, 3),
+        "idle_total_us": round(idle_us, 3),
+        "active_pct_of_wall": round((100.0 * active_total_us / tot_wall_us), 2) if tot_wall_us > 0 else 0.0,
+        "startup_total_us": round(sum(float(s.get("total_us", 0.0)) for s in startup), 3),
+        "startup": startup,
+        "idle": idle,
+        "steady": steady,
+    }
+
+
+def compute_profile_summary(perf_lg, trace_lg, perf_stat, trace_summary, stage_breakdown):
+    """Compute CPU utilization, workload throughput, and Client-vs-Server Latency Gap."""
+    out = {}
+    if perf_lg:
+        lat = perf_lg.get("latency_us") or {}
+        out["perf_loadgen"] = {
+            "connections": int(perf_lg.get("connections", 0) or 0),
+            "requests_ok": int(perf_lg.get("requests_ok", 0) or 0),
+            "throughput_rps": round(float(perf_lg.get("throughput_rps", 0.0) or 0.0), 1),
+            "p50_us": int(lat.get("p50", 0) or 0),
+            "p99_us": int(lat.get("p99", 0) or 0),
+            "max_us": int(lat.get("max", 0) or 0),
+            "error_rate": float(perf_lg.get("error_rate", 0.0) or 0.0),
+        }
+    if trace_lg:
+        lat = trace_lg.get("latency_us") or {}
+        out["trace_loadgen"] = {
+            "connections": int(trace_lg.get("connections", 0) or 0),
+            "requests_ok": int(trace_lg.get("requests_ok", 0) or 0),
+            "throughput_rps": round(float(trace_lg.get("throughput_rps", 0.0) or 0.0), 1),
+            "p50_us": int(lat.get("p50", 0) or 0),
+            "p99_us": int(lat.get("p99", 0) or 0),
+            "max_us": int(lat.get("max", 0) or 0),
+            "error_rate": float(trace_lg.get("error_rate", 0.0) or 0.0),
+        }
+
+    if perf_stat:
+        tc_ms = perf_stat.get("task-clock", 0.0)
+        secs = perf_stat.get("seconds", 0.0)
+        cpus_used = (tc_ms / (secs * 1000.0)) if secs > 0 else 0.0
+        n_workers = max(1, len((trace_summary or {}).get("workers", [])) or 4)
+        cpu_eff = {
+            "cpus_utilized": round(cpus_used, 3),
+            "worker_cores": n_workers,
+            "cpu_util_pct": round((100.0 * cpus_used / n_workers), 2) if n_workers > 0 else 0.0,
+            "ctx_switches_per_sec": round((perf_stat.get("context-switches", 0.0) / secs), 1) if secs > 0 else 0.0,
+        }
+        if perf_stat.get("cycles", 0.0) > 0 and perf_stat.get("instructions", 0.0) > 0:
+            cpu_eff["ipc"] = round(perf_stat["instructions"] / perf_stat["cycles"], 3)
+        if perf_stat.get("branches", 0.0) > 0 and "branch-misses" in perf_stat:
+            cpu_eff["branch_miss_pct"] = round(100.0 * perf_stat["branch-misses"] / perf_stat["branches"], 3)
+        if perf_stat.get("LLC-loads", 0.0) > 0 and "LLC-load-misses" in perf_stat:
+            cpu_eff["llc_miss_pct"] = round(100.0 * perf_stat["LLC-load-misses"] / perf_stat["LLC-loads"], 3)
+        out["cpu_efficiency"] = cpu_eff
+
+    if trace_lg and trace_summary and isinstance(trace_summary.get("stages"), list):
+        by_name = {str(s.get("name", "")): s for s in trace_summary["stages"]}
+        c_p50 = float((trace_lg.get("latency_us") or {}).get("p50", 0.0) or 0.0)
+        c_p99 = float((trace_lg.get("latency_us") or {}).get("p99", 0.0) or 0.0)
+        req_p50 = float((by_name.get("req_total") or {}).get("p50_us", 0.0))
+        sf_p50 = float((by_name.get("sink_flush") or {}).get("p50_us", 0.0))
+        rx_p50 = float((by_name.get("rx_quic_h3") or {}).get("p50_us", 0.0))
+        tx_p50 = float((by_name.get("tx_flush_dirty") or {}).get("p50_us", 0.0))
+        srv_pipe_p50 = req_p50 + sf_p50 + rx_p50 + tx_p50
+        gap_p50_us = max(0.0, c_p50 - srv_pipe_p50)
+        gap_p50_pct = (100.0 * gap_p50_us / c_p50) if c_p50 > 0 else 0.0
+        out["latency_gap"] = {
+            "client_p50_us": round(c_p50, 1),
+            "client_p99_us": round(c_p99, 1),
+            "server_req_p50_us": round(req_p50, 2),
+            "server_sink_flush_p50_us": round(sf_p50, 2),
+            "server_pipeline_p50_us": round(srv_pipe_p50, 2),
+            "wire_queue_gap_p50_us": round(gap_p50_us, 1),
+            "wire_queue_gap_p50_pct": round(gap_p50_pct, 1),
+        }
+
+    return out
+
+
+def build_diagnostic_flags(
+    nginx_gate,
+    ratios_by_core,
+    cand_by_core,
+    syscalls,
+    telemetry,
+    hotspots,
+    profile_summary=None,
+    stage_breakdown=None,
+    trace_summary=None,
+):
     flags = []
     if nginx_gate is False:
         flags.append("GATE_BELOW_1_20X")
@@ -411,6 +597,31 @@ def build_diagnostic_flags(nginx_gate, ratios_by_core, cand_by_core, syscalls, t
         if p99 > slo or (p50 > 0 and p99 > 10.0 * p50):
             flags.append("HIGH_TAIL_P99")
             break
+
+    if profile_summary:
+        cpu_eff = profile_summary.get("cpu_efficiency") or {}
+        if cpu_eff.get("cpu_util_pct") is not None and cpu_eff["cpu_util_pct"] < 50.0:
+            flags.append("LOW_CPU_UTIL_OFFCPU_STALL")
+        lgap = profile_summary.get("latency_gap") or {}
+        if (
+            lgap.get("wire_queue_gap_p50_pct", 0.0) >= 30.0
+            and lgap.get("wire_queue_gap_p50_us", 0.0) >= 1000.0
+        ):
+            flags.append("WIRE_QUEUE_GAP_CHECK_QLOG")
+
+    if stage_breakdown and stage_breakdown.get("steady"):
+        by_st = {s["name"]: s for s in stage_breakdown["steady"]}
+        sink_io_pct = (
+            by_st.get("sink_write_io", {}).get("excl_share_pct", 0.0)
+            + by_st.get("sink_writev_io", {}).get("excl_share_pct", 0.0)
+        )
+        if sink_io_pct >= 35.0:
+            flags.append("SINK_IO_DOMINATED")
+
+    if trace_summary and isinstance(trace_summary.get("models"), list):
+        p99s = sorted(float(m.get("p99_us", 0.0)) for m in trace_summary["models"] if int(m.get("count", 0)) > 0)
+        if len(p99s) >= 2 and p99s[len(p99s) // 2] > 0.0 and p99s[-1] > 5.0 * p99s[len(p99s) // 2]:
+            flags.append("MODEL_TAIL_SKEW")
 
     return flags
 
@@ -471,16 +682,65 @@ def render_markdown(report):
         )
         lines.append("")
 
+    prof_sum = report.get("profile_summary") or {}
+    if prof_sum:
+        lines.append("## Profiling Workload, CPU Efficiency & Latency Gap")
+        lines.append("")
+        plg = prof_sum.get("perf_loadgen")
+        tlg = prof_sum.get("trace_loadgen")
+        if plg:
+            lines.append(
+                f"- **`server-prof` loadgen** ({plg['connections']} conns): **{plg['throughput_rps']:.1f} RPS**, "
+                f"p50={plg['p50_us']} us, p99={plg['p99_us']} us, max={plg['max_us']} us, err={plg['error_rate']:.4%}"
+            )
+        if tlg:
+            lines.append(
+                f"- **`server-trace` loadgen** ({tlg['connections']} conns): **{tlg['throughput_rps']:.1f} RPS**, "
+                f"p50={tlg['p50_us']} us, p99={tlg['p99_us']} us, max={tlg['max_us']} us, err={tlg['error_rate']:.4%}"
+            )
+        ce = prof_sum.get("cpu_efficiency")
+        if ce:
+            pmu_str = ""
+            if "ipc" in ce:
+                pmu_str += f", IPC={ce['ipc']:.3f}"
+            if "branch_miss_pct" in ce:
+                pmu_str += f", branch_miss={ce['branch_miss_pct']:.2f}%"
+            if "llc_miss_pct" in ce:
+                pmu_str += f", llc_miss={ce['llc_miss_pct']:.2f}%"
+            lines.append(
+                f"- **CPU Efficiency (`perf stat`)**: **{ce['cpus_utilized']:.2f} / {ce['worker_cores']} CPUs "
+                f"({ce['cpu_util_pct']:.1f}%)**, ctx_switches={ce['ctx_switches_per_sec']:.0f}/s{pmu_str}"
+            )
+        lgap = prof_sum.get("latency_gap")
+        if lgap:
+            lines.append(
+                f"- **Client-vs-Server Latency Gap**: client p50={lgap['client_p50_us']:.0f} us vs "
+                f"server pipeline p50={lgap['server_pipeline_p50_us']:.0f} us "
+                f"(req={lgap['server_req_p50_us']:.1f} us, sink_flush={lgap['server_sink_flush_p50_us']:.0f} us) "
+                f"-> **gap={lgap['wire_queue_gap_p50_us']:.0f} us ({lgap['wire_queue_gap_p50_pct']:.1f}%)**"
+            )
+        lines.append("")
+
     if report["syscalls"]:
         sc = report["syscalls"]
-        lines.append("## Syscall Rates (per Request)")
+        lines.append("## Syscall Rates & Latency (from `strace`)")
         lines.append("")
         lines.append(
-            f"total={sc['total_syscalls_per_req']}, recvmmsg={sc['recvmmsg_per_req']}, "
+            f"total={sc['total_syscalls_per_req']}/req, recvmmsg={sc['recvmmsg_per_req']}, "
             f"sendmmsg={sc['sendmmsg_per_req']}, pread64={sc['pread64_per_req']}, "
             f"io_uring_enter={sc['io_uring_enter_per_req']}, write={sc['write_per_req']}, "
             f"writev={sc['writev_per_req']}, futex={sc['futex_per_req']}, epoll_wait={sc['epoll_wait_per_req']}"
         )
+        by_time = sc.get("by_time") or []
+        if by_time:
+            lines.append("")
+            lines.append("| Syscall | % Time | Total (s) | Avg (us/call) | Calls | Calls/Req | Errors |")
+            lines.append("|---|---:|---:|---:|---:|---:|---:|")
+            for r in by_time[:10]:
+                lines.append(
+                    f"| `{r['syscall']}` | {r['time_pct']:.1f}% | {r['seconds']:.3f} | "
+                    f"{r['us_per_call']} | {r['calls']} | {r['calls_per_req']:.4f} | {r['errors']} |"
+                )
         lines.append("")
 
     tel = report["telemetry"]
@@ -503,6 +763,82 @@ def render_markdown(report):
         lines.append("|---:|---|")
         for h in report["hotspots"]:
             lines.append(f"| {h['pct']:.2f}% | `{h['symbol']}` |")
+        lines.append("")
+
+    sb = report.get("stage_breakdown")
+    trace_sum = report.get("trace_summary")
+    if sb and sb.get("steady"):
+        lines.append("## Wall-Clock Stage Latency & Off-CPU Breakdown (`server-trace`, Exclusive vs Inclusive)")
+        lines.append("")
+        lines.append(
+            f"- Disjoint Worker Wall Time: active=**{sb['active_total_us'] / 1000.0:.1f} ms ({sb['active_pct_of_wall']:.1f}%)**, "
+            f"idle (`epoll_wait`)=**{sb['idle_total_us'] / 1000.0:.1f} ms**, "
+            f"startup=**{sb['startup_total_us'] / 1000.0:.1f} ms**"
+        )
+        lines.append("")
+        lines.append(
+            "| Stage | Cat | Count | Avg/Max Arg | Incl (ms) | Excl (ms) | Active Share | Avg (us) | p50 (us) | p99 (us) | Max (us) |"
+        )
+        lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for s in sb["steady"]:
+            arg_str = f"{s['arg_avg']:.1f}/{int(s['arg_max'])}" if s.get("arg_avg") is not None else "-"
+            lines.append(
+                f"| `{s['name']}` | {s['cat']} | {s['count']} | {arg_str} | "
+                f"{s['incl_us'] / 1000.0:.2f} | {s['excl_us'] / 1000.0:.2f} | {s['excl_share_pct']:.1f}% | "
+                f"{s['avg_us']:.2f} | {s['p50_us']:.2f} | {s['p99_us']:.2f} | {s['max_us']:.2f} |"
+            )
+        lines.append("")
+        if sb.get("startup"):
+            lines.append("### Startup Breakdown")
+            lines.append("")
+            lines.append("| Startup Stage | Count | Total (ms) | p50 (ms) | Max (ms) |")
+            lines.append("|---|---:|---:|---:|---:|")
+            for st in sorted(sb["startup"], key=lambda x: float(x.get("total_us", 0.0)), reverse=True):
+                lines.append(
+                    f"| `{st.get('name', '')}` | {int(st.get('count', 0))} | "
+                    f"{float(st.get('total_us', 0.0)) / 1000.0:.2f} | "
+                    f"{float(st.get('p50_us', 0.0)) / 1000.0:.2f} | "
+                    f"{float(st.get('max_us', 0.0)) / 1000.0:.2f} |"
+                )
+            lines.append("")
+
+    if trace_sum and trace_sum.get("workers"):
+        lines.append("### Per-Worker Utilization & Skew (`server-trace`)")
+        lines.append("")
+        lines.append("| Worker | Requests | Active (ms) | Idle (ms) | Active % | Sink Flush (ms) | RX QUIC/H3 (ms) | TX Flush (ms) |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+        for w in trace_sum["workers"]:
+            lines.append(
+                f"| `{w.get('name', '')}` | {int(w.get('req_count', 0))} | "
+                f"{float(w.get('active_us', 0.0)) / 1000.0:.1f} | {float(w.get('idle_us', 0.0)) / 1000.0:.1f} | "
+                f"{float(w.get('active_pct', 0.0)):.1f}% | {float(w.get('sink_flush_us', 0.0)) / 1000.0:.1f} | "
+                f"{float(w.get('rx_quic_us', 0.0)) / 1000.0:.1f} | {float(w.get('tx_flush_us', 0.0)) / 1000.0:.1f} |"
+            )
+        lines.append("")
+
+    if trace_sum and trace_sum.get("models"):
+        models = sorted(trace_sum["models"], key=lambda m: float(m.get("total_us", 0.0)), reverse=True)
+        tot_m = sum(float(m.get("total_us", 0.0)) for m in models) or 1.0
+        lines.append("### Per-Model Latency Attribution")
+        lines.append("")
+        lines.append("| Model | Count | Total (ms) | Share | Avg (us) | p50 (us) | p99 (us) | Max (us) |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+        for m in models:
+            m_us = float(m.get("total_us", 0.0))
+            lines.append(
+                f"| `{m.get('name', '')}` | {int(m.get('count', 0))} | {m_us / 1000.0:.2f} | "
+                f"{100.0 * m_us / tot_m:.1f}% | {float(m.get('avg_us', 0.0)):.2f} | "
+                f"{float(m.get('p50_us', 0.0)):.2f} | {float(m.get('p99_us', 0.0)):.2f} | "
+                f"{float(m.get('max_us', 0.0)):.2f} |"
+            )
+        lines.append("")
+
+    visuals = report.get("visual_profiles") or {}
+    if visuals:
+        lines.append("## Visual Profile Artifacts")
+        lines.append("")
+        for label, rel_p in visuals.items():
+            lines.append(f"- **{label}**: `{rel_p}`")
         lines.append("")
 
     lines.append("## Diagnostic Flags")
@@ -584,9 +920,34 @@ def main():
     hotspots = parse_perf_hotspots(run_dir)
     perf_stat = parse_perf_stat(run_dir)
     telemetry = parse_telemetry_raw(run_dir)
+    trace_summary = read_json(run_dir / "trace_summary.json")
+    trace_lg = read_json(run_dir / "trace_loadgen.json")
+    stage_breakdown = compute_stage_breakdown(trace_summary)
+    profile_summary = compute_profile_summary(perf_lg, trace_lg, perf_stat, trace_summary, stage_breakdown)
+
+    visual_profiles = {}
+    prof_dir = run_dir / "profiles"
+    if prof_dir.is_dir():
+        for label, fname in (
+            ("Unified Bottleneck Dashboard (open in browser)", "bottleneck_view.html"),
+            ("On-CPU FlameGraph SVG", "cpu_flamegraph.svg"),
+            ("Differential FlameGraph SVG (vs baseline)", "cpu_diff.svg"),
+            ("Firefox Profiler Capture (drag to profiler.firefox.com)", "firefox_profile.perf.gz"),
+            ("Perfetto Timeline Trace (drag to ui.perfetto.dev)", "trace_perfetto.json"),
+        ):
+            if (prof_dir / fname).is_file():
+                visual_profiles[label] = f"profiles/{fname}"
 
     diag_flags = build_diagnostic_flags(
-        nginx_20pct_gate, ratios_by_core, cand_by_core, syscalls, telemetry, hotspots
+        nginx_20pct_gate,
+        ratios_by_core,
+        cand_by_core,
+        syscalls,
+        telemetry,
+        hotspots,
+        profile_summary=profile_summary,
+        stage_breakdown=stage_breakdown,
+        trace_summary=trace_summary,
     )
 
     gates = {
@@ -684,7 +1045,11 @@ def main():
         "syscalls": syscalls,
         "telemetry": telemetry,
         "perf_stat": perf_stat,
+        "profile_summary": profile_summary,
         "hotspots": hotspots,
+        "trace_summary": trace_summary,
+        "stage_breakdown": stage_breakdown,
+        "visual_profiles": visual_profiles,
         "diagnostic_flags": diag_flags,
         "comparison": {
             "best_file": str(best_path).replace("\\", "/"),

@@ -1,0 +1,8 @@
+perf_unavailable=0
+perf_stat_unavailable=0
+hw_pmu_available=0
+perf_events=cpu-clock
+perf_callgraph=fp
+flamegraph_generated=1
+firefox_profile_generated=1
+strace_unavailable=0

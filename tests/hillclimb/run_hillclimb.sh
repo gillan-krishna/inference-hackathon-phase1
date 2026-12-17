@@ -245,8 +245,12 @@ HOST_MODELS=$(host_path "$ROOT_DIR/kit/sample/models")
 HOST_SAMPLE=$(host_path "$ROOT_DIR/kit/sample")
 
 ensure_images() {
-    if ! docker image inspect "$LAB_IMAGE" >/dev/null 2>&1; then
-        echo "== Building $LAB_IMAGE (--cpu-quota=400000) =="
+    local lab_ver=""
+    if docker image inspect "$LAB_IMAGE" >/dev/null 2>&1; then
+        lab_ver=$(docker image inspect --format '{{index .Config.Labels "hc.lab.version"}}' "$LAB_IMAGE" 2>/dev/null || true)
+    fi
+    if [ "$lab_ver" != "2" ]; then
+        echo "== Building $LAB_IMAGE (v2: fp-debug deps, --cpu-quota=400000) =="
         docker build --cpu-quota=400000 -f tests/hillclimb/Dockerfile.lab -t "$LAB_IMAGE" .
     fi
     if [ "$MODE" != "sanitize" ] && [ "$MODE" != "profile-only" ]; then
@@ -573,26 +577,24 @@ run_ab_timing() {
 }
 
 run_profiler_stage() {
-    echo "== Building build/server-prof inside $LAB_IMAGE =="
+    echo "== Building build/server-prof and build/server-trace inside $LAB_IMAGE =="
     docker run --rm --name "hc-lab-profbuild-$RUN_ID" --cpus=4 --memory=2g \
         -v "$HOST_ROOT:/work" \
         "$LAB_IMAGE" bash -lc '
 set -euo pipefail
 cd /work
 mkdir -p build
-CFLAGS_BASE="-std=c17 -Wall -Wextra -Wpedantic -Werror -Wconversion -Wsign-conversion -Wshadow -Wcast-qual -Wcast-align=strict -Wformat=2 -Wundef -Wvla -Wdouble-promotion -Wnull-dereference -Wimplicit-fallthrough -Wswitch-enum -Wunused -Wuninitialized -Wpointer-arith -Wwrite-strings -Wstack-usage=262144 -Wstrict-prototypes -Wmissing-prototypes -Wold-style-definition -Iinclude -D_GNU_SOURCE"
-if grep -qE "^release-prof:" Makefile; then
-    make -j4 release-prof
-else
-    gcc -O3 -g -fno-omit-frame-pointer $CFLAGS_BASE src/*.c -o build/server-prof
+make -j4 release-prof
+if grep -qE "^release-trace:" Makefile; then
+    make -j4 release-trace
 fi
 '
 
     local srv_cname="hc-srv-prof-$RUN_ID"
     local sinks_dir="$SINKS_ROOT/prof"
     rm -rf "$sinks_dir"
-    mkdir -p "$sinks_dir"
-    chmod 777 "$sinks_dir" || true
+    mkdir -p "$sinks_dir" "$OUT_DIR/profiles"
+    chmod 777 "$sinks_dir" "$OUT_DIR/profiles" || true
     local host_sinks
     host_sinks=$(host_path "$sinks_dir")
 
@@ -617,21 +619,75 @@ fi
         return 1
     fi
 
+    local diff_args=()
+    local best_folded="$CACHE_DIR/best_cpu_folded.txt"
+    if [ -f "$best_folded" ]; then
+        diff_args=(--diff-base "/work/results/hillclimb/baseline_cache/$MODE/best_cpu_folded.txt")
+    fi
+
     docker run --rm --name "hc-lab-prof-$RUN_ID" \
         --pid="container:$srv_cname" --network="container:$srv_cname" \
         --cpuset-cpus "$OUT_LG_CPUS" --memory 2g \
-        --cap-add SYS_PTRACE --cap-add PERFMON --security-opt seccomp=unconfined \
+        --cap-add SYS_PTRACE --cap-add PERFMON --cap-add SYS_ADMIN --security-opt seccomp=unconfined \
         -v "$HOST_ROOT:/work:ro" -v "$HOST_CERTS:/certs:ro" \
         -v "$HOST_DATA:/data:ro" -v "$HOST_SAMPLE:/sample:ro" -v "$HOST_OUT:/out" \
         "$LAB_IMAGE" bash /work/tests/hillclimb/collect_telemetry.sh \
         --out-dir /out --ca /certs/ca.pem --target 127.0.0.1:8443 \
         --corpus /sample/corpus.bin --entities /data/entities.keys \
         --duration 5 --connections "$CONNECTIONS" --threads "$OUT_LG_THREADS" \
-        --gprof-bin /work/build/server-prof
+        "${diff_args[@]}"
 
     docker stop -t 5 "$srv_cname" >/dev/null 2>&1 || true
     docker logs "$srv_cname" > "$OUT_DIR/prof_server.log" 2>&1 || true
     docker rm -f "$srv_cname" >/dev/null 2>&1 || true
+
+    if [ ! -f "$best_folded" ] && [ -s "$OUT_DIR/profiles/cpu_folded.txt" ]; then
+        cp "$OUT_DIR/profiles/cpu_folded.txt" "$best_folded"
+    fi
+
+    # Stage 3b: R3/R9-clean Perfetto + HDR wall-clock stage tracer (server-trace)
+    if [ -f "$ROOT_DIR/build/server-trace" ]; then
+        local srv_trace="hc-srv-trace-$RUN_ID"
+        local sinks_trace="$SINKS_ROOT/trace"
+        rm -rf "$sinks_trace"
+        mkdir -p "$sinks_trace"
+        chmod 777 "$sinks_trace" || true
+        local host_sinks_trace
+        host_sinks_trace=$(host_path "$sinks_trace")
+
+        echo "== Running server-trace @ 4 cores for Perfetto waterfall + HDR stage breakdown =="
+        docker run -d --name "$srv_trace" --cpuset-cpus "$OUT_SRV_CPUS" --memory "$SRV_MEM" --memory-swap "$SRV_MEM" \
+            --pids-limit 4096 --ulimit nofile=1048576:1048576 --user 10001:10001 \
+            -e PORT=8443 -e MODELS_DIR=/models \
+            -e TLS_CERT_FILE=/certs/server.crt -e TLS_KEY_FILE=/certs/server.key \
+            -e DATA_DIR=/data -e SINK_DIR=/sinks \
+            -e SERVER_MAX_WORKERS=4 -e SERVER_MEM_MB="$SRV_MEM_MB" \
+            -e TRACE_OUT_FILE=/out/profiles/trace_perfetto.json \
+            -e TRACE_SUMMARY_FILE=/out/trace_summary.json \
+            -v "$HOST_ROOT:/work:ro" \
+            -v "$HOST_MODELS:/models:ro" -v "$HOST_CERTS:/certs:ro" \
+            -v "$HOST_DATA:/data:ro" -v "$host_sinks_trace:/sinks" -v "$HOST_OUT:/out" \
+            --entrypoint /work/build/server-trace "$LAB_IMAGE" >/dev/null
+
+        if wait_ready_container "$srv_trace"; then
+            run_loadgen_against_container "$srv_trace" "trace_loadgen.json" "$OUT_LG_CPUS" "$OUT_LG_THREADS" \
+                --corpus /sample/corpus.bin --connections "$CONNECTIONS" \
+                --warmup 1 --duration 4 || true
+        fi
+        # SIGTERM triggers TRACE_DUMP() before exit
+        docker stop -t 5 "$srv_trace" >/dev/null 2>&1 || true
+        docker logs "$srv_trace" > "$OUT_DIR/trace_server.log" 2>&1 || true
+        docker rm -f "$srv_trace" >/dev/null 2>&1 || true
+
+        # Refresh unified bottleneck_view.html dashboard with all run telemetry + trace_summary + SVGs
+        docker run --rm --name "hc-lab-dash-$RUN_ID" --cpus=2 --memory=1g \
+            -v "$HOST_ROOT:/work:ro" -v "$HOST_OUT:/out" \
+            "$LAB_IMAGE" python3 /work/tests/hillclimb/render_flamegraph.py \
+            --out-dir /out/profiles \
+            --run-dir /out \
+            --trace-summary /out/trace_summary.json \
+            --title "Server Profile ($RUN_ID-$MODE)" || true
+    fi
 }
 
 run_full_gate_extras() {

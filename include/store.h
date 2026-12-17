@@ -65,4 +65,12 @@ int store_lookup_score(const entity_store_t *store, uint64_t key,
                        double *out_score, bool *out_found);
 void store_pre_reduce_step(const entity_store_t *store);
 
+static inline void store_prefetch_key(const entity_store_t *store, uint64_t key) {
+    if (store != NULL && store->cache != NULL) {
+        uint64_t h = (key * UINT64_C(11400714819323198485)) >> 47u;
+        size_t idx = (size_t)(h & (uint64_t)(STORE_CACHE_SETS - 1u));
+        __builtin_prefetch(&store->cache[idx], 0, 1);
+    }
+}
+
 #endif /* INFER_STORE_H */

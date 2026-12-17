@@ -1,0 +1,14 @@
+# started on Thu Dec 17 09:59:39 2026
+
+
+ Performance counter stats for process id '1':
+
+           6493.76 msec task-clock                       #    2.161 CPUs utilized          
+            101794      context-switches                 #   15.676 K/sec                  
+              7650      cpu-migrations                   #    1.178 K/sec                  
+                 1      page-faults                      #    0.154 /sec                   
+                 1      minor-faults                     #    0.154 /sec                   
+                 0      major-faults                     #    0.000 /sec                   
+
+       3.004301073 seconds time elapsed
+

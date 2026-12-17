@@ -13,7 +13,7 @@ CPPFLAGS := -Iinclude -I$(DEPS_PREFIX)/include -Ivendor/quic-headers/include -D_
 LDLIBS := -L$(DEPS_PREFIX)/lib -lngtcp2_crypto_wolfssl -lngtcp2 -lnghttp3 -lwolfssl -pthread -lm
 SRCS := $(sort $(wildcard src/*.c))
 
-.PHONY: all release release-prof release-gprof sanitize tsan analyze debug clean
+.PHONY: all release release-prof release-trace release-qlog sanitize tsan analyze debug clean
 
 all: release
 
@@ -25,9 +25,13 @@ release-prof:
 	mkdir -p build
 	$(CC) -O3 $(ARCH_FLAGS) -g -fno-omit-frame-pointer $(CFLAGS) $(CPPFLAGS) $(SRCS) -o build/server-prof $(LDLIBS)
 
-release-gprof:
+release-trace:
 	mkdir -p build
-	$(CC) -O2 -g -pg -fno-omit-frame-pointer $(CFLAGS) $(CPPFLAGS) $(SRCS) -o build/server-gprof $(LDLIBS)
+	$(CC) -O3 $(ARCH_FLAGS) -g -fno-omit-frame-pointer -DPROFILE_TRACE $(CFLAGS) $(CPPFLAGS) $(SRCS) -o build/server-trace $(LDLIBS)
+
+release-qlog:
+	mkdir -p build
+	$(CC) -O3 $(ARCH_FLAGS) -g -fno-omit-frame-pointer -DPROFILE_QLOG $(CFLAGS) $(CPPFLAGS) $(SRCS) -o build/server-qlog $(LDLIBS)
 
 sanitize:
 	mkdir -p build

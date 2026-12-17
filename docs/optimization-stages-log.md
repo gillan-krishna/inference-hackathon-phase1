@@ -19,6 +19,9 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 | `S7` | `S7-avx2-direct-aead-lto-store` | `77ad943` | `fast` | 18,817.4 | 22,976.2 | 18,798.4 | 35,399.1 | 235,128.8 | 6.66 | 10.37 | 89.55x | PASS |
 | `S8` | `S8-swar-fused-avx2-streamless` | `93fa89d` | `fast` | 19,834.2 | 23,290.3 | 18,957.0 | 37,296.9 | 248,105.6 | 6.66 | 9.73 | 92.23x | PASS |
 | `S9` | `S9-sink-flat-combiner` | `f32beb1` | `fast` | 19,913.1 | 23,176.1 | 19,727.2 | 37,381.0 | 239,688.8 | 6.40 | 9.47 | 92.15x | PASS |
+| `S10` | `S10-async-sinks-hp-swar` | `34ad93f` | `fast` | 37,395.0 | 56,184.7 | 47,937.4 | — | — | 3.04 | 6.14 | 164.26x | PASS |
+| `S11` | `S11-group-commit-8bswar-prefetch-tx` | `34ad93f` | `fast` | 39,492.7 | 66,191.0 | 47,117.4 | — | — | 2.82 | 5.89 | 177.79x | PASS |
+| `S12` | `S12-udp-gro-1pass-tx-flowctrl` | `34ad93f` | `fast` | 42,984.1 | 66,070.2 | 52,022.1 | — | — | 2.59 | 5.06 | 185.12x | PASS |
 
 ---
 
@@ -36,6 +39,9 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 | `S7` | -0.4% (worse) | +5.2% (worse) | 0.3482 | 0.0000 | 0.1219 | 0.0000 | 0 | 1.1x | 47.51 |
 | `S8` | +0.8% (better) | -6.2% (better) | 0.3470 | 0.0000 | 0.1217 | 0.0000 | 0 | 1.0x | 23.24 |
 | `S9` | +4.1% (better) | -2.7% (better) | 0.3403 | 0.0000 | 0.1182 | 0.0000 | 0 | 1.3x | 48.89 |
+| `S10` | +143.0% (better) | -35.2% (better) | 0.5725 | 0.0000 | 0.1064 | 0.0000 | 0 | 1.1x | 49.62 |
+| `S11` | -1.7% (worse) | -4.1% (better) | 0.6577 | 0.0000 | 0.0674 | 0.0000 | 0 | 1.2x | 49.68 |
+| `S12` | +10.4% (better) | -14.1% (better) | 0.6034 | 0.0000 | 0.0588 | 0.0000 | 0 | 1.6x | 49.30 |
 
 ---
 
@@ -45,44 +51,44 @@ Raw tabular exports live in `results/stages/stage_metrics.csv` and `results/stag
 ```mermaid
 xychart-beta
     title "Fast-Mode Throughput by Stage (RPS)"
-    x-axis ["S0-nginx", "S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish", "S7-avx2-direct-aead-lto-store", "S8-swar-fused-avx2-streamless", "S9-sink-flat-combiner"]
-    y-axis "Throughput RPS" 0 --> 30000
-    bar [516.4, 12765.0, 11213.5, 13759.0, 20116.9, 21397.3, 18877.2, 18798.4, 18957.0, 19727.2]
-    line [327.8, 7874.5, 6777.1, 12024.2, 19015.7, 22467.3, 22153.2, 22976.2, 23290.3, 23176.1]
-    line [195.9, 4507.1, 4144.0, 7593.2, 14408.8, 17871.9, 18455.3, 18817.4, 19834.2, 19913.1]
+    x-axis ["S0-nginx", "S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish", "S7-avx2-direct-aead-lto-store", "S8-swar-fused-avx2-streamless", "S9-sink-flat-combiner", "S10-async-sinks-hp-swar", "S11-group-commit-8bswar-prefetch-tx", "S12-udp-gro-1pass-tx-flowctrl"]
+    y-axis "Throughput RPS" 0 --> 80000
+    bar [516.4, 12765.0, 11213.5, 13759.0, 20116.9, 21397.3, 18877.2, 18798.4, 18957.0, 19727.2, 47937.4, 47117.4, 52022.1]
+    line [327.8, 7874.5, 6777.1, 12024.2, 19015.7, 22467.3, 22153.2, 22976.2, 23290.3, 23176.1, 56184.7, 66191.0, 66070.2]
+    line [195.9, 4507.1, 4144.0, 7593.2, 14408.8, 17871.9, 18455.3, 18817.4, 19834.2, 19913.1, 37395.0, 39492.7, 42984.1]
 ```
 
 ### Graph 2: Clean Zero-Slow 4-Core RPS vs. 8-Core Projection (C17 Stages)
 ```mermaid
 xychart-beta
     title "Clean 4c RPS vs. 8-Core Projected RPS"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish", "S7-avx2-direct-aead-lto-store", "S8-swar-fused-avx2-streamless", "S9-sink-flat-combiner"]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish", "S7-avx2-direct-aead-lto-store", "S8-swar-fused-avx2-streamless", "S9-sink-flat-combiner", "S10-async-sinks-hp-swar", "S11-group-commit-8bswar-prefetch-tx", "S12-udp-gro-1pass-tx-flowctrl"]
     y-axis "Throughput RPS" 0 --> 290000
-    bar [33740.8, 32826.4, 66892.8, 156625.6, 203780.8, 218883.2, 235128.8, 248105.6, 239688.8]
-    line [14936.3, 14182.8, 21427.6, 34955.7, 38055.3, 36605.9, 35399.1, 37296.9, 37381.0]
-    line [8435.2, 7863.3, 14703.2, 27270.3, 32463.5, 33052.0, 34067.4, 35411.4, 35313.2]
+    bar [33740.8, 32826.4, 66892.8, 156625.6, 203780.8, 218883.2, 235128.8, 248105.6, 239688.8, 0.0, 0.0, 0.0]
+    line [14936.3, 14182.8, 21427.6, 34955.7, 38055.3, 36605.9, 35399.1, 37296.9, 37381.0, 0.0, 0.0, 0.0]
+    line [8435.2, 7863.3, 14703.2, 27270.3, 32463.5, 33052.0, 34067.4, 35411.4, 35313.2, 0.0, 0.0, 0.0]
 ```
 
 ### Graph 3: 4-Core Latency Reduction (`p50` & `p99` ms, C17 Stages)
 ```mermaid
 xychart-beta
     title "4-Core Tail & Median Latency by Stage (ms)"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish", "S7-avx2-direct-aead-lto-store", "S8-swar-fused-avx2-streamless", "S9-sink-flat-combiner"]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish", "S7-avx2-direct-aead-lto-store", "S8-swar-fused-avx2-streamless", "S9-sink-flat-combiner", "S10-async-sinks-hp-swar", "S11-group-commit-8bswar-prefetch-tx", "S12-udp-gro-1pass-tx-flowctrl"]
     y-axis "Latency ms" 0 --> 70
-    bar [25.09, 38.91, 15.36, 9.09, 8.83, 9.86, 10.37, 9.73, 9.47]
-    line [8.96, 8.58, 8.96, 6.27, 5.89, 6.66, 6.66, 6.66, 6.4]
+    bar [25.09, 38.91, 15.36, 9.09, 8.83, 9.86, 10.37, 9.73, 9.47, 6.14, 5.89, 5.06]
+    line [8.96, 8.58, 8.96, 6.27, 5.89, 6.66, 6.66, 6.66, 6.4, 3.04, 2.82, 2.59]
 ```
 
 ### Graph 4: 4-Core Syscall Efficiency (`total`, `rng`, `write`, `pread64` per req)
 ```mermaid
 xychart-beta
     title "Syscalls per Request by Stage"
-    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish", "S7-avx2-direct-aead-lto-store", "S8-swar-fused-avx2-streamless", "S9-sink-flat-combiner"]
+    x-axis ["S1-c17-base", "S2-rng-arena-asm", "S3-udp-skew-batch", "S4-sink-store-io", "S5-proto-infer-simd", "S6-pgo-lto-polish", "S7-avx2-direct-aead-lto-store", "S8-swar-fused-avx2-streamless", "S9-sink-flat-combiner", "S10-async-sinks-hp-swar", "S11-group-commit-8bswar-prefetch-tx", "S12-udp-gro-1pass-tx-flowctrl"]
     y-axis "Syscalls per Request" 0 --> 1.2
-    bar [0.9847, 0.4007, 0.3273, 0.281, 0.2801, 0.353, 0.3482, 0.347, 0.3403]
-    line [0.4512, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    line [0.2034, 0.182, 0.1235, 0.1271, 0.1273, 0.1232, 0.1219, 0.1217, 0.1182]
-    line [0.0537, 0.0521, 0.0542, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    bar [0.9847, 0.4007, 0.3273, 0.281, 0.2801, 0.353, 0.3482, 0.347, 0.3403, 0.5725, 0.6577, 0.6034]
+    line [0.4512, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    line [0.2034, 0.182, 0.1235, 0.1271, 0.1273, 0.1232, 0.1219, 0.1217, 0.1182, 0.1064, 0.0674, 0.0588]
+    line [0.0537, 0.0521, 0.0542, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 ```
 
 ---
@@ -154,3 +160,24 @@ xychart-beta
 - **What Was Modified:** Replaced per-sink pthread_mutex_t in src/sink.c with lock-free MPSC leader-handoff flat combining group commit, 128-iter pause spin-then-FUTEX_WAIT_PRIVATE, static 1025-slot BSS pool (zero futex UAF, R3-compliant), and 64 KiB same-(dev,ino) contiguous write coalescing. Fast 4c: 19,727.2 RPS (+4.1%), write/req 0.1217->0.1182, futex/req 0.0781->0.0721. Clean tmpfs /sinks: 53,296.7 / 111,683.6 / 57,102.5 (+5.6%) RPS. Full-gate (run 20261209T083237Z-21111-full-gate): 9/9 KEEP (New Best) 129.01 (+1.68%), 32,447 / 35,558 / 36,783 RPS, C18 SIGKILL 0/105,615 errors, C12 slow ratio 0.9955.
 - **Files Touched:** `include/sink.h,src/sink.c`
 - **Achieved Snapshot:** 4c fast `19,727.2` RPS (`p50=6.40 ms`, `p99=9.47 ms`), clean 4c `37,381.0` RPS, 8c proj `239,688.8` RPS, skew `1.3x`
+
+### `S10` — Async 4x Sinks + WolfSSL HP Align + SWAR/RegBloom Parser
+- **Run ID:** `20261217T121650Z-963-fast` (`mode=fast`, `sha=34ad93f`)
+- **Binary Size:** `5,507,360` bytes (`5.25 MiB`)
+- **What Was Modified:** 4 dedicated coalescing per-sink threads (ping-pong 1-in-flight ring) on slow FS + 16B aligned wolfSSL HP stack buffers + coalesced ngtcp2 stream flow control + compact inlined 4-digit SWAR int/frac + 2x64b register sink bloom + integer accumulators
+- **Files Touched:** `include/sink.h,src/sink.c,src/transport.c,include/protocol.h,src/protocol.c`
+- **Achieved Snapshot:** 4c fast `47,937.4` RPS (`p50=3.04 ms`, `p99=6.14 ms`), clean 4c `—` RPS, 8c proj `—` RPS, skew `1.1x`
+
+### `S11` — 200us Sink Group-Commit + 8B SWAR + Store Prefetch + Zero-Spill AVX2 + 1-RTT/TX Opts
+- **Run ID:** `20261217T151014Z-1638-fast` (`mode=fast`, `sha=34ad93f`)
+- **Binary Size:** `5,507,512` bytes (`5.25 MiB`)
+- **What Was Modified:** Adaptive 200us multi-worker futex sink group-commit on slow FS (write/req 0.106->0.061); branchless 8-digit SWAR number parser + signed int64->double + branchless k_signed_inv_pow10 + zero-spill noinline AVX2 fallback; store_prefetch_key ahead of JSON parse (store_hit -76% to 50ns L1); 128-bit Grisu2 + 2-digit u64 format; direct 1-RTT DCID lookup + zero-memset TX path + h3_empty fast break + RX prefetch
+- **Files Touched:** `include/sink.h,src/sink.c,include/store.h,include/protocol.h,src/protocol.c,src/transport.c,tests/hillclimb/render_flamegraph.py`
+- **Achieved Snapshot:** 4c fast `47,117.4` RPS (`p50=2.82 ms`, `p99=5.89 ms`), clean 4c `—` RPS, 8c proj `—` RPS, skew `1.2x`
+
+### `S12` — UDP_GRO + 1-Pass TX Flush + Flow-Ctrl Batching + SSSE3 Hex + Fall-Through Grisu2
+- **Run ID:** `20261217T173908Z-905-fast` (`mode=fast`, `sha=34ad93f`)
+- **Binary Size:** `5,511,432` bytes (`5.26 MiB`)
+- **What Was Modified:** Enabled UDP_GRO (16 KiB coalesced RX buffers + CMSG_FIRSTHDR segmentation); 1-pass flush_dirty_conn omitting NGTCP2_WRITE_STREAM_FLAG_MORE for single post-handshake responses (halves nghttp3/ngtcp2 writev calls); 16-pass RX drain loop; skipped redundant per-stream MAX_STREAM_DATA on client bidi streams (256 KiB window = 4x max body) + 64 KiB batched MAX_DATA + 64-batched MAX_STREAMS (512 initial); SSSE3 16-byte entity hex decoder + .rodata AVX2 constants + non-address-taken p + branchless neg + single-dispatch fall-through grisu2_digit_gen
+- **Files Touched:** `src/transport.c,src/protocol.c`
+- **Achieved Snapshot:** 4c fast `52,022.1` RPS (`p50=2.59 ms`, `p99=5.06 ms`), clean 4c `—` RPS, 8c proj `—` RPS, skew `1.6x`

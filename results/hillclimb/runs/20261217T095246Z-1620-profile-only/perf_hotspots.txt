@@ -1,0 +1,181 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 7K of event 'cpu-clock'
+# Event count (approx.): 7963963956
+#
+# Overhead  Command   Shared Object     Symbol                                                     
+# ........  ........  ................  ...........................................................
+#
+     6.46%  worker-3  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               parse_infer_request
+               h3_end_stream_cb
+               nghttp3_conn_read_bidi
+               nghttp3_conn_read_stream2
+               q_recv_stream_data_cb
+               conn_recv_stream
+               conn_recv_pkt
+               ngtcp2_conn_read_pkt_versioned
+               feed_packet_to_conn
+               worker_thread_main
+               0x7c08f82d61f5
+
+     3.13%  worker-2  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               |          
+                --3.12%--parse_infer_request
+                          h3_end_stream_cb
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7c08f82d61f5
+
+     2.95%  worker-0  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               |          
+                --2.93%--parse_infer_request
+                          h3_end_stream_cb
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7c08f82d61f5
+
+     2.93%  worker-1  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               |          
+                --2.89%--parse_infer_request
+                          h3_end_stream_cb
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7c08f82d61f5
+
+     1.09%  sink-3    [unknown]         [k] 0xffffffffb02e6c0d
+            |
+            ---0xffffffffb02e6c0d
+               |          
+                --0.80%--0xffffffffb0739af0
+                          0xffffffffb073351c
+                          0xffffffffb073376d
+                          0xffffffffb096b3fd
+                          0xffffffffb0650b81
+                          0xffffffffb0650f4d
+                          0xffffffffb0650fed
+                          0xffffffffb02028ad
+                          0xffffffffb123d0ce
+                          0xffffffffb000012f
+                          write
+                          sink_async_thread_main
+                          0x7c08f82d61f5
+
+     1.04%  sink-2    [unknown]         [k] 0xffffffffb02e6c0d
+            |
+            ---0xffffffffb02e6c0d
+               |          
+                --0.78%--0xffffffffb0739af0
+                          0xffffffffb073351c
+                          0xffffffffb073376d
+                          0xffffffffb096b3fd
+                          0xffffffffb0650b81
+                          0xffffffffb0650f4d
+                          0xffffffffb0650fed
+                          0xffffffffb02028ad
+                          0xffffffffb123d0ce
+                          0xffffffffb000012f
+                          write
+                          sink_async_thread_main
+                          0x7c08f82d61f5
+
+     0.93%  sink-1    [unknown]         [k] 0xffffffffb02e6c0d
+            |
+            ---0xffffffffb02e6c0d
+               |          
+                --0.68%--0xffffffffb0739af0
+                          0xffffffffb073351c
+                          0xffffffffb073376d
+                          0xffffffffb096b3fd
+                          0xffffffffb0650b81
+                          0xffffffffb0650f4d
+                          0xffffffffb0650fed
+                          0xffffffffb02028ad
+                          0xffffffffb123d0ce
+                          0xffffffffb000012f
+                          write
+                          sink_async_thread_main
+                          0x7c08f82d61f5
+
+     0.64%  sink-0    [unknown]         [k] 0xffffffffb02e6c0d
+            |
+            ---0xffffffffb02e6c0d
+               |          
+                --0.50%--0xffffffffb0739af0
+                          0xffffffffb073351c
+                          0xffffffffb073376d
+                          0xffffffffb096b3fd
+                          0xffffffffb0650b81
+                          0xffffffffb0650f4d
+                          0xffffffffb0650fed
+                          0xffffffffb02028ad
+                          0xffffffffb123d0ce
+                          0xffffffffb000012f
+                          write
+                          sink_async_thread_main
+                          0x7c08f82d61f5
+
+     0.60%  worker-0  [unknown]         [k] 0xffffffffb0309303
+            |
+            ---0xffffffffb0309303
+               0xffffffffb1248b1c
+               |          
+                --0.53%--0xffffffffb12491fb
+
+     0.60%  worker-3  [unknown]         [k] 0xffffffffb1250733
+            |
+            ---0xffffffffb1250733
+
+     0.59%  sink-3    [unknown]         [k] 0xffffffffb1250f2b
+            |
+            ---0xffffffffb1250f2b
+               |          
+                --0.54%--0xffffffffb06cdb80
+                          0xffffffffb0650a2a
+                          0xffffffffb0650f4d
+                          0xffffffffb0650fed
+                          0xffffffffb02028ad
+                          0xffffffffb123d0ce
+                          0xffffffffb000012f
+                          write
+                          sink_async_thread_main
+                          0x7c08f82d61f5
+
+     0.54%  worker-0  [unknown]         [k] 0xffffffffb1250733
+            |
+            ---0xffffffffb1250733
+
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>Optimization Hill-Climb Progress Dashboard</title>
+<style>
+  body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; margin: 24px; background: #f1f5f9; color: #0f172a; }
+  header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; }
+  h1 { margin: 0; font-size: 24px; }
+  .meta { font-size: 13px; color: #475569; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .kpi { background: #fff; border-radius: 10px; padding: 14px 16px; box-shadow: 0 2px 8px rgba(15,23,42,0.06); border-left: 4px solid #174ea6; }
+  .kpi.good { border-left-color: #16a34a; background: #f8fff9; }
+  .kpi-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #64748b; font-weight: 700; }
+  .kpi-val { font-size: 22px; font-weight: 800; margin: 4px 0 2px; font-variant-numeric: tabular-nums; }
+  .kpi-val .unit { font-size: 13px; font-weight: 500; color: #64748b; }
+  .kpi-sub { font-size: 12px; color: #475569; }
+  .charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); gap: 16px; margin-bottom: 18px; }
+  .chart-card { background: #fff; border-radius: 10px; padding: 10px 12px; box-shadow: 0 2px 8px rgba(15,23,42,0.06); }
+  .chart-svg { width: 100%; height: auto; display: block; }
+  .ctitle { font-size: 13px; font-weight: 700; fill: #0f172a; }
+  .caxis { font-size: 10.5px; fill: #64748b; font-weight: 600; }
+  .csub { font-size: 9px; fill: #94a3b8; }
+  .cval { font-size: 10px; font-weight: 700; }
+  .cleg { font-size: 10.5px; fill: #334155; font-weight: 600; }
+  .card { background: #fff; border-radius: 10px; padding: 18px 20px; box-shadow: 0 2px 8px rgba(15,23,42,0.06); margin-bottom: 18px; overflow-x: auto; }
+  h2 { margin-top: 0; font-size: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid #e2e8f0; text-align: left; vertical-align: top; }
+  th { background: #f8fafc; font-weight: 700; font-size: 12px; color: #334155; white-space: nowrap; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .desc { font-size: 11.5px; color: #475569; margin-top: 3px; max-width: 380px; }
+  .muted { font-size: 11px; color: #64748b; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .st-base { background: #e2e8f0; color: #334155; }
+  .st-keep { background: #dcfce7; color: #166534; }
+  .st-rev { background: #fee2e2; color: #991b1b; }
+  .delta-good { color: #15803d; font-weight: 700; font-size: 11.5px; }
+  .delta-bad { color: #dc2626; font-weight: 700; font-size: 11.5px; }
+  .delta-flat { color: #64748b; font-size: 11.5px; }
+  a { color: #174ea6; text-decoration: none; font-weight: 600; }
+  a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Optimization Hill-Climb — Live Visual Progress</h1>
+    <div class="meta">Iterations logged: <strong>19</strong> &middot; Latest: <code>S12</code> (2026-12-17T17:44:44Z) &middot; Best: <strong>53,270.5 RPS</strong></div>
+  </header>
+  <div class="kpi-grid"><div class='kpi good'><div class='kpi-lbl'>4c Profile Throughput</div><div class='kpi-val'>53,270.5 <span class='unit'>RPS</span></div><div class='kpi-sub'>Baseline: 18,636.2 RPS <span class='delta-good'>+185.8%</span></div></div><div class='kpi good'><div class='kpi-lbl'>Client Latency (p50 / p99)</div><div class='kpi-val'>2,592 <span class='unit'>&micro;s p50</span></div><div class='kpi-sub'>p99 = 4,992 &micro;s | Base p50=6,784 <span class='delta-good'>-61.8%</span></div></div><div class='kpi good'><div class='kpi-lbl'>Server sink_flush p50</div><div class='kpi-val'>6.1 <span class='unit'>&micro;s</span></div><div class='kpi-sub'>Active share: 1.8% (Base 87.8%) <span class='delta-good'>-99.8%</span></div></div><div class='kpi '><div class='kpi-lbl'>Server req_total / json_parse p50</div><div class='kpi-val'>8.19 <span class='unit'>&micro;s</span></div><div class='kpi-sub'>json_parse = 6.14 &micro;s (Base 6.14) <span class='delta-bad'>+14.2%</span></div></div><div class='kpi good'><div class='kpi-lbl'>CPU Utilization (4 cores)</div><div class='kpi-val'>1.97 <span class='unit'>/ 4 CPUs</span></div><div class='kpi-sub'>49.2% util | ctx-sw=32,598/s (Base 0.76)</div></div><div class='kpi '><div class='kpi-lbl'>Syscalls / Request</div><div class='kpi-val'>0.6721</div><div class='kpi-sub'>write+v=0.0608 | futex=0.1301 <span class='delta-bad'>+93.9%</span></div></div></div>
+  <div class="charts-grid">
+    <div class="chart-card"><svg viewBox='0 0 580 240' class='chart-svg' xmlns='http://www.w3.org/2000/svg'>
+<rect x='0' y='0' width='580' height='240' rx='8' fill='#ffffff'/>
+<text x='58' y='21' class='ctitle'>Throughput Progression (RPS — higher is better)</text>
+<line x1='58' y1='192.0' x2='558' y2='192.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='196.0' text-anchor='end' class='caxis'>0</text>
+<line x1='58' y1='152.5' x2='558' y2='152.5' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='156.5' text-anchor='end' class='caxis'>20,000</text>
+<line x1='58' y1='113.0' x2='558' y2='113.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='117.0' text-anchor='end' class='caxis'>40,000</text>
+<line x1='58' y1='73.5' x2='558' y2='73.5' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='77.5' text-anchor='end' class='caxis'>60,000</text>
+<line x1='58' y1='34.0' x2='558' y2='34.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='38.0' text-anchor='end' class='caxis'>80,000</text>
+<text x='58.0' y='214' text-anchor='middle' class='caxis'>I0</text>
+<text x='58.0' y='228' text-anchor='middle' class='csub'>Baseline (S9)</text>
+<text x='85.8' y='214' text-anchor='middle' class='caxis'>I1</text>
+<text x='85.8' y='228' text-anchor='middle' class='csub'>Async 4x Sinks</text>
+<text x='113.6' y='214' text-anchor='middle' class='caxis'>I1b</text>
+<text x='113.6' y='228' text-anchor='middle' class='csub'>2-In-Flight Co</text>
+<text x='141.3' y='214' text-anchor='middle' class='caxis'>I1c</text>
+<text x='141.3' y='228' text-anchor='middle' class='csub'>Ping-Pong Sink</text>
+<text x='169.1' y='214' text-anchor='middle' class='caxis'>I2a</text>
+<text x='169.1' y='228' text-anchor='middle' class='csub'>HP+QUIC+ack4</text>
+<text x='196.9' y='214' text-anchor='middle' class='caxis'>I2b</text>
+<text x='196.9' y='228' text-anchor='middle' class='csub'>HP Align + QUI</text>
+<text x='224.7' y='214' text-anchor='middle' class='caxis'>I3a</text>
+<text x='224.7' y='228' text-anchor='middle' class='csub'>SWAR (de-inlin</text>
+<text x='252.4' y='214' text-anchor='middle' class='caxis'>I3b</text>
+<text x='252.4' y='228' text-anchor='middle' class='csub'>SWAR+RegBloom</text>
+<text x='280.2' y='214' text-anchor='middle' class='caxis'>S10</text>
+<text x='280.2' y='228' text-anchor='middle' class='csub'>S10 Milestone</text>
+<text x='308.0' y='214' text-anchor='middle' class='caxis'>I4</text>
+<text x='308.0' y='228' text-anchor='middle' class='csub'>Sink Group-Com</text>
+<text x='335.8' y='214' text-anchor='middle' class='caxis'>I4b</text>
+<text x='335.8' y='228' text-anchor='middle' class='csub'>Sink Group-Com</text>
+<text x='363.6' y='214' text-anchor='middle' class='caxis'>I5</text>
+<text x='363.6' y='228' text-anchor='middle' class='csub'>8B SWAR+Prefet</text>
+<text x='391.3' y='214' text-anchor='middle' class='caxis'>I6</text>
+<text x='391.3' y='228' text-anchor='middle' class='csub'>Zero-Spill AVX</text>
+<text x='419.1' y='214' text-anchor='middle' class='caxis'>I7</text>
+<text x='419.1' y='228' text-anchor='middle' class='csub'>1-RTT FastPath</text>
+<text x='446.9' y='214' text-anchor='middle' class='caxis'>S11</text>
+<text x='446.9' y='228' text-anchor='middle' class='csub'>S11 Milestone</text>
+<text x='474.7' y='214' text-anchor='middle' class='caxis'>I8</text>
+<text x='474.7' y='228' text-anchor='middle' class='csub'>64B Win (REVER</text>
+<text x='502.4' y='214' text-anchor='middle' class='caxis'>I9</text>
+<text x='502.4' y='228' text-anchor='middle' class='csub'>8B Branchless </text>
+<text x='530.2' y='214' text-anchor='middle' class='caxis'>I9b</text>
+<text x='530.2' y='228' text-anchor='middle' class='csub'>16B SIMD Num (</text>
+<text x='558.0' y='214' text-anchor='middle' class='caxis'>S12</text>
+<text x='558.0' y='228' text-anchor='middle' class='csub'>S12 UDP_GRO+1P</text>
+<polyline fill='none' stroke='#174ea6' stroke-width='2.5' points='58.0,155.2 85.8,102.1 113.6,98.3 141.3,97.6 169.1,115.8 196.9,92.7 224.7,99.7 252.4,91.0 280.2,96.6 308.0,92.8 335.8,89.3 363.6,88.8 391.3,86.8 419.1,88.0 446.9,93.8 474.7,91.6 502.4,89.7 530.2,95.7 558.0,87.3'/>
+<circle cx='58.0' cy='155.2' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I0 — 4c Trace RPS: 18,636.2 RPS</title></circle>
+<text x='58.0' y='147.2' text-anchor='middle' class='cval' fill='#174ea6'>18,636.2</text>
+<circle cx='85.8' cy='102.1' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I1 — 4c Trace RPS: 45,503.6 RPS</title></circle>
+<circle cx='113.6' cy='98.3' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I1b — 4c Trace RPS: 47,458.4 RPS</title></circle>
+<circle cx='141.3' cy='97.6' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I1c — 4c Trace RPS: 47,804.4 RPS</title></circle>
+<circle cx='169.1' cy='115.8' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I2a — 4c Trace RPS: 38,585.0 RPS</title></circle>
+<circle cx='196.9' cy='92.7' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I2b — 4c Trace RPS: 50,266.1 RPS</title></circle>
+<circle cx='224.7' cy='99.7' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I3a — 4c Trace RPS: 46,748.7 RPS</title></circle>
+<circle cx='252.4' cy='91.0' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I3b — 4c Trace RPS: 51,117.5 RPS</title></circle>
+<circle cx='280.2' cy='96.6' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>S10 — 4c Trace RPS: 48,294.8 RPS</title></circle>
+<circle cx='308.0' cy='92.8' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I4 — 4c Trace RPS: 50,205.4 RPS</title></circle>
+<circle cx='335.8' cy='89.3' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I4b — 4c Trace RPS: 51,992.2 RPS</title></circle>
+<circle cx='363.6' cy='88.8' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I5 — 4c Trace RPS: 52,246.9 RPS</title></circle>
+<circle cx='391.3' cy='86.8' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I6 — 4c Trace RPS: 53,270.5 RPS</title></circle>
+<circle cx='419.1' cy='88.0' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I7 — 4c Trace RPS: 52,663.2 RPS</title></circle>
+<circle cx='446.9' cy='93.8' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>S11 — 4c Trace RPS: 49,703.4 RPS</title></circle>
+<circle cx='474.7' cy='91.6' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I8 — 4c Trace RPS: 50,818.6 RPS</title></circle>
+<circle cx='502.4' cy='89.7' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I9 — 4c Trace RPS: 51,794.8 RPS</title></circle>
+<circle cx='530.2' cy='95.7' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I9b — 4c Trace RPS: 48,784.7 RPS</title></circle>
+<circle cx='558.0' cy='87.3' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>S12 — 4c Trace RPS: 53,031.4 RPS</title></circle>
+<text x='558.0' y='79.3' text-anchor='middle' class='cval' fill='#174ea6'>53,031.4</text>
+<polyline fill='none' stroke='#16a34a' stroke-width='2.5' points='280.2,97.3 446.9,98.9 558.0,89.3'/>
+<circle cx='280.2' cy='97.3' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>S10 — 4c Fast RPS: 47,937.4 RPS</title></circle>
+<text x='280.2' y='89.3' text-anchor='middle' class='cval' fill='#16a34a'>47,937.4</text>
+<circle cx='446.9' cy='98.9' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>S11 — 4c Fast RPS: 47,117.4 RPS</title></circle>
+<circle cx='558.0' cy='89.3' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>S12 — 4c Fast RPS: 52,022.1 RPS</title></circle>
+<text x='558.0' y='81.3' text-anchor='middle' class='cval' fill='#16a34a'>52,022.1</text>
+<polyline fill='none' stroke='#ea580c' stroke-width='2.5' points='280.2,81.0 446.9,61.3 558.0,61.5'/>
+<circle cx='280.2' cy='81.0' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>S10 — 2c Fast RPS: 56,184.7 RPS</title></circle>
+<text x='280.2' y='73.0' text-anchor='middle' class='cval' fill='#ea580c'>56,184.7</text>
+<circle cx='446.9' cy='61.3' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>S11 — 2c Fast RPS: 66,191.0 RPS</title></circle>
+<circle cx='558.0' cy='61.5' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>S12 — 2c Fast RPS: 66,070.2 RPS</title></circle>
+<text x='558.0' y='53.5' text-anchor='middle' class='cval' fill='#ea580c'>66,070.2</text>
+<polyline fill='none' stroke='#9333ea' stroke-width='2.5' points='280.2,118.1 446.9,114.0 558.0,107.1'/>
+<circle cx='280.2' cy='118.1' r='4.2' fill='#9333ea' stroke='#fff' stroke-width='1.4'><title>S10 — 1c Fast RPS: 37,395.0 RPS</title></circle>
+<text x='280.2' y='110.1' text-anchor='middle' class='cval' fill='#9333ea'>37,395.0</text>
+<circle cx='446.9' cy='114.0' r='4.2' fill='#9333ea' stroke='#fff' stroke-width='1.4'><title>S11 — 1c Fast RPS: 39,492.7 RPS</title></circle>
+<circle cx='558.0' cy='107.1' r='4.2' fill='#9333ea' stroke='#fff' stroke-width='1.4'><title>S12 — 1c Fast RPS: 42,984.1 RPS</title></circle>
+<text x='558.0' y='99.1' text-anchor='middle' class='cval' fill='#9333ea'>42,984.1</text>
+<rect x='469.8' y='12' width='10' height='10' rx='2' fill='#9333ea'/>
+<text x='483.8' y='21' class='cleg'>1c Fast RPS</text>
+<rect x='381.6' y='12' width='10' height='10' rx='2' fill='#ea580c'/>
+<text x='395.6' y='21' class='cleg'>2c Fast RPS</text>
+<rect x='293.4' y='12' width='10' height='10' rx='2' fill='#16a34a'/>
+<text x='307.4' y='21' class='cleg'>4c Fast RPS</text>
+<rect x='199.0' y='12' width='10' height='10' rx='2' fill='#174ea6'/>
+<text x='213.0' y='21' class='cleg'>4c Trace RPS</text>
+</svg></div>
+    <div class="chart-card"><svg viewBox='0 0 580 240' class='chart-svg' xmlns='http://www.w3.org/2000/svg'>
+<rect x='0' y='0' width='580' height='240' rx='8' fill='#ffffff'/>
+<text x='58' y='21' class='ctitle'>Latency Reduction (µs — lower is better)</text>
+<line x1='58' y1='192.0' x2='558' y2='192.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='196.0' text-anchor='end' class='caxis'>0</text>
+<line x1='58' y1='152.5' x2='558' y2='152.5' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='156.5' text-anchor='end' class='caxis'>3,750</text>
+<line x1='58' y1='113.0' x2='558' y2='113.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='117.0' text-anchor='end' class='caxis'>7,500</text>
+<line x1='58' y1='73.5' x2='558' y2='73.5' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='77.5' text-anchor='end' class='caxis'>11,250</text>
+<line x1='58' y1='34.0' x2='558' y2='34.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='38.0' text-anchor='end' class='caxis'>15,000</text>
+<text x='58.0' y='214' text-anchor='middle' class='caxis'>I0</text>
+<text x='58.0' y='228' text-anchor='middle' class='csub'>Baseline (S9)</text>
+<text x='85.8' y='214' text-anchor='middle' class='caxis'>I1</text>
+<text x='85.8' y='228' text-anchor='middle' class='csub'>Async 4x Sinks</text>
+<text x='113.6' y='214' text-anchor='middle' class='caxis'>I1b</text>
+<text x='113.6' y='228' text-anchor='middle' class='csub'>2-In-Flight Co</text>
+<text x='141.3' y='214' text-anchor='middle' class='caxis'>I1c</text>
+<text x='141.3' y='228' text-anchor='middle' class='csub'>Ping-Pong Sink</text>
+<text x='169.1' y='214' text-anchor='middle' class='caxis'>I2a</text>
+<text x='169.1' y='228' text-anchor='middle' class='csub'>HP+QUIC+ack4</text>
+<text x='196.9' y='214' text-anchor='middle' class='caxis'>I2b</text>
+<text x='196.9' y='228' text-anchor='middle' class='csub'>HP Align + QUI</text>
+<text x='224.7' y='214' text-anchor='middle' class='caxis'>I3a</text>
+<text x='224.7' y='228' text-anchor='middle' class='csub'>SWAR (de-inlin</text>
+<text x='252.4' y='214' text-anchor='middle' class='caxis'>I3b</text>
+<text x='252.4' y='228' text-anchor='middle' class='csub'>SWAR+RegBloom</text>
+<text x='280.2' y='214' text-anchor='middle' class='caxis'>S10</text>
+<text x='280.2' y='228' text-anchor='middle' class='csub'>S10 Milestone</text>
+<text x='308.0' y='214' text-anchor='middle' class='caxis'>I4</text>
+<text x='308.0' y='228' text-anchor='middle' class='csub'>Sink Group-Com</text>
+<text x='335.8' y='214' text-anchor='middle' class='caxis'>I4b</text>
+<text x='335.8' y='228' text-anchor='middle' class='csub'>Sink Group-Com</text>
+<text x='363.6' y='214' text-anchor='middle' class='caxis'>I5</text>
+<text x='363.6' y='228' text-anchor='middle' class='csub'>8B SWAR+Prefet</text>
+<text x='391.3' y='214' text-anchor='middle' class='caxis'>I6</text>
+<text x='391.3' y='228' text-anchor='middle' class='csub'>Zero-Spill AVX</text>
+<text x='419.1' y='214' text-anchor='middle' class='caxis'>I7</text>
+<text x='419.1' y='228' text-anchor='middle' class='csub'>1-RTT FastPath</text>
+<text x='446.9' y='214' text-anchor='middle' class='caxis'>S11</text>
+<text x='446.9' y='228' text-anchor='middle' class='csub'>S11 Milestone</text>
+<text x='474.7' y='214' text-anchor='middle' class='caxis'>I8</text>
+<text x='474.7' y='228' text-anchor='middle' class='csub'>64B Win (REVER</text>
+<text x='502.4' y='214' text-anchor='middle' class='caxis'>I9</text>
+<text x='502.4' y='228' text-anchor='middle' class='csub'>8B Branchless </text>
+<text x='530.2' y='214' text-anchor='middle' class='caxis'>I9b</text>
+<text x='530.2' y='228' text-anchor='middle' class='csub'>16B SIMD Num (</text>
+<text x='558.0' y='214' text-anchor='middle' class='caxis'>S12</text>
+<text x='558.0' y='228' text-anchor='middle' class='csub'>S12 UDP_GRO+1P</text>
+<polyline fill='none' stroke='#dc2626' stroke-width='2.5' points='58.0,89.5 85.8,74.7 113.6,128.0 141.3,132.7 169.1,68.0 196.9,136.7 224.7,131.3 252.4,136.7 280.2,129.3 308.0,136.7 335.8,138.1 363.6,136.0 391.3,139.4 419.1,138.1 446.9,136.0 474.7,135.4 502.4,137.4 530.2,125.9 558.0,139.4'/>
+<circle cx='58.0' cy='89.5' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I0 — Client p99: 9,728.0 µs</title></circle>
+<text x='58.0' y='81.5' text-anchor='middle' class='cval' fill='#dc2626'>9,728.0</text>
+<circle cx='85.8' cy='74.7' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I1 — Client p99: 11,136.0 µs</title></circle>
+<circle cx='113.6' cy='128.0' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I1b — Client p99: 6,080.0 µs</title></circle>
+<circle cx='141.3' cy='132.7' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I1c — Client p99: 5,632.0 µs</title></circle>
+<circle cx='169.1' cy='68.0' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I2a — Client p99: 11,776.0 µs</title></circle>
+<circle cx='196.9' cy='136.7' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I2b — Client p99: 5,248.0 µs</title></circle>
+<circle cx='224.7' cy='131.3' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I3a — Client p99: 5,760.0 µs</title></circle>
+<circle cx='252.4' cy='136.7' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I3b — Client p99: 5,248.0 µs</title></circle>
+<circle cx='280.2' cy='129.3' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>S10 — Client p99: 5,952.0 µs</title></circle>
+<circle cx='308.0' cy='136.7' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I4 — Client p99: 5,248.0 µs</title></circle>
+<circle cx='335.8' cy='138.1' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I4b — Client p99: 5,120.0 µs</title></circle>
+<circle cx='363.6' cy='136.0' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I5 — Client p99: 5,312.0 µs</title></circle>
+<circle cx='391.3' cy='139.4' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I6 — Client p99: 4,992.0 µs</title></circle>
+<circle cx='419.1' cy='138.1' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I7 — Client p99: 5,120.0 µs</title></circle>
+<circle cx='446.9' cy='136.0' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>S11 — Client p99: 5,312.0 µs</title></circle>
+<circle cx='474.7' cy='135.4' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I8 — Client p99: 5,376.0 µs</title></circle>
+<circle cx='502.4' cy='137.4' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I9 — Client p99: 5,184.0 µs</title></circle>
+<circle cx='530.2' cy='125.9' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I9b — Client p99: 6,272.0 µs</title></circle>
+<circle cx='558.0' cy='139.4' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>S12 — Client p99: 4,992.0 µs</title></circle>
+<text x='558.0' y='131.4' text-anchor='middle' class='cval' fill='#dc2626'>4,992.0</text>
+<polyline fill='none' stroke='#2563eb' stroke-width='2.5' points='58.0,120.5 85.8,164.7 113.6,161.3 141.3,160.0 169.1,158.3 196.9,161.0 224.7,157.6 252.4,161.7 280.2,160.0 308.0,163.3 335.8,164.7 363.6,164.4 391.3,164.7 419.1,164.4 446.9,163.7 474.7,163.3 502.4,164.0 530.2,162.3 558.0,164.7'/>
+<circle cx='58.0' cy='120.5' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I0 — Client p50: 6,784.0 µs</title></circle>
+<text x='58.0' y='112.5' text-anchor='middle' class='cval' fill='#2563eb'>6,784.0</text>
+<circle cx='85.8' cy='164.7' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I1 — Client p50: 2,592.0 µs</title></circle>
+<circle cx='113.6' cy='161.3' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I1b — Client p50: 2,912.0 µs</title></circle>
+<circle cx='141.3' cy='160.0' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I1c — Client p50: 3,040.0 µs</title></circle>
+<circle cx='169.1' cy='158.3' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I2a — Client p50: 3,200.0 µs</title></circle>
+<circle cx='196.9' cy='161.0' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I2b — Client p50: 2,944.0 µs</title></circle>
+<circle cx='224.7' cy='157.6' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I3a — Client p50: 3,264.0 µs</title></circle>
+<circle cx='252.4' cy='161.7' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I3b — Client p50: 2,880.0 µs</title></circle>
+<circle cx='280.2' cy='160.0' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>S10 — Client p50: 3,040.0 µs</title></circle>
+<circle cx='308.0' cy='163.3' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I4 — Client p50: 2,720.0 µs</title></circle>
+<circle cx='335.8' cy='164.7' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I4b — Client p50: 2,592.0 µs</title></circle>
+<circle cx='363.6' cy='164.4' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I5 — Client p50: 2,624.0 µs</title></circle>
+<circle cx='391.3' cy='164.7' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I6 — Client p50: 2,592.0 µs</title></circle>
+<circle cx='419.1' cy='164.4' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I7 — Client p50: 2,624.0 µs</title></circle>
+<circle cx='446.9' cy='163.7' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>S11 — Client p50: 2,688.0 µs</title></circle>
+<circle cx='474.7' cy='163.3' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I8 — Client p50: 2,720.0 µs</title></circle>
+<circle cx='502.4' cy='164.0' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I9 — Client p50: 2,656.0 µs</title></circle>
+<circle cx='530.2' cy='162.3' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I9b — Client p50: 2,816.0 µs</title></circle>
+<circle cx='558.0' cy='164.7' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>S12 — Client p50: 2,592.0 µs</title></circle>
+<text x='558.0' y='156.7' text-anchor='middle' class='cval' fill='#2563eb'>2,592.0</text>
+<polyline fill='none' stroke='#d97706' stroke-width='2.5' points='58.0,158.9 85.8,192.0 113.6,192.0 141.3,192.0 169.1,192.0 196.9,192.0 224.7,192.0 252.4,192.0 280.2,192.0 308.0,191.9 335.8,191.9 363.6,191.9 391.3,191.9 419.1,191.9 446.9,191.9 474.7,191.9 502.4,191.9 530.2,191.9 558.0,191.9'/>
+<circle cx='58.0' cy='158.9' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I0 — sink_flush p50: 3,145.7 µs</title></circle>
+<text x='58.0' y='150.9' text-anchor='middle' class='cval' fill='#d97706'>3,145.7</text>
+<circle cx='85.8' cy='192.0' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I1 — sink_flush p50: 0.000 µs</title></circle>
+<circle cx='113.6' cy='192.0' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I1b — sink_flush p50: 0.300 µs</title></circle>
+<circle cx='141.3' cy='192.0' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I1c — sink_flush p50: 0.400 µs</title></circle>
+<circle cx='169.1' cy='192.0' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I2a — sink_flush p50: 0.400 µs</title></circle>
+<circle cx='196.9' cy='192.0' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I2b — sink_flush p50: 0.400 µs</title></circle>
+<circle cx='224.7' cy='192.0' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I3a — sink_flush p50: 0.400 µs</title></circle>
+<circle cx='252.4' cy='192.0' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I3b — sink_flush p50: 0.400 µs</title></circle>
+<circle cx='280.2' cy='192.0' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>S10 — sink_flush p50: 0.400 µs</title></circle>
+<circle cx='308.0' cy='191.9' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I4 — sink_flush p50: 5.100 µs</title></circle>
+<circle cx='335.8' cy='191.9' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I4b — sink_flush p50: 6.100 µs</title></circle>
+<circle cx='363.6' cy='191.9' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I5 — sink_flush p50: 6.100 µs</title></circle>
+<circle cx='391.3' cy='191.9' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I6 — sink_flush p50: 6.100 µs</title></circle>
+<circle cx='419.1' cy='191.9' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I7 — sink_flush p50: 6.100 µs</title></circle>
+<circle cx='446.9' cy='191.9' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>S11 — sink_flush p50: 6.100 µs</title></circle>
+<circle cx='474.7' cy='191.9' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I8 — sink_flush p50: 6.100 µs</title></circle>
+<circle cx='502.4' cy='191.9' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I9 — sink_flush p50: 6.100 µs</title></circle>
+<circle cx='530.2' cy='191.9' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I9b — sink_flush p50: 6.100 µs</title></circle>
+<circle cx='558.0' cy='191.9' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>S12 — sink_flush p50: 6.100 µs</title></circle>
+<text x='558.0' y='183.9' text-anchor='middle' class='cval' fill='#d97706'>6.100</text>
+<polyline fill='none' stroke='#7c3aed' stroke-width='2.5' points='58.0,157.9 85.8,164.7 113.6,161.8 141.3,160.4 169.1,158.7 196.9,161.4 224.7,158.1 252.4,162.1 280.2,160.4 308.0,163.9 335.8,165.2 363.6,164.8 391.3,165.2 419.1,164.9 446.9,164.2 474.7,163.9 502.4,164.5 530.2,162.9 558.0,165.2'/>
+<circle cx='58.0' cy='157.9' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I0 — Client-Srv Gap: 3,237.9 µs</title></circle>
+<text x='58.0' y='149.9' text-anchor='middle' class='cval' fill='#7c3aed'>3,237.9</text>
+<circle cx='85.8' cy='164.7' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I1 — Client-Srv Gap: 2,592.0 µs</title></circle>
+<circle cx='113.6' cy='161.8' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I1b — Client-Srv Gap: 2,868.7 µs</title></circle>
+<circle cx='141.3' cy='160.4' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I1c — Client-Srv Gap: 2,996.6 µs</title></circle>
+<circle cx='169.1' cy='158.7' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I2a — Client-Srv Gap: 3,159.7 µs</title></circle>
+<circle cx='196.9' cy='161.4' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I2b — Client-Srv Gap: 2,900.6 µs</title></circle>
+<circle cx='224.7' cy='158.1' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I3a — Client-Srv Gap: 3,214.4 µs</title></circle>
+<circle cx='252.4' cy='162.1' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I3b — Client-Srv Gap: 2,836.6 µs</title></circle>
+<circle cx='280.2' cy='160.4' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>S10 — Client-Srv Gap: 2,996.6 µs</title></circle>
+<circle cx='308.0' cy='163.9' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I4 — Client-Srv Gap: 2,671.9 µs</title></circle>
+<circle cx='335.8' cy='165.2' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I4b — Client-Srv Gap: 2,542.8 µs</title></circle>
+<circle cx='363.6' cy='164.8' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I5 — Client-Srv Gap: 2,580.0 µs</title></circle>
+<circle cx='391.3' cy='165.2' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I6 — Client-Srv Gap: 2,546.9 µs</title></circle>
+<circle cx='419.1' cy='164.9' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I7 — Client-Srv Gap: 2,574.8 µs</title></circle>
+<circle cx='446.9' cy='164.2' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>S11 — Client-Srv Gap: 2,638.8 µs</title></circle>
+<circle cx='474.7' cy='163.9' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I8 — Client-Srv Gap: 2,670.8 µs</title></circle>
+<circle cx='502.4' cy='164.5' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I9 — Client-Srv Gap: 2,606.8 µs</title></circle>
+<circle cx='530.2' cy='162.9' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>I9b — Client-Srv Gap: 2,766.8 µs</title></circle>
+<circle cx='558.0' cy='165.2' r='4.2' fill='#7c3aed' stroke='#fff' stroke-width='1.4'><title>S12 — Client-Srv Gap: 2,543.9 µs</title></circle>
+<text x='558.0' y='157.2' text-anchor='middle' class='cval' fill='#7c3aed'>2,543.9</text>
+<rect x='451.2' y='12' width='10' height='10' rx='2' fill='#7c3aed'/>
+<text x='465.2' y='21' class='cleg'>Client-Srv Gap</text>
+<rect x='344.4' y='12' width='10' height='10' rx='2' fill='#d97706'/>
+<text x='358.4' y='21' class='cleg'>sink_flush p50</text>
+<rect x='262.4' y='12' width='10' height='10' rx='2' fill='#2563eb'/>
+<text x='276.4' y='21' class='cleg'>Client p50</text>
+<rect x='180.4' y='12' width='10' height='10' rx='2' fill='#dc2626'/>
+<text x='194.4' y='21' class='cleg'>Client p99</text>
+</svg></div>
+    <div class="chart-card"><svg viewBox='0 0 580 240' class='chart-svg' xmlns='http://www.w3.org/2000/svg'>
+<rect x='0' y='0' width='580' height='240' rx='8' fill='#ffffff'/>
+<text x='58' y='21' class='ctitle'>Server Hot-Path Latency &amp; CPU Utilization</text>
+<line x1='58' y1='192.0' x2='558' y2='192.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='196.0' text-anchor='end' class='caxis'>0.00</text>
+<line x1='58' y1='152.5' x2='558' y2='152.5' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='156.5' text-anchor='end' class='caxis'>3.75</text>
+<line x1='58' y1='113.0' x2='558' y2='113.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='117.0' text-anchor='end' class='caxis'>7.50</text>
+<line x1='58' y1='73.5' x2='558' y2='73.5' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='77.5' text-anchor='end' class='caxis'>11.25</text>
+<line x1='58' y1='34.0' x2='558' y2='34.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='38.0' text-anchor='end' class='caxis'>15.00</text>
+<text x='58.0' y='214' text-anchor='middle' class='caxis'>I0</text>
+<text x='58.0' y='228' text-anchor='middle' class='csub'>Baseline (S9)</text>
+<text x='85.8' y='214' text-anchor='middle' class='caxis'>I1</text>
+<text x='85.8' y='228' text-anchor='middle' class='csub'>Async 4x Sinks</text>
+<text x='113.6' y='214' text-anchor='middle' class='caxis'>I1b</text>
+<text x='113.6' y='228' text-anchor='middle' class='csub'>2-In-Flight Co</text>
+<text x='141.3' y='214' text-anchor='middle' class='caxis'>I1c</text>
+<text x='141.3' y='228' text-anchor='middle' class='csub'>Ping-Pong Sink</text>
+<text x='169.1' y='214' text-anchor='middle' class='caxis'>I2a</text>
+<text x='169.1' y='228' text-anchor='middle' class='csub'>HP+QUIC+ack4</text>
+<text x='196.9' y='214' text-anchor='middle' class='caxis'>I2b</text>
+<text x='196.9' y='228' text-anchor='middle' class='csub'>HP Align + QUI</text>
+<text x='224.7' y='214' text-anchor='middle' class='caxis'>I3a</text>
+<text x='224.7' y='228' text-anchor='middle' class='csub'>SWAR (de-inlin</text>
+<text x='252.4' y='214' text-anchor='middle' class='caxis'>I3b</text>
+<text x='252.4' y='228' text-anchor='middle' class='csub'>SWAR+RegBloom</text>
+<text x='280.2' y='214' text-anchor='middle' class='caxis'>S10</text>
+<text x='280.2' y='228' text-anchor='middle' class='csub'>S10 Milestone</text>
+<text x='308.0' y='214' text-anchor='middle' class='caxis'>I4</text>
+<text x='308.0' y='228' text-anchor='middle' class='csub'>Sink Group-Com</text>
+<text x='335.8' y='214' text-anchor='middle' class='caxis'>I4b</text>
+<text x='335.8' y='228' text-anchor='middle' class='csub'>Sink Group-Com</text>
+<text x='363.6' y='214' text-anchor='middle' class='caxis'>I5</text>
+<text x='363.6' y='228' text-anchor='middle' class='csub'>8B SWAR+Prefet</text>
+<text x='391.3' y='214' text-anchor='middle' class='caxis'>I6</text>
+<text x='391.3' y='228' text-anchor='middle' class='csub'>Zero-Spill AVX</text>
+<text x='419.1' y='214' text-anchor='middle' class='caxis'>I7</text>
+<text x='419.1' y='228' text-anchor='middle' class='csub'>1-RTT FastPath</text>
+<text x='446.9' y='214' text-anchor='middle' class='caxis'>S11</text>
+<text x='446.9' y='228' text-anchor='middle' class='csub'>S11 Milestone</text>
+<text x='474.7' y='214' text-anchor='middle' class='caxis'>I8</text>
+<text x='474.7' y='228' text-anchor='middle' class='csub'>64B Win (REVER</text>
+<text x='502.4' y='214' text-anchor='middle' class='caxis'>I9</text>
+<text x='502.4' y='228' text-anchor='middle' class='csub'>8B Branchless </text>
+<text x='530.2' y='214' text-anchor='middle' class='caxis'>I9b</text>
+<text x='530.2' y='228' text-anchor='middle' class='csub'>16B SIMD Num (</text>
+<text x='558.0' y='214' text-anchor='middle' class='caxis'>S12</text>
+<text x='558.0' y='228' text-anchor='middle' class='csub'>S12 UDP_GRO+1P</text>
+<polyline fill='none' stroke='#0284c7' stroke-width='2.5' points='58.0,116.5 85.8,192.0 113.6,105.7 141.3,105.7 169.1,105.7 196.9,105.7 224.7,84.1 252.4,105.7 280.2,105.7 308.0,105.7 335.8,105.7 363.6,116.5 391.3,105.7 419.1,105.7 446.9,105.7 474.7,105.7 502.4,105.7 530.2,105.7 558.0,116.5'/>
+<circle cx='58.0' cy='116.5' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I0 — req_total p50 (µs): 7.170 </title></circle>
+<text x='58.0' y='108.5' text-anchor='middle' class='cval' fill='#0284c7'>7.170</text>
+<circle cx='85.8' cy='192.0' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I1 — req_total p50 (µs): 0.000 </title></circle>
+<circle cx='113.6' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I1b — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='141.3' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I1c — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='169.1' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I2a — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='196.9' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I2b — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='224.7' cy='84.1' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I3a — req_total p50 (µs): 10.2 </title></circle>
+<circle cx='252.4' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I3b — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='280.2' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>S10 — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='308.0' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I4 — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='335.8' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I4b — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='363.6' cy='116.5' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I5 — req_total p50 (µs): 7.170 </title></circle>
+<circle cx='391.3' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I6 — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='419.1' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I7 — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='446.9' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>S11 — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='474.7' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I8 — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='502.4' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I9 — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='530.2' cy='105.7' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>I9b — req_total p50 (µs): 8.190 </title></circle>
+<circle cx='558.0' cy='116.5' r='4.2' fill='#0284c7' stroke='#fff' stroke-width='1.4'><title>S12 — req_total p50 (µs): 7.170 </title></circle>
+<text x='558.0' y='108.5' text-anchor='middle' class='cval' fill='#0284c7'>7.170</text>
+<polyline fill='none' stroke='#ea580c' stroke-width='2.5' points='58.0,127.3 85.8,192.0 113.6,116.5 141.3,116.5 169.1,116.5 196.9,116.5 224.7,105.7 252.4,116.5 280.2,116.5 308.0,116.5 335.8,116.5 363.6,127.3 391.3,127.3 419.1,127.3 446.9,127.3 474.7,116.5 502.4,116.5 530.2,127.3 558.0,127.3'/>
+<circle cx='58.0' cy='127.3' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I0 — json_parse p50 (µs): 6.140 </title></circle>
+<text x='58.0' y='119.3' text-anchor='middle' class='cval' fill='#ea580c'>6.140</text>
+<circle cx='85.8' cy='192.0' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I1 — json_parse p50 (µs): 0.000 </title></circle>
+<circle cx='113.6' cy='116.5' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I1b — json_parse p50 (µs): 7.170 </title></circle>
+<circle cx='141.3' cy='116.5' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I1c — json_parse p50 (µs): 7.170 </title></circle>
+<circle cx='169.1' cy='116.5' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I2a — json_parse p50 (µs): 7.170 </title></circle>
+<circle cx='196.9' cy='116.5' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I2b — json_parse p50 (µs): 7.170 </title></circle>
+<circle cx='224.7' cy='105.7' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I3a — json_parse p50 (µs): 8.190 </title></circle>
+<circle cx='252.4' cy='116.5' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I3b — json_parse p50 (µs): 7.170 </title></circle>
+<circle cx='280.2' cy='116.5' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>S10 — json_parse p50 (µs): 7.170 </title></circle>
+<circle cx='308.0' cy='116.5' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I4 — json_parse p50 (µs): 7.170 </title></circle>
+<circle cx='335.8' cy='116.5' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I4b — json_parse p50 (µs): 7.170 </title></circle>
+<circle cx='363.6' cy='127.3' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I5 — json_parse p50 (µs): 6.140 </title></circle>
+<circle cx='391.3' cy='127.3' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I6 — json_parse p50 (µs): 6.140 </title></circle>
+<circle cx='419.1' cy='127.3' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I7 — json_parse p50 (µs): 6.140 </title></circle>
+<circle cx='446.9' cy='127.3' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>S11 — json_parse p50 (µs): 6.140 </title></circle>
+<circle cx='474.7' cy='116.5' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I8 — json_parse p50 (µs): 7.170 </title></circle>
+<circle cx='502.4' cy='116.5' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I9 — json_parse p50 (µs): 7.170 </title></circle>
+<circle cx='530.2' cy='127.3' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>I9b — json_parse p50 (µs): 6.140 </title></circle>
+<circle cx='558.0' cy='127.3' r='4.2' fill='#ea580c' stroke='#fff' stroke-width='1.4'><title>S12 — json_parse p50 (µs): 6.140 </title></circle>
+<text x='558.0' y='119.3' text-anchor='middle' class='cval' fill='#ea580c'>6.140</text>
+<polyline fill='none' stroke='#16a34a' stroke-width='2.5' points='58.0,184.0 85.8,169.2 113.6,177.7 141.3,170.5 169.1,169.2 196.9,170.0 224.7,168.9 252.4,170.8 280.2,170.5 308.0,169.4 335.8,169.5 363.6,171.1 391.3,171.2 419.1,171.1 446.9,170.9 474.7,170.7 502.4,170.6 530.2,170.9 558.0,170.9'/>
+<circle cx='58.0' cy='184.0' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I0 — CPUs Utilized (/4): 0.760 </title></circle>
+<text x='58.0' y='176.0' text-anchor='middle' class='cval' fill='#16a34a'>0.760</text>
+<circle cx='85.8' cy='169.2' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I1 — CPUs Utilized (/4): 2.160 </title></circle>
+<circle cx='113.6' cy='177.7' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I1b — CPUs Utilized (/4): 1.360 </title></circle>
+<circle cx='141.3' cy='170.5' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I1c — CPUs Utilized (/4): 2.040 </title></circle>
+<circle cx='169.1' cy='169.2' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I2a — CPUs Utilized (/4): 2.160 </title></circle>
+<circle cx='196.9' cy='170.0' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I2b — CPUs Utilized (/4): 2.090 </title></circle>
+<circle cx='224.7' cy='168.9' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I3a — CPUs Utilized (/4): 2.190 </title></circle>
+<circle cx='252.4' cy='170.8' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I3b — CPUs Utilized (/4): 2.010 </title></circle>
+<circle cx='280.2' cy='170.5' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>S10 — CPUs Utilized (/4): 2.040 </title></circle>
+<circle cx='308.0' cy='169.4' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I4 — CPUs Utilized (/4): 2.150 </title></circle>
+<circle cx='335.8' cy='169.5' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I4b — CPUs Utilized (/4): 2.140 </title></circle>
+<circle cx='363.6' cy='171.1' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I5 — CPUs Utilized (/4): 1.980 </title></circle>
+<circle cx='391.3' cy='171.2' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I6 — CPUs Utilized (/4): 1.970 </title></circle>
+<circle cx='419.1' cy='171.1' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I7 — CPUs Utilized (/4): 1.980 </title></circle>
+<circle cx='446.9' cy='170.9' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>S11 — CPUs Utilized (/4): 2.000 </title></circle>
+<circle cx='474.7' cy='170.7' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I8 — CPUs Utilized (/4): 2.020 </title></circle>
+<circle cx='502.4' cy='170.6' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I9 — CPUs Utilized (/4): 2.030 </title></circle>
+<circle cx='530.2' cy='170.9' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I9b — CPUs Utilized (/4): 2.000 </title></circle>
+<circle cx='558.0' cy='170.9' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>S12 — CPUs Utilized (/4): 2.000 </title></circle>
+<text x='558.0' y='162.9' text-anchor='middle' class='cval' fill='#16a34a'>2.000</text>
+<rect x='426.4' y='12' width='10' height='10' rx='2' fill='#16a34a'/>
+<text x='440.4' y='21' class='cleg'>CPUs Utilized (/4)</text>
+<rect x='288.6' y='12' width='10' height='10' rx='2' fill='#ea580c'/>
+<text x='302.6' y='21' class='cleg'>json_parse p50 (µs)</text>
+<rect x='157.0' y='12' width='10' height='10' rx='2' fill='#0284c7'/>
+<text x='171.0' y='21' class='cleg'>req_total p50 (µs)</text>
+</svg></div>
+    <div class="chart-card"><svg viewBox='0 0 580 240' class='chart-svg' xmlns='http://www.w3.org/2000/svg'>
+<rect x='0' y='0' width='580' height='240' rx='8' fill='#ffffff'/>
+<text x='58' y='21' class='ctitle'>Syscalls per Request (lower is better)</text>
+<line x1='58' y1='192.0' x2='558' y2='192.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='196.0' text-anchor='end' class='caxis'>0.00</text>
+<line x1='58' y1='152.5' x2='558' y2='152.5' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='156.5' text-anchor='end' class='caxis'>0.20</text>
+<line x1='58' y1='113.0' x2='558' y2='113.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='117.0' text-anchor='end' class='caxis'>0.40</text>
+<line x1='58' y1='73.5' x2='558' y2='73.5' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='77.5' text-anchor='end' class='caxis'>0.60</text>
+<line x1='58' y1='34.0' x2='558' y2='34.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='38.0' text-anchor='end' class='caxis'>0.80</text>
+<text x='58.0' y='214' text-anchor='middle' class='caxis'>I0</text>
+<text x='58.0' y='228' text-anchor='middle' class='csub'>Baseline (S9)</text>
+<text x='85.8' y='214' text-anchor='middle' class='caxis'>I1</text>
+<text x='85.8' y='228' text-anchor='middle' class='csub'>Async 4x Sinks</text>
+<text x='113.6' y='214' text-anchor='middle' class='caxis'>I1b</text>
+<text x='113.6' y='228' text-anchor='middle' class='csub'>2-In-Flight Co</text>
+<text x='141.3' y='214' text-anchor='middle' class='caxis'>I1c</text>
+<text x='141.3' y='228' text-anchor='middle' class='csub'>Ping-Pong Sink</text>
+<text x='169.1' y='214' text-anchor='middle' class='caxis'>I2a</text>
+<text x='169.1' y='228' text-anchor='middle' class='csub'>HP+QUIC+ack4</text>
+<text x='196.9' y='214' text-anchor='middle' class='caxis'>I2b</text>
+<text x='196.9' y='228' text-anchor='middle' class='csub'>HP Align + QUI</text>
+<text x='224.7' y='214' text-anchor='middle' class='caxis'>I3a</text>
+<text x='224.7' y='228' text-anchor='middle' class='csub'>SWAR (de-inlin</text>
+<text x='252.4' y='214' text-anchor='middle' class='caxis'>I3b</text>
+<text x='252.4' y='228' text-anchor='middle' class='csub'>SWAR+RegBloom</text>
+<text x='280.2' y='214' text-anchor='middle' class='caxis'>S10</text>
+<text x='280.2' y='228' text-anchor='middle' class='csub'>S10 Milestone</text>
+<text x='308.0' y='214' text-anchor='middle' class='caxis'>I4</text>
+<text x='308.0' y='228' text-anchor='middle' class='csub'>Sink Group-Com</text>
+<text x='335.8' y='214' text-anchor='middle' class='caxis'>I4b</text>
+<text x='335.8' y='228' text-anchor='middle' class='csub'>Sink Group-Com</text>
+<text x='363.6' y='214' text-anchor='middle' class='caxis'>I5</text>
+<text x='363.6' y='228' text-anchor='middle' class='csub'>8B SWAR+Prefet</text>
+<text x='391.3' y='214' text-anchor='middle' class='caxis'>I6</text>
+<text x='391.3' y='228' text-anchor='middle' class='csub'>Zero-Spill AVX</text>
+<text x='419.1' y='214' text-anchor='middle' class='caxis'>I7</text>
+<text x='419.1' y='228' text-anchor='middle' class='csub'>1-RTT FastPath</text>
+<text x='446.9' y='214' text-anchor='middle' class='caxis'>S11</text>
+<text x='446.9' y='228' text-anchor='middle' class='csub'>S11 Milestone</text>
+<text x='474.7' y='214' text-anchor='middle' class='caxis'>I8</text>
+<text x='474.7' y='228' text-anchor='middle' class='csub'>64B Win (REVER</text>
+<text x='502.4' y='214' text-anchor='middle' class='caxis'>I9</text>
+<text x='502.4' y='228' text-anchor='middle' class='csub'>8B Branchless </text>
+<text x='530.2' y='214' text-anchor='middle' class='caxis'>I9b</text>
+<text x='530.2' y='228' text-anchor='middle' class='csub'>16B SIMD Num (</text>
+<text x='558.0' y='214' text-anchor='middle' class='caxis'>S12</text>
+<text x='558.0' y='228' text-anchor='middle' class='csub'>S12 UDP_GRO+1P</text>
+<polyline fill='none' stroke='#334155' stroke-width='2.5' points='58.0,123.5 85.8,88.8 113.6,113.1 141.3,86.3 169.1,80.8 196.9,81.8 224.7,77.2 252.4,76.0 280.2,78.9 308.0,69.1 335.8,63.0 363.6,68.7 391.3,59.3 419.1,75.2 446.9,62.1 474.7,73.4 502.4,69.1 530.2,68.4 558.0,72.8'/>
+<circle cx='58.0' cy='123.5' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I0 — Total sys/req: 0.347 calls/req</title></circle>
+<text x='58.0' y='115.5' text-anchor='middle' class='cval' fill='#334155'>0.347</text>
+<circle cx='85.8' cy='88.8' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I1 — Total sys/req: 0.523 calls/req</title></circle>
+<circle cx='113.6' cy='113.1' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I1b — Total sys/req: 0.400 calls/req</title></circle>
+<circle cx='141.3' cy='86.3' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I1c — Total sys/req: 0.535 calls/req</title></circle>
+<circle cx='169.1' cy='80.8' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I2a — Total sys/req: 0.563 calls/req</title></circle>
+<circle cx='196.9' cy='81.8' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I2b — Total sys/req: 0.558 calls/req</title></circle>
+<circle cx='224.7' cy='77.2' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I3a — Total sys/req: 0.581 calls/req</title></circle>
+<circle cx='252.4' cy='76.0' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I3b — Total sys/req: 0.587 calls/req</title></circle>
+<circle cx='280.2' cy='78.9' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>S10 — Total sys/req: 0.573 calls/req</title></circle>
+<circle cx='308.0' cy='69.1' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I4 — Total sys/req: 0.622 calls/req</title></circle>
+<circle cx='335.8' cy='63.0' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I4b — Total sys/req: 0.653 calls/req</title></circle>
+<circle cx='363.6' cy='68.7' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I5 — Total sys/req: 0.624 calls/req</title></circle>
+<circle cx='391.3' cy='59.3' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I6 — Total sys/req: 0.672 calls/req</title></circle>
+<circle cx='419.1' cy='75.2' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I7 — Total sys/req: 0.592 calls/req</title></circle>
+<circle cx='446.9' cy='62.1' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>S11 — Total sys/req: 0.658 calls/req</title></circle>
+<circle cx='474.7' cy='73.4' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I8 — Total sys/req: 0.601 calls/req</title></circle>
+<circle cx='502.4' cy='69.1' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I9 — Total sys/req: 0.623 calls/req</title></circle>
+<circle cx='530.2' cy='68.4' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>I9b — Total sys/req: 0.626 calls/req</title></circle>
+<circle cx='558.0' cy='72.8' r='4.2' fill='#334155' stroke='#fff' stroke-width='1.4'><title>S12 — Total sys/req: 0.603 calls/req</title></circle>
+<text x='558.0' y='64.8' text-anchor='middle' class='cval' fill='#334155'>0.603</text>
+<polyline fill='none' stroke='#d97706' stroke-width='2.5' points='58.0,166.5 85.8,170.4 113.6,173.8 141.3,172.7 169.1,172.2 196.9,172.0 224.7,171.9 252.4,171.6 280.2,171.0 308.0,177.8 335.8,178.8 363.6,179.5 391.3,180.0 419.1,179.7 446.9,178.7 474.7,179.1 502.4,179.3 530.2,178.6 558.0,180.4'/>
+<circle cx='58.0' cy='166.5' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I0 — write+v/req: 0.129 calls/req</title></circle>
+<text x='58.0' y='158.5' text-anchor='middle' class='cval' fill='#d97706'>0.129</text>
+<circle cx='85.8' cy='170.4' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I1 — write+v/req: 0.109 calls/req</title></circle>
+<circle cx='113.6' cy='173.8' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I1b — write+v/req: 0.092 calls/req</title></circle>
+<circle cx='141.3' cy='172.7' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I1c — write+v/req: 0.098 calls/req</title></circle>
+<circle cx='169.1' cy='172.2' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I2a — write+v/req: 0.100 calls/req</title></circle>
+<circle cx='196.9' cy='172.0' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I2b — write+v/req: 0.101 calls/req</title></circle>
+<circle cx='224.7' cy='171.9' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I3a — write+v/req: 0.102 calls/req</title></circle>
+<circle cx='252.4' cy='171.6' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I3b — write+v/req: 0.103 calls/req</title></circle>
+<circle cx='280.2' cy='171.0' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>S10 — write+v/req: 0.106 calls/req</title></circle>
+<circle cx='308.0' cy='177.8' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I4 — write+v/req: 0.072 calls/req</title></circle>
+<circle cx='335.8' cy='178.8' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I4b — write+v/req: 0.067 calls/req</title></circle>
+<circle cx='363.6' cy='179.5' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I5 — write+v/req: 0.063 calls/req</title></circle>
+<circle cx='391.3' cy='180.0' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I6 — write+v/req: 0.061 calls/req</title></circle>
+<circle cx='419.1' cy='179.7' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I7 — write+v/req: 0.062 calls/req</title></circle>
+<circle cx='446.9' cy='178.7' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>S11 — write+v/req: 0.067 calls/req</title></circle>
+<circle cx='474.7' cy='179.1' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I8 — write+v/req: 0.065 calls/req</title></circle>
+<circle cx='502.4' cy='179.3' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I9 — write+v/req: 0.064 calls/req</title></circle>
+<circle cx='530.2' cy='178.6' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>I9b — write+v/req: 0.068 calls/req</title></circle>
+<circle cx='558.0' cy='180.4' r='4.2' fill='#d97706' stroke='#fff' stroke-width='1.4'><title>S12 — write+v/req: 0.059 calls/req</title></circle>
+<text x='558.0' y='172.4' text-anchor='middle' class='cval' fill='#d97706'>0.059</text>
+<polyline fill='none' stroke='#dc2626' stroke-width='2.5' points='58.0,169.7 85.8,188.8 113.6,187.5 141.3,186.7 169.1,187.2 196.9,186.9 224.7,187.0 252.4,186.5 280.2,186.1 308.0,167.5 335.8,165.7 363.6,166.1 391.3,166.3 419.1,168.1 446.9,165.5 474.7,167.2 502.4,166.5 530.2,167.2 558.0,166.2'/>
+<circle cx='58.0' cy='169.7' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I0 — futex/req: 0.113 calls/req</title></circle>
+<text x='58.0' y='161.7' text-anchor='middle' class='cval' fill='#dc2626'>0.113</text>
+<circle cx='85.8' cy='188.8' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I1 — futex/req: 0.016 calls/req</title></circle>
+<circle cx='113.6' cy='187.5' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I1b — futex/req: 0.023 calls/req</title></circle>
+<circle cx='141.3' cy='186.7' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I1c — futex/req: 0.027 calls/req</title></circle>
+<circle cx='169.1' cy='187.2' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I2a — futex/req: 0.024 calls/req</title></circle>
+<circle cx='196.9' cy='186.9' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I2b — futex/req: 0.026 calls/req</title></circle>
+<circle cx='224.7' cy='187.0' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I3a — futex/req: 0.025 calls/req</title></circle>
+<circle cx='252.4' cy='186.5' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I3b — futex/req: 0.028 calls/req</title></circle>
+<circle cx='280.2' cy='186.1' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>S10 — futex/req: 0.030 calls/req</title></circle>
+<circle cx='308.0' cy='167.5' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I4 — futex/req: 0.124 calls/req</title></circle>
+<circle cx='335.8' cy='165.7' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I4b — futex/req: 0.133 calls/req</title></circle>
+<circle cx='363.6' cy='166.1' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I5 — futex/req: 0.131 calls/req</title></circle>
+<circle cx='391.3' cy='166.3' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I6 — futex/req: 0.130 calls/req</title></circle>
+<circle cx='419.1' cy='168.1' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I7 — futex/req: 0.121 calls/req</title></circle>
+<circle cx='446.9' cy='165.5' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>S11 — futex/req: 0.134 calls/req</title></circle>
+<circle cx='474.7' cy='167.2' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I8 — futex/req: 0.126 calls/req</title></circle>
+<circle cx='502.4' cy='166.5' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I9 — futex/req: 0.129 calls/req</title></circle>
+<circle cx='530.2' cy='167.2' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>I9b — futex/req: 0.126 calls/req</title></circle>
+<circle cx='558.0' cy='166.2' r='4.2' fill='#dc2626' stroke='#fff' stroke-width='1.4'><title>S12 — futex/req: 0.131 calls/req</title></circle>
+<text x='558.0' y='158.2' text-anchor='middle' class='cval' fill='#dc2626'>0.131</text>
+<polyline fill='none' stroke='#2563eb' stroke-width='2.5' points='58.0,183.1 85.8,157.9 113.6,169.5 141.3,157.4 169.1,148.6 196.9,155.9 224.7,153.4 252.4,153.4 280.2,155.4 308.0,156.2 335.8,153.7 363.6,156.0 391.3,151.8 419.1,158.4 446.9,153.5 474.7,158.0 502.4,156.4 530.2,156.0 558.0,154.0'/>
+<circle cx='58.0' cy='183.1' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I0 — sendmmsg/req: 0.045 calls/req</title></circle>
+<text x='58.0' y='175.1' text-anchor='middle' class='cval' fill='#2563eb'>0.045</text>
+<circle cx='85.8' cy='157.9' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I1 — sendmmsg/req: 0.173 calls/req</title></circle>
+<circle cx='113.6' cy='169.5' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I1b — sendmmsg/req: 0.114 calls/req</title></circle>
+<circle cx='141.3' cy='157.4' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I1c — sendmmsg/req: 0.175 calls/req</title></circle>
+<circle cx='169.1' cy='148.6' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I2a — sendmmsg/req: 0.220 calls/req</title></circle>
+<circle cx='196.9' cy='155.9' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I2b — sendmmsg/req: 0.183 calls/req</title></circle>
+<circle cx='224.7' cy='153.4' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I3a — sendmmsg/req: 0.195 calls/req</title></circle>
+<circle cx='252.4' cy='153.4' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I3b — sendmmsg/req: 0.195 calls/req</title></circle>
+<circle cx='280.2' cy='155.4' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>S10 — sendmmsg/req: 0.185 calls/req</title></circle>
+<circle cx='308.0' cy='156.2' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I4 — sendmmsg/req: 0.181 calls/req</title></circle>
+<circle cx='335.8' cy='153.7' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I4b — sendmmsg/req: 0.194 calls/req</title></circle>
+<circle cx='363.6' cy='156.0' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I5 — sendmmsg/req: 0.182 calls/req</title></circle>
+<circle cx='391.3' cy='151.8' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I6 — sendmmsg/req: 0.203 calls/req</title></circle>
+<circle cx='419.1' cy='158.4' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I7 — sendmmsg/req: 0.170 calls/req</title></circle>
+<circle cx='446.9' cy='153.5' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>S11 — sendmmsg/req: 0.195 calls/req</title></circle>
+<circle cx='474.7' cy='158.0' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I8 — sendmmsg/req: 0.172 calls/req</title></circle>
+<circle cx='502.4' cy='156.4' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I9 — sendmmsg/req: 0.180 calls/req</title></circle>
+<circle cx='530.2' cy='156.0' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>I9b — sendmmsg/req: 0.182 calls/req</title></circle>
+<circle cx='558.0' cy='154.0' r='4.2' fill='#2563eb' stroke='#fff' stroke-width='1.4'><title>S12 — sendmmsg/req: 0.192 calls/req</title></circle>
+<text x='558.0' y='146.0' text-anchor='middle' class='cval' fill='#2563eb'>0.192</text>
+<rect x='463.6' y='12' width='10' height='10' rx='2' fill='#2563eb'/>
+<text x='477.6' y='21' class='cleg'>sendmmsg/req</text>
+<rect x='387.8' y='12' width='10' height='10' rx='2' fill='#dc2626'/>
+<text x='401.8' y='21' class='cleg'>futex/req</text>
+<rect x='299.6' y='12' width='10' height='10' rx='2' fill='#d97706'/>
+<text x='313.6' y='21' class='cleg'>write+v/req</text>
+<rect x='199.0' y='12' width='10' height='10' rx='2' fill='#334155'/>
+<text x='213.0' y='21' class='cleg'>Total sys/req</text>
+</svg></div>
+    <div class='chart-card'><svg viewBox='0 0 580 240' class='chart-svg' xmlns='http://www.w3.org/2000/svg'>
+<rect x='0' y='0' width='580' height='240' rx='8' fill='#ffffff'/>
+<text x='58' y='21' class='ctitle'>Fast-FS (tmpfs /sinks) Clean 256-Conn RPS</text>
+<line x1='58' y1='192.0' x2='558' y2='192.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='196.0' text-anchor='end' class='caxis'>0</text>
+<line x1='58' y1='152.5' x2='558' y2='152.5' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='156.5' text-anchor='end' class='caxis'>37,500</text>
+<line x1='58' y1='113.0' x2='558' y2='113.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='117.0' text-anchor='end' class='caxis'>75,000</text>
+<line x1='58' y1='73.5' x2='558' y2='73.5' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='77.5' text-anchor='end' class='caxis'>112,500</text>
+<line x1='58' y1='34.0' x2='558' y2='34.0' stroke='#e8edf3' stroke-width='1'/>
+<text x='50' y='38.0' text-anchor='end' class='caxis'>150,000</text>
+<text x='58.0' y='214' text-anchor='middle' class='caxis'>S10</text>
+<text x='58.0' y='228' text-anchor='middle' class='csub'>S10 Milestone</text>
+<text x='224.7' y='214' text-anchor='middle' class='caxis'>S11</text>
+<text x='224.7' y='228' text-anchor='middle' class='csub'>S11 Milestone</text>
+<text x='391.3' y='214' text-anchor='middle' class='caxis'>I9b</text>
+<text x='391.3' y='228' text-anchor='middle' class='csub'>16B SIMD Num (</text>
+<text x='558.0' y='214' text-anchor='middle' class='caxis'>S12</text>
+<text x='558.0' y='228' text-anchor='middle' class='csub'>S12 UDP_GRO+1P</text>
+<polyline fill='none' stroke='#16a34a' stroke-width='2.5' points='58.0,74.7 224.7,68.5 391.3,83.5 558.0,61.0'/>
+<circle cx='58.0' cy='74.7' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>S10 — 2c tmpfs RPS: 111,404.7 RPS</title></circle>
+<text x='58.0' y='66.7' text-anchor='middle' class='cval' fill='#16a34a'>111,404.7</text>
+<circle cx='224.7' cy='68.5' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>S11 — 2c tmpfs RPS: 117,220.1 RPS</title></circle>
+<circle cx='391.3' cy='83.5' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>I9b — 2c tmpfs RPS: 103,041.8 RPS</title></circle>
+<circle cx='558.0' cy='61.0' r='4.2' fill='#16a34a' stroke='#fff' stroke-width='1.4'><title>S12 — 2c tmpfs RPS: 124,336.6 RPS</title></circle>
+<text x='558.0' y='53.0' text-anchor='middle' class='cval' fill='#16a34a'>124,336.6</text>
+<polyline fill='none' stroke='#174ea6' stroke-width='2.5' points='58.0,141.7 224.7,140.9 391.3,141.5 558.0,137.7'/>
+<circle cx='58.0' cy='141.7' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>S10 — 4c tmpfs RPS: 47,782.6 RPS</title></circle>
+<text x='58.0' y='133.7' text-anchor='middle' class='cval' fill='#174ea6'>47,782.6</text>
+<circle cx='224.7' cy='140.9' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>S11 — 4c tmpfs RPS: 48,551.6 RPS</title></circle>
+<circle cx='391.3' cy='141.5' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>I9b — 4c tmpfs RPS: 47,922.3 RPS</title></circle>
+<circle cx='558.0' cy='137.7' r='4.2' fill='#174ea6' stroke='#fff' stroke-width='1.4'><title>S12 — 4c tmpfs RPS: 51,576.7 RPS</title></circle>
+<text x='558.0' y='129.7' text-anchor='middle' class='cval' fill='#174ea6'>51,576.7</text>
+<polyline fill='none' stroke='#9333ea' stroke-width='2.5' points='58.0,137.5 224.7,132.9 391.3,142.1 558.0,126.2'/>
+<circle cx='58.0' cy='137.5' r='4.2' fill='#9333ea' stroke='#fff' stroke-width='1.4'><title>S10 — 1c tmpfs RPS: 51,731.9 RPS</title></circle>
+<text x='58.0' y='129.5' text-anchor='middle' class='cval' fill='#9333ea'>51,731.9</text>
+<circle cx='224.7' cy='132.9' r='4.2' fill='#9333ea' stroke='#fff' stroke-width='1.4'><title>S11 — 1c tmpfs RPS: 56,134.0 RPS</title></circle>
+<circle cx='391.3' cy='142.1' r='4.2' fill='#9333ea' stroke='#fff' stroke-width='1.4'><title>I9b — 1c tmpfs RPS: 47,411.8 RPS</title></circle>
+<circle cx='558.0' cy='126.2' r='4.2' fill='#9333ea' stroke='#fff' stroke-width='1.4'><title>S12 — 1c tmpfs RPS: 62,510.4 RPS</title></circle>
+<text x='558.0' y='118.2' text-anchor='middle' class='cval' fill='#9333ea'>62,510.4</text>
+<rect x='463.6' y='12' width='10' height='10' rx='2' fill='#9333ea'/>
+<text x='477.6' y='21' class='cleg'>1c tmpfs RPS</text>
+<rect x='369.2' y='12' width='10' height='10' rx='2' fill='#174ea6'/>
+<text x='383.2' y='21' class='cleg'>4c tmpfs RPS</text>
+<rect x='274.8' y='12' width='10' height='10' rx='2' fill='#16a34a'/>
+<text x='288.8' y='21' class='cleg'>2c tmpfs RPS</text>
+</svg></div>
+  </div>
+  <section class="card">
+    <h2>Iteration-by-Iteration Telemetry &amp; Visual Drill-Down</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Iter</th>
+          <th>Status</th>
+          <th>Optimization Hypothesis &amp; Changes</th>
+          <th class="num">4c Profile RPS</th>
+          <th class="num">Client p50 / p99 (&micro;s)</th>
+          <th class="num">sink_flush p50</th>
+          <th class="num">req / json p50</th>
+          <th class="num">CPU / sys</th>
+          <th class="num">Fast 1c/2c/4c</th>
+          <th class="num">Tmpfs 1c/2c/4c</th>
+          <th>Visuals</th>
+        </tr>
+      </thead>
+      <tbody><tr><td><strong><code>I0</code></strong></td><td><span class='badge st-base'>BASELINE</span></td><td><strong>Baseline (S9)</strong><div class='desc'>Starting point from 20261214T205107Z-2070-profile-only: sync flat-combining sink_flush stalls workers 87.8% wall time (3.15 ms p50), CPU util 0.76/4 (19%)</div></td><td class='num'><strong>18,636.2</strong><br/><span class='delta-flat'>0.0%</span></td><td class='num'>6,784 / 9,728<br/><span class='delta-flat'>0.0%</span></td><td class='num'>3,145.7 &micro;s<br/><span class='muted'>87.8% wall</span></td><td class='num'>7.17 / 6.14 &micro;s</td><td class='num'>0.76/4<br/><span class='muted'>0.347 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261214T205107Z-2070-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261214T205107Z-2070-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261214T205107Z-2070-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I1</code></strong></td><td><span class='badge st-keep'>KEEP</span></td><td><strong>Async 4x Sinks</strong><div class='desc'>4 dedicated coalescing per-sink threads + per-worker async batch ring + immediate zero-sink/ACK flush: 45,503.6 RPS (+144% vs I0 trace / +152% vs I0 prof!), p50 6784-&gt;2592 us (-62%), CPU 0.76-&gt;2.16/4, futex -86%</div></td><td class='num'><strong>45,503.6</strong><br/><span class='delta-good'>+144.2%</span></td><td class='num'>2,592 / 11,136<br/><span class='delta-good'>-61.8%</span></td><td class='num'>0.0 &micro;s<br/><span class='muted'>0.0% wall</span></td><td class='num'>0.00 / 0.00 &micro;s</td><td class='num'>2.16/4<br/><span class='muted'>0.523 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T094905Z-1746-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T094905Z-1746-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T094905Z-1746-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I1b</code></strong></td><td><span class='badge st-keep'>KEEP</span></td><td><strong>2-In-Flight Coalesce</strong><div class='desc'>Capped in-flight async sink batches to 2/worker (zero poll() stalls!), added pthread_setname_np, enabled server-trace HDR capture: 47,458.4 RPS (+155% vs I0), p50=2,912 us (-57%), p99=6,080 us (-38%), worker sink_flush p50=0.32 us (was 3,146 us!)</div></td><td class='num'><strong>47,458.4</strong><br/><span class='delta-good'>+154.7%</span></td><td class='num'>2,912 / 6,080<br/><span class='delta-good'>-57.1%</span></td><td class='num'>0.3 &micro;s<br/><span class='muted'>0.4% wall</span></td><td class='num'>8.19 / 7.17 &micro;s</td><td class='num'>1.36/4<br/><span class='muted'>0.400 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T095246Z-1620-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T095246Z-1620-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T095246Z-1620-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I1c</code></strong></td><td><span class='badge st-keep'>KEEP</span></td><td><strong>Ping-Pong Sinks</strong><div class='desc'>Pure ping-pong 1-in-flight async sink batching per worker: server-prof 49,823.9 RPS (+176% vs I0!), p99 10,624-&gt;6,336 us (-40%); server-trace 47,804.4 RPS, p99 9,728-&gt;5,632 us (-42%), sink_flush calls halved (21.6k-&gt;10.9k)</div></td><td class='num'><strong>47,804.4</strong><br/><span class='delta-good'>+156.5%</span></td><td class='num'>3,040 / 5,632<br/><span class='delta-good'>-55.2%</span></td><td class='num'>0.4 &micro;s<br/><span class='muted'>0.5% wall</span></td><td class='num'>8.19 / 7.17 &micro;s</td><td class='num'>2.04/4<br/><span class='muted'>0.535 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T095517Z-283-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T095517Z-283-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T095517Z-283-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I2a</code></strong></td><td><span class='badge st-rev'>REVERT</span></td><td><strong>HP+QUIC+ack4</strong><div class='desc'>Tested HP 16B align + coalesced extend_max_stream_offset + ack_thresh=4: tx_flush p50 -30% (10.2-&gt;7.2us), skew 1.15x, BUT ack_thresh=4 triggered 4x more timer_expire (8-&gt;31ms) &amp; p99 regression (5.6-&gt;11.8ms) -&gt; reverting ack_thresh=4, keeping HP+QUIC fixes</div></td><td class='num'><strong>38,585.0</strong><br/><span class='delta-good'>+107.0%</span></td><td class='num'>3,200 / 11,776<br/><span class='delta-good'>-52.8%</span></td><td class='num'>0.4 &micro;s<br/><span class='muted'>0.6% wall</span></td><td class='num'>8.19 / 7.17 &micro;s</td><td class='num'>2.16/4<br/><span class='muted'>0.563 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T095837Z-1045-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T095837Z-1045-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T095837Z-1045-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I2b</code></strong></td><td><span class='badge st-keep'>KEEP</span></td><td><strong>HP Align + QUIC RX</strong><div class='desc'>16B stack-aligned q_hp_mask_cb (0 XMALLOC/XFREE on QUIC HP!), coalesced ngtcp2_conn_extend_max_stream_offset (1 map_find instead of 2), switch header dispatch, single-pass TX flush: 51,681.4 RPS prof (+186% vs I0!) / 50,266.1 RPS trace (+170%), p99=5,248 us (-46%), skew=1.23x</div></td><td class='num'><strong>50,266.1</strong><br/><span class='delta-good'>+169.7%</span></td><td class='num'>2,944 / 5,248<br/><span class='delta-good'>-56.6%</span></td><td class='num'>0.4 &micro;s<br/><span class='muted'>0.5% wall</span></td><td class='num'>8.19 / 7.17 &micro;s</td><td class='num'>2.09/4<br/><span class='muted'>0.558 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T100116Z-1412-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T100116Z-1412-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T100116Z-1412-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I3a</code></strong></td><td><span class='badge st-rev'>REVERT</span></td><td><strong>SWAR (de-inlined)</strong><div class='desc'>Double 4+4 SWAR pushed scan_and_eval_json_number_ptr over GCC inline limit (de-inlined -&gt; stack spills on every number, json_parse 7.7-&gt;9.1 us, RPS 50.3k-&gt;46.7k). Caught via FlameGraph -&gt; fixing with compact 4-digit SWAR + always_inline</div></td><td class='num'><strong>46,748.7</strong><br/><span class='delta-good'>+150.8%</span></td><td class='num'>3,264 / 5,760<br/><span class='delta-good'>-51.9%</span></td><td class='num'>0.4 &micro;s<br/><span class='muted'>0.5% wall</span></td><td class='num'>10.24 / 8.19 &micro;s</td><td class='num'>2.19/4<br/><span class='muted'>0.581 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T100529Z-493-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T100529Z-493-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T100529Z-493-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I3b</code></strong></td><td><span class='badge st-keep'>KEEP</span></td><td><strong>SWAR+RegBloom</strong><div class='desc'>Inlined 4-digit SWAR int/frac parser + 2x64b register sink bloom + integer/string-len accumulators (trace RPS +1.7% to 51.1k, json_parse -3.5% to 7.43us)</div></td><td class='num'><strong>51,117.5</strong><br/><span class='delta-good'>+174.3%</span></td><td class='num'>2,880 / 5,248<br/><span class='delta-good'>-57.5%</span></td><td class='num'>0.4 &micro;s<br/><span class='muted'>0.5% wall</span></td><td class='num'>8.19 / 7.17 &micro;s</td><td class='num'>2.01/4<br/><span class='muted'>0.587 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T121257Z-1599-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T121257Z-1599-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T121257Z-1599-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>S10</code></strong></td><td><span class='badge st-keep'>KEEP</span></td><td><strong>S10 Milestone</strong><div class='desc'>Full fast + tmpfs milestone: composite 92.15-&gt;164.26x (+78%), fast 1c=37.4k (+88%) / 2c=56.2k (+142%) / 4c=47.9k (+143%), tmpfs 1c=51.7k / 2c=111.4k (p50=2.34ms, ~446k@8c), ALL safety gates PASS</div></td><td class='num'><strong>48,294.8</strong><br/><span class='delta-good'>+159.1%</span></td><td class='num'>3,040 / 5,952<br/><span class='delta-good'>-55.2%</span></td><td class='num'>0.4 &micro;s<br/><span class='muted'>0.5% wall</span></td><td class='num'>8.19 / 7.17 &micro;s</td><td class='num'>2.04/4<br/><span class='muted'>0.573 sys</span></td><td class='num'>37,395 / 56,185 / 47,937</td><td class='num'>51,732 / 111,405 / 47,783</td><td><a href='runs/20261217T121650Z-963-fast/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T121650Z-963-fast/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a></td></tr><tr><td><strong><code>I4</code></strong></td><td><span class='badge st-keep'>KEEP</span></td><td><strong>Sink Group-Commit 80us</strong><div class='desc'>Adaptive 80us multi-worker futex group-commit coalescing on slow FS: write/req -32% (0.106-&gt;0.072), sink_write_io -18% (18.1-&gt;14.9s), client p50 NEW BEST 2,688 us prof / 2,720 us trace, 50,970 RPS prof</div></td><td class='num'><strong>50,205.4</strong><br/><span class='delta-good'>+169.4%</span></td><td class='num'>2,720 / 5,248<br/><span class='delta-good'>-59.9%</span></td><td class='num'>5.1 &micro;s<br/><span class='muted'>1.6% wall</span></td><td class='num'>8.19 / 7.17 &micro;s</td><td class='num'>2.15/4<br/><span class='muted'>0.622 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T122655Z-1150-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T122655Z-1150-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T122655Z-1150-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I4b</code></strong></td><td><span class='badge st-keep'>KEEP</span></td><td><strong>Sink Group-Commit 200us</strong><div class='desc'>200us adaptive multi-worker sink group-commit window: NEW ALL-TIME BEST 51,992 RPS trace (+179% vs I0), p50=2,592 us (-62%), p99=5,120 us (-47%), write/req=0.0668 (-37% vs S10), sink_write_io 18.1-&gt;14.0s (-23%)</div></td><td class='num'><strong>51,992.2</strong><br/><span class='delta-good'>+179.0%</span></td><td class='num'>2,592 / 5,120<br/><span class='delta-good'>-61.8%</span></td><td class='num'>6.1 &micro;s<br/><span class='muted'>1.9% wall</span></td><td class='num'>8.19 / 7.17 &micro;s</td><td class='num'>2.14/4<br/><span class='muted'>0.653 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T122933Z-1890-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T122933Z-1890-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T122933Z-1890-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I5</code></strong></td><td><span class='badge st-keep'>KEEP</span></td><td><strong>8B SWAR+Prefetch+u128</strong><div class='desc'>Branchless 8-digit SWAR number parser + unified k_inv_pow10[-e] + store_prefetch_key ahead of JSON parse + 128-bit Grisu2: store_hit -76% (0.29-&gt;0.07us, p99 3.07-&gt;0.19us!), json_parse 7.56-&gt;7.11us (p50 6.14us), req_total 9.21-&gt;8.52us, NEW BEST 52,842 RPS prof (+193%) / 52,247 RPS trace (+180%), write/req=0.0634</div></td><td class='num'><strong>52,246.9</strong><br/><span class='delta-good'>+180.4%</span></td><td class='num'>2,624 / 5,312<br/><span class='delta-good'>-61.3%</span></td><td class='num'>6.1 &micro;s<br/><span class='muted'>1.9% wall</span></td><td class='num'>7.17 / 6.14 &micro;s</td><td class='num'>1.98/4<br/><span class='muted'>0.624 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T145752Z-920-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T145752Z-920-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T145752Z-920-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I6</code></strong></td><td><span class='badge st-keep'>KEEP</span></td><td><strong>Zero-Spill AVX2+SignedFP</strong><div class='desc'>noinline AVX2 slow string fallback (zero register spills in feature loop) + signed int64-&gt;double + branchless k_signed_inv_pow10: NEW BEST 53,270.5 RPS trace (+186% vs I0!), SUB-5ms p99=4,992 us (-49%!), p50=2,592 us (-62%), write/req=0.0608</div></td><td class='num'><strong>53,270.5</strong><br/><span class='delta-good'>+185.8%</span></td><td class='num'>2,592 / 4,992<br/><span class='delta-good'>-61.8%</span></td><td class='num'>6.1 &micro;s<br/><span class='muted'>1.8% wall</span></td><td class='num'>8.19 / 6.14 &micro;s</td><td class='num'>1.97/4<br/><span class='muted'>0.672 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T150339Z-1424-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T150339Z-1424-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T150339Z-1424-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I7</code></strong></td><td><span class='badge st-keep'>KEEP</span></td><td><strong>1-RTT FastPath+TX Opt</strong><div class='desc'>Direct 1-RTT DCID lookup + zero-memset ngtcp2_path_storage + h3_empty fast break + RX prefetch + async sink dashboard gap: tx_flush_dirty -5.7% (16.4-&gt;15.5us), syscalls/req -12% (0.672-&gt;0.592), skew=1.15x, 52.7k RPS trace / 52.3k RPS prof, p99=5,120 us</div></td><td class='num'><strong>52,663.2</strong><br/><span class='delta-good'>+182.6%</span></td><td class='num'>2,624 / 5,120<br/><span class='delta-good'>-61.3%</span></td><td class='num'>6.1 &micro;s<br/><span class='muted'>1.9% wall</span></td><td class='num'>8.19 / 6.14 &micro;s</td><td class='num'>1.98/4<br/><span class='muted'>0.592 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T150751Z-1034-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T150751Z-1034-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T150751Z-1034-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>S11</code></strong></td><td><span class='badge st-keep'>KEEP</span></td><td><strong>S11 Milestone</strong><div class='desc'>Full fast + tmpfs milestone: composite 164.26-&gt;177.79x (+93% vs S9!), fast 1c=39.5k / 2c=66.2k (+186% vs S9, p50=2.08ms, p99=4.86ms!) / 4c=47.1k, tmpfs NEW BEST 1c=56.1k (+8.5% vs S10) / 2c=117.2k (p50=2.24ms, p99=4.00ms, ~469k@8c!), ALL gates PASS</div></td><td class='num'><strong>49,703.4</strong><br/><span class='delta-good'>+166.7%</span></td><td class='num'>2,688 / 5,312<br/><span class='delta-good'>-60.4%</span></td><td class='num'>6.1 &micro;s<br/><span class='muted'>2.0% wall</span></td><td class='num'>8.19 / 6.14 &micro;s</td><td class='num'>2.00/4<br/><span class='muted'>0.658 sys</span></td><td class='num'>39,493 / 66,191 / 47,117</td><td class='num'>56,134 / 117,220 / 48,552</td><td><a href='runs/20261217T151014Z-1638-fast/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T151014Z-1638-fast/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T151014Z-1638-fast/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I8</code></strong></td><td><span class='badge st-rev'>REVERT</span></td><td><strong>64B Win (REVERT)</strong><div class='desc'>64B AVX2 quote window regressed json_parse 7.29-&gt;7.70us (p50 6.14-&gt;7.17us) due to boundary refill branch mispredicts (~1/3 features) and extra live regs -&gt; reverting 64B window, keeping branchless neg</div></td><td class='num'><strong>50,818.6</strong><br/><span class='delta-good'>+172.7%</span></td><td class='num'>2,720 / 5,376<br/><span class='delta-good'>-59.9%</span></td><td class='num'>6.1 &micro;s<br/><span class='muted'>1.9% wall</span></td><td class='num'>8.19 / 7.17 &micro;s</td><td class='num'>2.02/4<br/><span class='muted'>0.601 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T170941Z-1872-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T170941Z-1872-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T170941Z-1872-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I9</code></strong></td><td><span class='badge st-rev'>REVERT</span></td><td><strong>8B Branchless (5.2% slow)</strong><div class='desc'>8B branchless int+float hit 54,197 RPS prof (+200% vs I0!) &amp; cut parse_infer_features_avx2 to 11.98%, BUT exposed 5.23% CPU in scan_and_eval_json_number_slow on 8-15B floats -&gt; upgrading to 16B SIMD (1-15B numbers)</div></td><td class='num'><strong>51,794.8</strong><br/><span class='delta-good'>+177.9%</span></td><td class='num'>2,656 / 5,184<br/><span class='delta-good'>-60.8%</span></td><td class='num'>6.1 &micro;s<br/><span class='muted'>1.8% wall</span></td><td class='num'>8.19 / 7.17 &micro;s</td><td class='num'>2.03/4<br/><span class='muted'>0.623 sys</span></td><td class='num'>—</td><td class='num'>—</td><td><a href='runs/20261217T171527Z-2023-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T171527Z-2023-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T171527Z-2023-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>I9b</code></strong></td><td><span class='badge st-rev'>REVERT</span></td><td><strong>16B SIMD Num (REVERT)</strong><div class='desc'>16B SIMD pshufb+pmaddubsw+pmaddwd number parser had 64-cycle serial latency chain: json_parse 7.29-&gt;7.51us and tmpfs dropped to 47.4k/103.0k -&gt; reverting to S11 8B SWAR parser</div></td><td class='num'><strong>48,784.7</strong><br/><span class='delta-good'>+161.8%</span></td><td class='num'>2,816 / 6,272<br/><span class='delta-good'>-58.5%</span></td><td class='num'>6.1 &micro;s<br/><span class='muted'>1.7% wall</span></td><td class='num'>8.19 / 6.14 &micro;s</td><td class='num'>2.00/4<br/><span class='muted'>0.626 sys</span></td><td class='num'>—</td><td class='num'>47,412 / 103,042 / 47,922</td><td><a href='runs/20261217T171858Z-774-profile-only/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T171858Z-774-profile-only/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T171858Z-774-profile-only/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr><tr><td><strong><code>S12</code></strong></td><td><span class='badge st-keep'>KEEP</span></td><td><strong>S12 UDP_GRO+1PassTX+FlowBatch</strong><div class='desc'>UDP_GRO coalesced RX (-33% rx_recvmmsg), 1-pass flush_dirty_conn, batched MAX_DATA/MAX_STREAMS, fall-through Grisu2 (-25% resp_format), SSSE3 entity hex: 185.12x composite (+100.9% vs S9), 62.5k 1c / 124.3k 2c clean_tmpfs!</div></td><td class='num'><strong>53,031.4</strong><br/><span class='delta-good'>+184.6%</span></td><td class='num'>2,592 / 4,992<br/><span class='delta-good'>-61.8%</span></td><td class='num'>6.1 &micro;s<br/><span class='muted'>2.0% wall</span></td><td class='num'>7.17 / 6.14 &micro;s</td><td class='num'>2.00/4<br/><span class='muted'>0.603 sys</span></td><td class='num'>42,984 / 66,070 / 52,022</td><td class='num'>62,510 / 124,337 / 51,577</td><td><a href='runs/20261217T173908Z-905-fast/profiles/bottleneck_view.html' target='_blank'>Dashboard</a> &middot; <a href='runs/20261217T173908Z-905-fast/profiles/cpu_flamegraph.svg' target='_blank'>FlameGraph</a> &middot; <a href='runs/20261217T173908Z-905-fast/profiles/cpu_diff.svg' target='_blank'>Diff</a></td></tr></tbody>
+    </table>
+  </section>
+</body>
+</html>

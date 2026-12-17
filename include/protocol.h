@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct entity_store;
+
 #define INFER_BODY_MAX_BYTES 65536u
 #define MANIFEST_MAX_MODELS 128u
 #define MANIFEST_MAX_SINKS 128u
@@ -55,6 +57,8 @@ typedef struct manifest {
     int16_t sink_next[MANIFEST_MAX_SINKS];
     uint32_t sink_fps[MANIFEST_MAX_SINKS];
     uint64_t sink_bloom[64];
+    uint64_t sink_reg_bloom0;
+    uint64_t sink_reg_bloom1;
     uint8_t sink_has_empty;
     uint8_t has_sinks;
     uint8_t use_avx2;
@@ -89,6 +93,7 @@ infer_err_t parse_infer_request(const char *body,
                                 const char *content_type,
                                 size_t content_type_len,
                                 const manifest_t *manifest,
+                                const struct entity_store *store,
                                 parsed_request_t *out);
 
 const char *infer_err_message(infer_err_t err);

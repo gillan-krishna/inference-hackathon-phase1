@@ -1,0 +1,110 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 9K of event 'cpu-clock'
+# Event count (approx.): 9305305296
+#
+# Overhead  Command   Shared Object     Symbol                                                          
+# ........  ........  ................  ................................................................
+#
+     4.98%  worker-1  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               parse_infer_request
+               h3_end_stream_cb
+               nghttp3_conn_read_bidi
+               nghttp3_conn_read_stream2
+               q_recv_stream_data_cb
+               conn_recv_stream
+               conn_recv_pkt
+               ngtcp2_conn_read_pkt_versioned
+               feed_packet_to_conn
+               worker_thread_main
+               0x714152d921f5
+
+     4.94%  worker-2  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               |          
+                --4.93%--parse_infer_request
+                          h3_end_stream_cb
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x714152d921f5
+
+     4.15%  worker-3  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               |          
+                --4.14%--parse_infer_request
+                          h3_end_stream_cb
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x714152d921f5
+
+     2.79%  worker-0  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               |          
+                --2.76%--parse_infer_request
+                          h3_end_stream_cb
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x714152d921f5
+
+     0.73%  worker-1  [unknown]         [k] 0xffffffffb1250733
+            |
+            ---0xffffffffb1250733
+
+     0.69%  worker-0  [unknown]         [k] 0xffffffffb1250733
+            |
+            ---0xffffffffb1250733
+
+     0.68%  sink-1    [unknown]         [k] 0xffffffffb02e6c0d
+            |
+            ---0xffffffffb02e6c0d
+
+     0.63%  worker-0  [unknown]         [k] 0xffffffffb0309303
+            |
+            ---0xffffffffb0309303
+               0xffffffffb1248b1c
+               |          
+                --0.57%--0xffffffffb12491fb
+
+     0.56%  sink-2    [unknown]         [k] 0xffffffffb02e6c0d
+            |
+            ---0xffffffffb02e6c0d
+
+     0.55%  sink-3    [unknown]         [k] 0xffffffffb02e6c0d
+            |
+            ---0xffffffffb02e6c0d
+
+     0.51%  worker-0  [unknown]         [k] 0xffffffffb02c5d09
+            |
+            ---0xffffffffb02c5d09
+
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

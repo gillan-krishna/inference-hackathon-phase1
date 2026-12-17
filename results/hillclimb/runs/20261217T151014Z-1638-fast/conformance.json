@@ -1,0 +1,167 @@
+{
+  "results": [
+    {
+      "id": "C1",
+      "level": "MUST",
+      "name": "GET /healthz returns 200 {\"status\":\"ok\"}",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "C2",
+      "level": "MUST",
+      "name": "valid requests return correct output (corpus)",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "C3",
+      "level": "MUST",
+      "name": "unknown model returns 404 model not found",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "C4",
+      "level": "MUST",
+      "name": "malformed JSON returns 400",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "C5",
+      "level": "MUST",
+      "name": "bad routing fields or features return 400",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "C6",
+      "level": "MUST",
+      "name": "boolean, array or object feature returns 400",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "C7",
+      "level": "MUST",
+      "name": "10 000 requests on one QUIC connection",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "C8",
+      "level": "MUST",
+      "name": "256 concurrent QUIC connections",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "C10",
+      "level": "MUST",
+      "name": "32 KB and 64 KB payloads",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "C11",
+      "level": "MUST",
+      "name": "100 concurrent request streams on one connection",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "C15",
+      "level": "MUST",
+      "name": "older HTTP, TLS and QUIC versions are refused",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "C16",
+      "level": "MUST",
+      "name": "entity lookups: entity_score, entity not found, bad entity_id",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "C17",
+      "level": "MUST",
+      "name": "sink lines are in the right file when the response arrives",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "S1",
+      "level": "SHOULD",
+      "name": "1 024 idle QUIC connections accepted",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "S2",
+      "level": "SHOULD",
+      "name": "request body split across 40 DATA frames",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "S3",
+      "level": "SHOULD",
+      "name": "1 MB body rejected cleanly, connection reusable",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "S4",
+      "level": "SHOULD",
+      "name": "unknown path 404, bad method 4xx, connection reusable",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "S5",
+      "level": "SHOULD",
+      "name": "content-type text/plain returns 400",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "S6",
+      "level": "SHOULD",
+      "name": "content-length and JSON content-type on responses",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "S7",
+      "level": "SHOULD",
+      "name": "number edge cases",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "S8",
+      "level": "SHOULD",
+      "name": "UTF-8 strings and escaped request_id",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "S9",
+      "level": "SHOULD",
+      "name": "Version Negotiation for unknown QUIC versions lists v1",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "S10",
+      "level": "SHOULD",
+      "name": "reserved (grease) frames on a request stream are ignored",
+      "pass": true,
+      "detail": ""
+    }
+  ],
+  "must_fail": [],
+  "should_passed": 10
+}

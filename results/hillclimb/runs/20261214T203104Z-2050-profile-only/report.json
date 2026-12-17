@@ -1,0 +1,443 @@
+{
+  "timestamp": "2026-12-14T20:34:54Z",
+  "run_dir": "/work/results/hillclimb/runs/20261214T203104Z-2050-profile-only",
+  "meta": {
+    "run_id": "20261214T203104Z-2050",
+    "mode": "profile-only",
+    "git_sha": "34ad93f",
+    "git_dirty": true,
+    "entities": 50000,
+    "server_memory": "2g",
+    "server_mem_mb": 512,
+    "duration_s": 5,
+    "warmup_s": 2,
+    "connections": 128,
+    "slow_clients": 16,
+    "legacy_per_sec": 10
+  },
+  "verdict": "KEEP (Gate Progress)",
+  "gates": {
+    "rulecheck_pass": null,
+    "fanalyzer_pass": null,
+    "asan_pass": null,
+    "conformance_must_pass": null,
+    "error_rate_pass": true,
+    "legacy_pass": true,
+    "slow_pass": null,
+    "sigkill_pass": null,
+    "nginx_20pct_gate": null
+  },
+  "conformance": {
+    "must_fail": [],
+    "should_passed": 0,
+    "should_total": 0
+  },
+  "slow_client_ratio": null,
+  "sigkill_sinkcheck": null,
+  "per_core": {},
+  "scores": {
+    "avg_thr_ratio": 0.0,
+    "avg_p50_ratio": 0.0,
+    "avg_p99_ratio": 0.0,
+    "avg_cap_ratio": 0.0,
+    "min_ratio": 0.0,
+    "phase1_composite": 0.0,
+    "phase2_estimate": 0.0,
+    "scaling_2c": null,
+    "scaling_4c": null
+  },
+  "syscalls": {
+    "requests_ok": 52783,
+    "total_calls": 18029,
+    "total_syscalls_per_req": 0.3416,
+    "recvmmsg_per_req": 0.0455,
+    "sendmmsg_per_req": 0.0443,
+    "recvmsg_per_req": 0.0,
+    "sendmsg_per_req": 0.0,
+    "recvfrom_per_req": 0.0,
+    "sendto_per_req": 0.0,
+    "pread64_per_req": 0.0,
+    "io_uring_enter_per_req": 0.0,
+    "write_per_req": 0.1155,
+    "writev_per_req": 0.0101,
+    "futex_per_req": 0.113,
+    "epoll_wait_per_req": 0.0,
+    "raw_counts": {
+      "write": 6098,
+      "futex": 5965,
+      "sendmmsg": 2340,
+      "recvmmsg": 2403,
+      "writev": 534,
+      "epoll_pwait2": 689
+    }
+  },
+  "telemetry": {
+    "rss_mib": 63.86,
+    "cgroup_current_mib": 71.54,
+    "cgroup_peak_mib": 73.18,
+    "cgroup_anon_mib": 0.98,
+    "cgroup_file_mib": 67.57,
+    "pgmajfault_delta": 30,
+    "phys_read_bytes_per_req": 0.0,
+    "worker_cpu_skew_ratio": 1.162,
+    "profiler_status": {
+      "perf_unavailable": "0",
+      "perf_stat_unavailable": "0",
+      "hw_pmu_available": "0",
+      "perf_events": "cpu-clock",
+      "perf_callgraph": "fp",
+      "flamegraph_generated": "1",
+      "firefox_profile_generated": "1",
+      "strace_unavailable": "0"
+    }
+  },
+  "perf_stat": {
+    "task-clock": 2266.23,
+    "context-switches": 28054.0,
+    "cpu-migrations": 0.0,
+    "page-faults": 1.0,
+    "minor-faults": 1.0,
+    "major-faults": 0.0,
+    "seconds": 3.002057889
+  },
+  "hotspots": [
+    {
+      "pct": 15.33,
+      "symbol": "parse_infer_features_avx2"
+    },
+    {
+      "pct": 10.0,
+      "symbol": "0xffffffffa42e6c0d"
+    },
+    {
+      "pct": 7.17,
+      "symbol": "0xffffffffa5250733"
+    },
+    {
+      "pct": 2.98,
+      "symbol": "sink_submit_and_flush"
+    },
+    {
+      "pct": 2.49,
+      "symbol": "0xffffffffa4309303"
+    },
+    {
+      "pct": 1.09,
+      "symbol": "0xffffffffa42c5d09"
+    },
+    {
+      "pct": 0.95,
+      "symbol": "nghttp3_map_find"
+    },
+    {
+      "pct": 0.92,
+      "symbol": "conn_recv_pkt"
+    },
+    {
+      "pct": 0.89,
+      "symbol": "ngtcp2_map_find"
+    },
+    {
+      "pct": 0.86,
+      "symbol": "0xffffffffa4ab446b"
+    },
+    {
+      "pct": 0.83,
+      "symbol": "ngtcp2_ksl_range_exclusive_search"
+    },
+    {
+      "pct": 0.75,
+      "symbol": "L_AES_GCM_decrypt_vaes_loop_256"
+    },
+    {
+      "pct": 0.75,
+      "symbol": "0xffffffffa5250f2b"
+    },
+    {
+      "pct": 0.72,
+      "symbol": "conn_prepare_key_update"
+    },
+    {
+      "pct": 0.69,
+      "symbol": "nghttp3_opl_pop"
+    }
+  ],
+  "trace_summary": {
+    "active_threads": 5,
+    "stages": [
+      {
+        "name": "startup_manifest",
+        "cat": "startup",
+        "count": 1,
+        "total_us": 4329.964,
+        "avg_us": 4329.964,
+        "p50_us": 4329.964,
+        "p95_us": 4329.964,
+        "p99_us": 4329.964,
+        "max_us": 4329.964
+      },
+      {
+        "name": "startup_store",
+        "cat": "startup",
+        "count": 1,
+        "total_us": 478008.07,
+        "avg_us": 478008.07,
+        "p50_us": 16777.216,
+        "p95_us": 16777.216,
+        "p99_us": 16777.216,
+        "max_us": 478008.07
+      },
+      {
+        "name": "epoll_wait",
+        "cat": "offcpu",
+        "count": 1645,
+        "total_us": 4308748.791,
+        "avg_us": 2619.3,
+        "p50_us": 2.56,
+        "p95_us": 16777.216,
+        "p99_us": 16777.216,
+        "max_us": 26457.217
+      },
+      {
+        "name": "rx_recvmmsg",
+        "cat": "net",
+        "count": 5821,
+        "total_us": 203059.49,
+        "avg_us": 34.884,
+        "p50_us": 32.768,
+        "p95_us": 65.536,
+        "p99_us": 98.304,
+        "max_us": 254.244
+      },
+      {
+        "name": "rx_quic_h3",
+        "cat": "quic",
+        "count": 5821,
+        "total_us": 1542656.631,
+        "avg_us": 265.016,
+        "p50_us": 262.144,
+        "p95_us": 458.752,
+        "p99_us": 655.36,
+        "max_us": 18928.949
+      },
+      {
+        "name": "json_parse",
+        "cat": "cpu",
+        "count": 92385,
+        "total_us": 617852.829,
+        "avg_us": 6.688,
+        "p50_us": 6.144,
+        "p95_us": 12.288,
+        "p99_us": 20.48,
+        "max_us": 985.739
+      },
+      {
+        "name": "store_hit",
+        "cat": "store",
+        "count": 89236,
+        "total_us": 24578.917,
+        "avg_us": 0.275,
+        "p50_us": 0.256,
+        "p95_us": 0.384,
+        "p99_us": 0.896,
+        "max_us": 114.173
+      },
+      {
+        "name": "store_precomp",
+        "cat": "store",
+        "count": 119,
+        "total_us": 117.643,
+        "avg_us": 0.989,
+        "p50_us": 1.024,
+        "p95_us": 1.536,
+        "p99_us": 1.792,
+        "max_us": 4.077
+      },
+      {
+        "name": "resp_format",
+        "cat": "cpu",
+        "count": 89355,
+        "total_us": 40778.176,
+        "avg_us": 0.456,
+        "p50_us": 0.384,
+        "p95_us": 1.024,
+        "p99_us": 1.792,
+        "max_us": 434.851
+      },
+      {
+        "name": "sink_stage",
+        "cat": "sink",
+        "count": 54873,
+        "total_us": 9795.491,
+        "avg_us": 0.179,
+        "p50_us": 0.16,
+        "p95_us": 0.384,
+        "p99_us": 0.448,
+        "max_us": 84.331
+      },
+      {
+        "name": "sink_flush",
+        "cat": "sink",
+        "count": 5760,
+        "total_us": 17545539.979,
+        "avg_us": 3046.101,
+        "p50_us": 3145.728,
+        "p95_us": 5242.88,
+        "p99_us": 5242.88,
+        "max_us": 11029.918
+      },
+      {
+        "name": "sink_futex_wait",
+        "cat": "offcpu",
+        "count": 8714,
+        "total_us": 4288689.363,
+        "avg_us": 492.161,
+        "p50_us": 458.752,
+        "p95_us": 1310.72,
+        "p99_us": 1835.008,
+        "max_us": 7016.386
+      },
+      {
+        "name": "sink_write_io",
+        "cat": "offcpu",
+        "count": 17002,
+        "total_us": 13027699.8,
+        "avg_us": 766.245,
+        "p50_us": 786.432,
+        "p95_us": 1048.576,
+        "p99_us": 1310.72,
+        "max_us": 6325.142
+      },
+      {
+        "name": "tx_flush_dirty",
+        "cat": "net",
+        "count": 5941,
+        "total_us": 705364.922,
+        "avg_us": 118.728,
+        "p50_us": 114.688,
+        "p95_us": 196.608,
+        "p99_us": 262.144,
+        "max_us": 1462.708
+      },
+      {
+        "name": "timer_expire",
+        "cat": "quic",
+        "count": 1645,
+        "total_us": 348.91,
+        "avg_us": 0.212,
+        "p50_us": 0.096,
+        "p95_us": 1.28,
+        "p99_us": 2.048,
+        "max_us": 14.72
+      },
+      {
+        "name": "req_total",
+        "cat": "req",
+        "count": 92385,
+        "total_us": 760793.347,
+        "avg_us": 8.235,
+        "p50_us": 7.168,
+        "p95_us": 14.336,
+        "p99_us": 32.768,
+        "max_us": 989.925
+      }
+    ],
+    "models": [
+      {
+        "id": 9,
+        "name": "spend/v5",
+        "count": 7466,
+        "total_us": 53503.417,
+        "avg_us": 7.166,
+        "p50_us": 7.168,
+        "p99_us": 24.576,
+        "max_us": 122.147
+      },
+      {
+        "id": 15,
+        "name": "upsell/v8",
+        "count": 3022,
+        "total_us": 23729.021,
+        "avg_us": 7.852,
+        "p50_us": 7.168,
+        "p99_us": 24.576,
+        "max_us": 135.939
+      },
+      {
+        "id": 26,
+        "name": "default/v1",
+        "count": 8815,
+        "total_us": 70982.346,
+        "avg_us": 8.052,
+        "p50_us": 7.168,
+        "p99_us": 32.768,
+        "max_us": 705.404
+      },
+      {
+        "id": 28,
+        "name": "credit/v1",
+        "count": 7880,
+        "total_us": 107079.273,
+        "avg_us": 13.589,
+        "p50_us": 14.336,
+        "p99_us": 49.152,
+        "max_us": 388.004
+      },
+      {
+        "id": 32,
+        "name": "limit/v5",
+        "count": 3119,
+        "total_us": 36717.841,
+        "avg_us": 11.772,
+        "p50_us": 12.288,
+        "p99_us": 40.96,
+        "max_us": 105.456
+      },
+      {
+        "id": 43,
+        "name": "churn/v1",
+        "count": 51310,
+        "total_us": 397721.538,
+        "avg_us": 7.751,
+        "p50_us": 7.168,
+        "p99_us": 24.576,
+        "max_us": 989.567
+      },
+      {
+        "id": 52,
+        "name": "credit/v9",
+        "count": 4595,
+        "total_us": 24728.125,
+        "avg_us": 5.382,
+        "p50_us": 5.12,
+        "p99_us": 16.384,
+        "max_us": 396.805
+      },
+      {
+        "id": 55,
+        "name": "fraud/v9",
+        "count": 3148,
+        "total_us": 13335.429,
+        "avg_us": 4.236,
+        "p50_us": 3.584,
+        "p99_us": 14.336,
+        "max_us": 64.39
+      }
+    ]
+  },
+  "visual_profiles": {
+    "Unified Bottleneck Dashboard (open in browser)": "profiles/bottleneck_view.html",
+    "On-CPU FlameGraph SVG": "profiles/cpu_flamegraph.svg",
+    "Firefox Profiler Capture (drag to profiler.firefox.com)": "profiles/firefox_profile.perf.gz",
+    "Perfetto Timeline Trace (drag to ui.perfetto.dev)": "profiles/trace_perfetto.json"
+  },
+  "diagnostic_flags": [
+    "LOCK_CONTENTION_FUTEX"
+  ],
+  "comparison": {
+    "best_file": "/work/results/hillclimb/best-profile-only.json",
+    "previous_best_score": null,
+    "score_delta_pct": "n/a"
+  },
+  "rulecheck": null
+}

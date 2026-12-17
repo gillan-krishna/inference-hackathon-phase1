@@ -1,0 +1,380 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 3K of event 'cpu-clock'
+# Event count (approx.): 3492492489
+#
+# Overhead  Command      Shared Object     Symbol                                                          
+# ........  ...........  ................  ................................................................
+#
+    15.33%  server-prof  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               parse_infer_request
+               h3_end_stream_cb
+               nghttp3_conn_read_bidi
+               nghttp3_conn_read_stream2
+               q_recv_stream_data_cb
+               conn_recv_stream
+               conn_recv_pkt
+               ngtcp2_conn_read_pkt_versioned
+               feed_packet_to_conn
+               worker_thread_main
+               0x7abde400c915
+
+    10.00%  server-prof  [unknown]         [k] 0xffffffffa42e6c0d
+            |
+            ---0xffffffffa42e6c0d
+               |          
+               |--8.66%--0xffffffffa4739af0
+               |          0xffffffffa473351c
+               |          0xffffffffa473376d
+               |          0xffffffffa496b3fd
+               |          |          
+               |          |--8.11%--0xffffffffa4650b81
+               |          |          0xffffffffa4650f4d
+               |          |          0xffffffffa4650fed
+               |          |          0xffffffffa42028ad
+               |          |          0xffffffffa523d0ce
+               |          |          0xffffffffa400012f
+               |          |          write
+               |          |          sink_flush_all
+               |          |          flush_pending_responses.part.0
+               |          |          worker_thread_main
+               |          |          0x7abde400c915
+               |          |          
+               |           --0.54%--0xffffffffa464e264
+               |                     0xffffffffa464f5ae
+               |                     0xffffffffa464f8a8
+               |                     0xffffffffa4651590
+               |                     0xffffffffa42040f0
+               |                     0xffffffffa523d0ce
+               |                     0xffffffffa400012f
+               |                     writev
+               |                     sink_submit_and_flush
+               |                     sink_flush_all
+               |                     flush_pending_responses.part.0
+               |                     worker_thread_main
+               |                     0x7abde400c915
+               |          
+                --1.09%--0xffffffffa51f2c3e
+                          0xffffffffa51f2d22
+                          0xffffffffa51ec93d
+                          |          
+                           --0.66%--0xffffffffa51ee979
+                                     0xffffffffa496dc3b
+                                     0xffffffffa496dd5c
+                                     0xffffffffa468f238
+                                     0xffffffffa4996c32
+                                     0xffffffffa49a125c
+                                     0xffffffffa467ac36
+                                     0xffffffffa467acd4
+                                     0xffffffffa47336b4
+                                     0xffffffffa496b3fd
+                                     |          
+                                      --0.63%--0xffffffffa4650b81
+                                                0xffffffffa4650f4d
+                                                0xffffffffa4650fed
+                                                0xffffffffa42028ad
+                                                0xffffffffa523d0ce
+                                                0xffffffffa400012f
+                                                write
+                                                sink_flush_all
+                                                flush_pending_responses.part.0
+                                                worker_thread_main
+                                                0x7abde400c915
+
+     7.17%  server-prof  [unknown]         [k] 0xffffffffa5250733
+            |
+            ---0xffffffffa5250733
+               |          
+               |--3.47%--0xffffffffa4310484
+               |          0xffffffffa43107ff
+               |          0xffffffffa43be721
+               |          0xffffffffa43bad9a
+               |          0xffffffffa43baf31
+               |          0xffffffffa42032a9
+               |          0xffffffffa523d0ce
+               |          0xffffffffa400012f
+               |          syscall
+               |          sink_flush_all
+               |          flush_pending_responses.part.0
+               |          worker_thread_main
+               |          0x7abde400c915
+               |          
+                --3.01%--0xffffffffa4333cad
+                          |          
+                           --2.72%--0xffffffffa4f43646
+                                     |          
+                                      --2.58%--0xffffffffa50dc752
+                                                0xffffffffa50dcb7b
+                                                0xffffffffa50dce75
+                                                0xffffffffa50dd0ca
+                                                0xffffffffa50de98d
+                                                0xffffffffa50df0c9
+                                                0xffffffffa508e69e
+                                                0xffffffffa508e81e
+                                                0xffffffffa508e9b5
+                                                0xffffffffa508ef59
+                                                0xffffffffa4f76c87
+                                                0xffffffffa4f76d15
+                                                0xffffffffa4f76f6e
+                                                0xffffffffa4f776d1
+                                                0xffffffffa4f77e9c
+                                                0xffffffffa42c5d60
+                                                0xffffffffa5251f34
+                                                0xffffffffa42c6754
+                                                0xffffffffa42c67fa
+                                                0xffffffffa4f73d0b
+                                                0xffffffffa50927cc
+                                                0xffffffffa5094abd
+                                                0xffffffffa5094bdf
+                                                0xffffffffa5094d59
+                                                0xffffffffa5096203
+                                                0xffffffffa50d7795
+                                                0xffffffffa50dc07d
+                                                0xffffffffa50edfae
+                                                |          
+                                                 --2.52%--0xffffffffa4f3ceff
+                                                           0xffffffffa4f3faa5
+                                                           0xffffffffa4f4012c
+                                                           0xffffffffa4f40285
+                                                           0xffffffffa42043b0
+                                                           0xffffffffa523d0ce
+                                                           0xffffffffa400012f
+                                                           __sendmmsg
+                                                           worker_thread_main
+                                                           0x7abde400c915
+
+     2.98%  server-prof  server-prof       [.] sink_submit_and_flush
+            |
+            ---sink_submit_and_flush
+               |          
+                --2.89%--sink_flush_all
+                          flush_pending_responses.part.0
+                          worker_thread_main
+                          0x7abde400c915
+
+     2.49%  server-prof  [unknown]         [k] 0xffffffffa4309303
+            |
+            ---0xffffffffa4309303
+               0xffffffffa5248b1c
+               |          
+                --2.46%--0xffffffffa52491fb
+                          |          
+                          |--1.83%--0xffffffffa51ec978
+                          |          |          
+                          |          |--1.03%--0xffffffffa51ee979
+                          |          |          0xffffffffa496dc3b
+                          |          |          0xffffffffa496dd5c
+                          |          |          0xffffffffa468f238
+                          |          |          0xffffffffa4996c32
+                          |          |          0xffffffffa49a125c
+                          |          |          0xffffffffa467ac36
+                          |          |          0xffffffffa467acd4
+                          |          |          0xffffffffa47336b4
+                          |          |          0xffffffffa496b3fd
+                          |          |          |          
+                          |          |           --0.92%--0xffffffffa4650b81
+                          |          |                     0xffffffffa4650f4d
+                          |          |                     0xffffffffa4650fed
+                          |          |                     0xffffffffa42028ad
+                          |          |                     0xffffffffa523d0ce
+                          |          |                     0xffffffffa400012f
+                          |          |                     write
+                          |          |                     sink_flush_all
+                          |          |                     flush_pending_responses.part.0
+                          |          |                     worker_thread_main
+                          |          |                     0x7abde400c915
+                          |          |          
+                          |           --0.80%--0xffffffffa51ef635
+                          |                     0xffffffffa496add8
+                          |                     0xffffffffa4732cda
+                          |                     0xffffffffa47335bd
+                          |                     0xffffffffa473376d
+                          |                     0xffffffffa496b3fd
+                          |                     |          
+                          |                      --0.77%--0xffffffffa4650b81
+                          |                                0xffffffffa4650f4d
+                          |                                0xffffffffa4650fed
+                          |                                0xffffffffa42028ad
+                          |                                0xffffffffa523d0ce
+                          |                                0xffffffffa400012f
+                          |                                write
+                          |                                sink_flush_all
+                          |                                flush_pending_responses.part.0
+                          |                                worker_thread_main
+                          |                                0x7abde400c915
+                          |          
+                           --0.60%--0xffffffffa43bee2e
+                                     0xffffffffa43bf66d
+                                     0xffffffffa43bf749
+                                     0xffffffffa43bad3d
+                                     0xffffffffa43baf31
+                                     0xffffffffa42032a9
+                                     0xffffffffa523d0ce
+                                     0xffffffffa400012f
+                                     syscall
+                                     sink_flush_all
+                                     flush_pending_responses.part.0
+                                     worker_thread_main
+                                     0x7abde400c915
+
+     1.09%  server-prof  [unknown]         [k] 0xffffffffa42c5d09
+            |
+            ---0xffffffffa42c5d09
+               |          
+                --1.06%--0xffffffffa42c696a
+                          |          
+                           --0.75%--0xffffffffa5242a4f
+                                     0xffffffffa400181f
+                                     |          
+                                      --0.60%--0xffffffffa42e6c0d
+                                                0xffffffffa4739af0
+                                                0xffffffffa473351c
+                                                0xffffffffa473376d
+                                                0xffffffffa496b3fd
+
+     0.95%  server-prof  server-prof       [.] nghttp3_map_find
+            |
+            ---nghttp3_map_find
+
+     0.92%  server-prof  server-prof       [.] conn_recv_pkt
+            |
+            ---conn_recv_pkt
+               ngtcp2_conn_read_pkt_versioned
+               feed_packet_to_conn
+               worker_thread_main
+               0x7abde400c915
+
+     0.89%  server-prof  server-prof       [.] ngtcp2_map_find
+            |
+            ---ngtcp2_map_find
+
+     0.86%  server-prof  [unknown]         [k] 0xffffffffa4ab446b
+            |
+            ---0xffffffffa4ab446b
+               0xffffffffa4f5a7de
+               0xffffffffa4f5a9bb
+               0xffffffffa4f5ab8b
+               0xffffffffa50dd42c
+               0xffffffffa50ee0b0
+               |          
+                --0.77%--0xffffffffa4f3cb19
+                          0xffffffffa4f3fb7b
+                          0xffffffffa4f3fcd4
+                          0xffffffffa4f409bb
+                          0xffffffffa42046de
+                          0xffffffffa523d0ce
+                          0xffffffffa400012f
+                          recvmmsg
+                          0x7abde400c915
+
+     0.83%  server-prof  server-prof       [.] ngtcp2_ksl_range_exclusive_search
+            |
+            ---ngtcp2_ksl_range_exclusive_search
+               |          
+                --0.77%--ngtcp2_gaptr_is_pushed
+
+     0.75%  server-prof  server-prof       [.] L_AES_GCM_decrypt_vaes_loop_256
+            |
+            ---L_AES_GCM_decrypt_vaes_loop_256
+               0xa00007abd
+
+     0.75%  server-prof  [unknown]         [k] 0xffffffffa5250f2b
+            |
+            ---0xffffffffa5250f2b
+
+     0.72%  server-prof  server-prof       [.] conn_prepare_key_update
+            |
+            ---conn_prepare_key_update
+               |          
+                --0.69%--ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7abde400c915
+
+     0.69%  server-prof  server-prof       [.] nghttp3_opl_pop
+            |
+            ---nghttp3_opl_pop
+
+     0.66%  server-prof  server-prof       [.] nghttp3_qpack_huffman_decode
+            |
+            ---nghttp3_qpack_huffman_decode
+               nghttp3_qpack_decoder_read_request
+               conn_decode_headers
+               nghttp3_conn_read_bidi
+               nghttp3_conn_read_stream2
+               q_recv_stream_data_cb
+               conn_recv_stream
+               conn_recv_pkt
+               ngtcp2_conn_read_pkt_versioned
+               feed_packet_to_conn
+               worker_thread_main
+               0x7abde400c915
+
+     0.60%  server-prof  server-prof       [.] alloc_pool_malloc
+            |
+            ---alloc_pool_malloc
+
+     0.60%  server-prof  server-prof       [.] conn_write_pkt
+            |
+            ---conn_write_pkt
+               ngtcp2_conn_write_vmsg
+               ngtcp2_conn_writev_stream_versioned
+               flush_dirty_conn
+               flush_all_dirty
+               worker_thread_main
+               0x7abde400c915
+
+     0.57%  server-prof  server-prof       [.] ngtcp2_rtb_recv_ack
+            |
+            ---ngtcp2_rtb_recv_ack
+               conn_recv_pkt
+               ngtcp2_conn_read_pkt_versioned
+               feed_packet_to_conn
+               worker_thread_main
+               0x7abde400c915
+
+     0.54%  server-prof  server-prof       [.] format_double_fast.part.0
+            |
+            ---format_double_fast.part.0
+               format_infer_ok_json
+               h3_end_stream_cb
+               nghttp3_conn_read_bidi
+               nghttp3_conn_read_stream2
+               q_recv_stream_data_cb
+               conn_recv_stream
+               conn_recv_pkt
+               ngtcp2_conn_read_pkt_versioned
+               feed_packet_to_conn
+               worker_thread_main
+               0x7abde400c915
+
+     0.52%  server-prof  server-prof       [.] store_lookup_score
+            |
+            ---store_lookup_score
+
+     0.52%  server-prof  [unknown]         [k] 0xffffffffa4f5994a
+            |
+            ---0xffffffffa4f5994a
+               0xffffffffa50dd2bd
+               0xffffffffa50dd523
+               0xffffffffa50ee0b0
+               0xffffffffa4f3cb19
+               0xffffffffa4f3fb7b
+               0xffffffffa4f3fcd4
+               0xffffffffa4f409bb
+               0xffffffffa42046de
+               0xffffffffa523d0ce
+               0xffffffffa400012f
+               recvmmsg
+               0x7abde400c915
+
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

@@ -1,0 +1,6 @@
+srv_pid=1
+comm=server-prof
+cmdline=/work/build/server-prof 
+exe=/work/build/server-prof
+nm_target=/proc/1/exe
+nm_symbol_count=10469

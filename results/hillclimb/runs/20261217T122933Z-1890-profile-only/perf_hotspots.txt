@@ -1,0 +1,116 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 10K of event 'cpu-clock'
+# Event count (approx.): 10536536526
+#
+# Overhead  Command   Shared Object     Symbol                                                          
+# ........  ........  ................  ................................................................
+#
+     4.48%  worker-0  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               |          
+                --4.47%--parse_infer_request
+                          h3_end_stream_cb
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7bf9de7f51f5
+
+     4.37%  worker-3  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               |          
+                --4.35%--parse_infer_request
+                          h3_end_stream_cb
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7bf9de7f51f5
+
+     4.13%  worker-1  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               |          
+                --4.12%--parse_infer_request
+                          h3_end_stream_cb
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7bf9de7f51f5
+
+     3.62%  worker-2  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               |          
+                --3.61%--parse_infer_request
+                          h3_end_stream_cb
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7bf9de7f51f5
+
+     0.93%  worker-0  [unknown]         [k] 0xffffffffb1250733
+            |
+            ---0xffffffffb1250733
+               |          
+                --0.57%--0xffffffffb0333cad
+
+     0.63%  sink-1    [unknown]         [k] 0xffffffffb02e6c0d
+            |
+            ---0xffffffffb02e6c0d
+
+     0.63%  sink-3    [unknown]         [k] 0xffffffffb02e6c0d
+            |
+            ---0xffffffffb02e6c0d
+
+     0.62%  sink-2    [unknown]         [k] 0xffffffffb02e6c0d
+            |
+            ---0xffffffffb02e6c0d
+
+     0.61%  worker-1  [unknown]         [k] 0xffffffffb1250733
+            |
+            ---0xffffffffb1250733
+
+     0.60%  worker-0  [unknown]         [k] 0xffffffffb02c5d09
+            |
+            ---0xffffffffb02c5d09
+               |          
+                --0.58%--0xffffffffb02c696a
+
+     0.58%  worker-2  [unknown]         [k] 0xffffffffb1250733
+            |
+            ---0xffffffffb1250733
+
+     0.58%  worker-3  [unknown]         [k] 0xffffffffb1250733
+            |
+            ---0xffffffffb1250733
+
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

@@ -4,6 +4,7 @@
 
 #include "store.h"
 #include "alloc.h"
+#include "trace.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -715,10 +716,12 @@ int store_lookup_score(const entity_store_t *store,
     }
 
     /* Fast path: probe 4-way set-associative cache BEFORE touching index. */
+    TRACE_BEGIN(t_store);
     double cached = 0.0;
     if (store_cache_probe(store, key, &cached)) {
         *out_score = cached;
         *out_found = true;
+        TRACE_END(TRACE_STAGE_STORE_HIT, t_store, 0u);
         return 0;
     }
 
@@ -739,6 +742,7 @@ int store_lookup_score(const entity_store_t *store,
             store_cache_insert(store, key, score);
             *out_score = score;
             *out_found = true;
+            TRACE_END(TRACE_STAGE_STORE_PRECOMP, t_store, 0u);
             return 0;
         }
     }
@@ -794,6 +798,7 @@ int store_lookup_score(const entity_store_t *store,
         }
     }
     store_cache_insert(store, key, sum);
+    TRACE_END(TRACE_STAGE_STORE_COLD_PREAD, t_store, n);
 
     *out_score = sum;
     *out_found = true;

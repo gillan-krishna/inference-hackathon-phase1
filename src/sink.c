@@ -4,6 +4,7 @@
 
 #include "sink.h"
 #include "alloc.h"
+#include "trace.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -12,9 +13,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/futex.h>
@@ -100,7 +103,30 @@ static inline void sink_futex_wake(uint32_t *addr, int count) {
 #endif
 }
 
+static inline void sink_futex_wait_ns(uint32_t *addr, uint32_t expected, uint64_t timeout_ns) {
+#if defined(__linux__) && defined(SYS_futex) && defined(FUTEX_WAIT_PRIVATE)
+    struct timespec ts;
+    ts.tv_sec = (time_t)(timeout_ns / UINT64_C(1000000000));
+    ts.tv_nsec = (long)(timeout_ns % UINT64_C(1000000000));
+    (void)syscall((long)SYS_futex, (void *)addr, (int)FUTEX_WAIT_PRIVATE, expected, &ts, NULL, 0);
+#else
+    (void)addr;
+    (void)expected;
+    (void)timeout_ns;
+    (void)sched_yield();
+#endif
+}
+
+static inline uint64_t sink_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0u;
+    }
+    return ((uint64_t)ts.tv_sec * UINT64_C(1000000000)) + (uint64_t)ts.tv_nsec;
+}
+
 static int write_all_fd(int fd, const char *buf, size_t len) {
+    TRACE_BEGIN(t_io);
     size_t off = 0u;
     while (off < len) {
         ssize_t rc = write(fd, buf + off, len - off);
@@ -108,30 +134,42 @@ static int write_all_fd(int fd, const char *buf, size_t len) {
             if (errno == EINTR) {
                 continue;
             }
+            TRACE_END(TRACE_STAGE_SINK_WRITE_IO, t_io, (uint32_t)off);
             return -1;
         }
         if (rc == 0) {
+            TRACE_END(TRACE_STAGE_SINK_WRITE_IO, t_io, (uint32_t)off);
             return -1;
         }
         off += (size_t)rc;
     }
+    TRACE_END(TRACE_STAGE_SINK_WRITE_IO, t_io, (uint32_t)len);
     return 0;
 }
 
 static int writev_all_fd(int fd, struct iovec *iov, int iovcnt) {
+    TRACE_BEGIN(t_io);
     int idx = 0;
+#ifdef PROFILE_TRACE
+    size_t total_written = 0u;
+#endif
     while (idx < iovcnt) {
         ssize_t rc = writev(fd, iov + idx, iovcnt - idx);
         if (rc < 0) {
             if (errno == EINTR) {
                 continue;
             }
+            TRACE_END(TRACE_STAGE_SINK_WRITEV_IO, t_io, (uint32_t)total_written);
             return -1;
         }
         if (rc == 0) {
+            TRACE_END(TRACE_STAGE_SINK_WRITEV_IO, t_io, (uint32_t)total_written);
             return -1;
         }
         size_t adv = (size_t)rc;
+#ifdef PROFILE_TRACE
+        total_written += adv;
+#endif
         while (idx < iovcnt && adv >= iov[idx].iov_len) {
             adv -= iov[idx].iov_len;
             idx++;
@@ -141,6 +179,7 @@ static int writev_all_fd(int fd, struct iovec *iov, int iovcnt) {
             iov[idx].iov_len -= adv;
         }
     }
+    TRACE_END(TRACE_STAGE_SINK_WRITEV_IO, t_io, (uint32_t)total_written);
     return 0;
 }
 
@@ -335,10 +374,12 @@ static int sink_submit_and_flush(size_t sink_idx,
                                             __ATOMIC_ACQ_REL,
                                             __ATOMIC_ACQUIRE)) {
                 st = ticket + SINK_SEQ_SLEEPING;
+                TRACE_BEGIN(t_futex);
                 while (st == ticket + SINK_SEQ_SLEEPING) {
                     sink_futex_wait(&slot->seq, ticket + SINK_SEQ_SLEEPING);
                     st = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
                 }
+                TRACE_END(TRACE_STAGE_SINK_FUTEX_WAIT, t_futex, (uint32_t)sink_idx);
             } else {
                 st = expected_pending;
             }
@@ -662,4 +703,439 @@ int sink_flush_all(sink_writer_t *w) {
         w->dirty_mask &= (uint8_t)~(1u << k);
     }
     return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Async Parallel Per-Sink Writer Engine (4 Dedicated Coalescing Threads)    */
+/* ------------------------------------------------------------------------- */
+
+#define SINK_ASYNC_COAL_CAP ((size_t)524288u)
+#define SINK_ASYNC_MAX_BATCH 1024u
+#define SINK_ASYNC_SLOW_WRITE_NS UINT64_C(150000)
+#define SINK_ASYNC_COALESCE_WAIT_NS UINT64_C(200000)
+
+typedef struct sink_async_queue {
+    _Alignas(64) sink_async_req_t *head;
+    _Alignas(64) uint32_t futex_word; /* 0 = awake/active, 1 = sleeping, 2 = stop */
+    _Alignas(64) uint32_t coal_futex; /* 1 = waiting briefly for peer workers to coalesce */
+    uint32_t coal_arrived;
+    uint32_t coal_target;
+    uint32_t target_workers;
+    uint64_t last_write_ns;
+    int fd;
+    uint32_t sink_idx;
+    bool running;
+    char *coal_buf;
+    size_t coal_cap;
+    pthread_t thread;
+    sink_async_req_t *batch[SINK_ASYNC_MAX_BATCH];
+} sink_async_queue_t;
+
+static _Alignas(64) sink_async_queue_t g_async_sinks[SINK_FILE_COUNT];
+static bool g_async_started = false;
+
+static void sink_async_complete_run(sink_async_req_t *const *reqs, size_t count, int8_t rc) {
+    for (size_t i = 0u; i < count; i++) {
+        sink_async_req_t *r = reqs[i];
+        if (rc != 0) {
+            __atomic_store_n(r->err_flag, -1, __ATOMIC_RELEASE);
+        }
+        if (__atomic_sub_fetch(r->remaining_sinks, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            (void)__atomic_fetch_or(r->done_mask, r->batch_bit, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(r->worker_in_epoll, __ATOMIC_SEQ_CST) != 0u &&
+                r->worker_wake_efd >= 0) {
+                uint64_t one = 1u;
+                ssize_t wrc = write(r->worker_wake_efd, &one, sizeof(one));
+                (void)wrc;
+            }
+        }
+    }
+}
+
+static size_t sink_async_append_fifo(sink_async_queue_t *q,
+                                     size_t count,
+                                     sink_async_req_t *list_head,
+                                     sink_async_req_t **out_overflow) {
+    size_t start = count;
+    sink_async_req_t *cur = list_head;
+    while (cur != NULL && count < SINK_ASYNC_MAX_BATCH) {
+        q->batch[count++] = cur;
+        cur = cur->next;
+    }
+    for (size_t lo = start, hi = (count > start) ? (count - 1u) : start; lo < hi; lo++, hi--) {
+        sink_async_req_t *tmp = q->batch[lo];
+        q->batch[lo] = q->batch[hi];
+        q->batch[hi] = tmp;
+    }
+    if (out_overflow != NULL) {
+        *out_overflow = cur;
+    }
+    return count;
+}
+
+static void sink_async_drain_list(sink_async_queue_t *q, sink_async_req_t *list_head) {
+    sink_async_req_t *overflow = NULL;
+    size_t count = sink_async_append_fifo(q, 0u, list_head, &overflow);
+
+    /*
+     * Adaptive multi-worker group-commit coalescing on slow filesystems:
+     * When write() latency is high (>= 150 us) and only a subset of workers
+     * have submitted so far, wait up to 80 us (waking immediately as soon as
+     * the remaining workers arrive) so all workers merge into one write().
+     */
+    if (overflow == NULL &&
+        q->target_workers > 1u &&
+        count < (size_t)q->target_workers &&
+        q->last_write_ns >= SINK_ASYNC_SLOW_WRITE_NS &&
+        __atomic_load_n(&q->futex_word, __ATOMIC_RELAXED) != 2u) {
+        sink_async_req_t *more = __atomic_exchange_n(&q->head, NULL, __ATOMIC_ACQ_REL);
+        if (more != NULL) {
+            count = sink_async_append_fifo(q, count, more, &overflow);
+        }
+        if (overflow == NULL && count < (size_t)q->target_workers) {
+            uint32_t want = q->target_workers - (uint32_t)count;
+            __atomic_store_n(&q->coal_target, want, __ATOMIC_RELAXED);
+            __atomic_store_n(&q->coal_arrived, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&q->coal_futex, 1u, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&q->head, __ATOMIC_SEQ_CST) == NULL &&
+                __atomic_load_n(&q->futex_word, __ATOMIC_RELAXED) != 2u) {
+                sink_futex_wait_ns(&q->coal_futex, 1u, SINK_ASYNC_COALESCE_WAIT_NS);
+            }
+            __atomic_store_n(&q->coal_futex, 0u, __ATOMIC_RELEASE);
+            more = __atomic_exchange_n(&q->head, NULL, __ATOMIC_ACQ_REL);
+            if (more != NULL) {
+                count = sink_async_append_fifo(q, count, more, &overflow);
+            }
+        }
+    }
+
+    /* Coalesce contiguous runs into coal_buf -> 1 write() syscall per flush cycle. */
+    size_t idx = 0u;
+    while (idx < count) {
+        size_t run_start = idx;
+        size_t coal_len = 0u;
+
+        if (q->coal_buf != NULL && q->batch[idx]->len <= q->coal_cap) {
+            while (idx < count && q->batch[idx]->len <= (q->coal_cap - coal_len)) {
+                size_t rlen = q->batch[idx]->len;
+                if (rlen > 0u) {
+                    (void)memcpy(q->coal_buf + coal_len, q->batch[idx]->buf, rlen);
+                    coal_len += rlen;
+                }
+                idx++;
+            }
+            int8_t rc = 0;
+            if (coal_len > 0u) {
+                uint64_t t0 = sink_monotonic_ns();
+                rc = (write_all_fd(q->fd, q->coal_buf, coal_len) == 0) ? (int8_t)0 : (int8_t)-1;
+                uint64_t t1 = sink_monotonic_ns();
+                if (t1 >= t0) {
+                    q->last_write_ns = t1 - t0;
+                }
+            }
+            sink_async_complete_run(q->batch + run_start, idx - run_start, rc);
+        } else {
+            sink_async_req_t *r = q->batch[idx++];
+            int8_t rc = 0;
+            if (r->len > 0u) {
+                uint64_t t0 = sink_monotonic_ns();
+                rc = (write_all_fd(q->fd, r->buf, r->len) == 0) ? (int8_t)0 : (int8_t)-1;
+                uint64_t t1 = sink_monotonic_ns();
+                if (t1 >= t0) {
+                    q->last_write_ns = t1 - t0;
+                }
+            }
+            sink_async_complete_run(&r, 1u, rc);
+        }
+    }
+
+    /* Handle any overflow beyond SINK_ASYNC_MAX_BATCH (defensive). */
+    sink_async_req_t *cur = overflow;
+    while (cur != NULL) {
+        sink_async_req_t *next = cur->next;
+        int8_t rc = (cur->len == 0u || write_all_fd(q->fd, cur->buf, cur->len) == 0)
+                        ? (int8_t)0
+                        : (int8_t)-1;
+        sink_async_complete_run(&cur, 1u, rc);
+        cur = next;
+    }
+}
+
+static void *sink_async_thread_main(void *arg) {
+    sink_async_queue_t *q = (sink_async_queue_t *)arg;
+
+#ifdef __linux__
+    {
+        char tname[16];
+        (void)snprintf(tname, sizeof(tname), "sink-%u", (unsigned int)q->sink_idx);
+        (void)pthread_setname_np(pthread_self(), tname);
+    }
+#endif
+#ifdef PROFILE_TRACE
+    {
+        char tname[32];
+        (void)snprintf(tname, sizeof(tname), "sink-%u", (unsigned int)q->sink_idx);
+        TRACE_REGISTER_THREAD(100u + q->sink_idx, tname);
+    }
+#endif
+
+    for (;;) {
+        sink_async_req_t *list = __atomic_exchange_n(&q->head, NULL, __ATOMIC_ACQ_REL);
+        if (list != NULL) {
+            sink_async_drain_list(q, list);
+            continue;
+        }
+
+        if (__atomic_load_n(&q->futex_word, __ATOMIC_ACQUIRE) == 2u) {
+            list = __atomic_exchange_n(&q->head, NULL, __ATOMIC_ACQ_REL);
+            if (list != NULL) {
+                sink_async_drain_list(q, list);
+            }
+            break;
+        }
+
+        /* Brief pause spin to catch back-to-back submissions before futex sleep. */
+        bool got_work = false;
+        for (uint32_t sp = 0u; sp < 64u; sp++) {
+            if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) != NULL ||
+                __atomic_load_n(&q->futex_word, __ATOMIC_ACQUIRE) == 2u) {
+                got_work = true;
+                break;
+            }
+            sink_cpu_relax();
+        }
+        if (got_work) {
+            continue;
+        }
+
+        uint32_t expected_awake = 0u;
+        if (!__atomic_compare_exchange_n(&q->futex_word, &expected_awake, 1u,
+                                         false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            if (expected_awake == 2u) {
+                continue;
+            }
+        }
+
+        /* Dekker re-check after publishing sleeping state (SEQ_CST). */
+        if (__atomic_load_n(&q->head, __ATOMIC_SEQ_CST) != NULL) {
+            uint32_t expected_sleep = 1u;
+            (void)__atomic_compare_exchange_n(&q->futex_word, &expected_sleep, 0u,
+                                              false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            continue;
+        }
+
+        sink_futex_wait(&q->futex_word, 1u);
+        uint32_t expected_sleep = 1u;
+        (void)__atomic_compare_exchange_n(&q->futex_word, &expected_sleep, 0u,
+                                          false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+
+    return NULL;
+}
+
+int sink_async_start(const char *sink_dir, uint32_t worker_count, bool *out_enabled) {
+    if (out_enabled != NULL) {
+        *out_enabled = false;
+    }
+    if (sink_dir == NULL) {
+        return -1;
+    }
+    if (g_async_started) {
+        if (out_enabled != NULL) {
+            *out_enabled = true;
+        }
+        return 0;
+    }
+
+    const char *force_env = getenv("SERVER_FORCE_ASYNC_SINKS");
+    bool force_on = (force_env != NULL && force_env[0] == '1' && force_env[1] == '\0');
+    bool force_off = (force_env != NULL && force_env[0] == '0' && force_env[1] == '\0');
+    if (force_off || (!force_on && sink_dir_has_atomic_append(sink_dir))) {
+        return 0;
+    }
+
+    uint32_t target_w = (worker_count > 0u) ? worker_count : 1u;
+    for (unsigned int k = 0u; k < SINK_FILE_COUNT; k++) {
+        sink_async_queue_t *q = &g_async_sinks[k];
+        q->head = NULL;
+        q->futex_word = 0u;
+        q->coal_futex = 0u;
+        q->coal_arrived = 0u;
+        q->coal_target = 0u;
+        q->target_workers = target_w;
+        q->last_write_ns = 0u;
+        q->fd = -1;
+        q->sink_idx = k;
+        q->running = false;
+        q->coal_buf = NULL;
+        q->coal_cap = 0u;
+    }
+
+    for (unsigned int k = 0u; k < SINK_FILE_COUNT; k++) {
+        sink_async_queue_t *q = &g_async_sinks[k];
+        char path[1024];
+        int path_len = snprintf(path, sizeof(path), "%s/sink-%u.log", sink_dir, k);
+        if (path_len < 0 || (size_t)path_len >= sizeof(path)) {
+            sink_async_stop();
+            return -1;
+        }
+        int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, (mode_t)0644);
+        if (fd < 0) {
+            sink_async_stop();
+            return -1;
+        }
+        q->fd = fd;
+        q->coal_buf = (char *)alloc_aligned(SINK_ASYNC_COAL_CAP, (size_t)64u);
+        q->coal_cap = (q->coal_buf != NULL) ? SINK_ASYNC_COAL_CAP : 0u;
+    }
+
+    for (unsigned int k = 0u; k < SINK_FILE_COUNT; k++) {
+        sink_async_queue_t *q = &g_async_sinks[k];
+        if (pthread_create(&q->thread, NULL, sink_async_thread_main, q) != 0) {
+            sink_async_stop();
+            return -1;
+        }
+        q->running = true;
+    }
+
+    g_async_started = true;
+    if (out_enabled != NULL) {
+        *out_enabled = true;
+    }
+    return 0;
+}
+
+void sink_async_stop(void) {
+    for (unsigned int k = 0u; k < SINK_FILE_COUNT; k++) {
+        sink_async_queue_t *q = &g_async_sinks[k];
+        if (q->running) {
+            __atomic_store_n(&q->futex_word, 2u, __ATOMIC_SEQ_CST);
+            sink_futex_wake(&q->futex_word, 1);
+            if (__atomic_exchange_n(&q->coal_futex, 0u, __ATOMIC_SEQ_CST) != 0u) {
+                sink_futex_wake(&q->coal_futex, 1);
+            }
+        }
+    }
+    for (unsigned int k = 0u; k < SINK_FILE_COUNT; k++) {
+        sink_async_queue_t *q = &g_async_sinks[k];
+        if (q->running) {
+            (void)pthread_join(q->thread, NULL);
+            q->running = false;
+        }
+        if (q->fd >= 0) {
+            (void)close(q->fd);
+            q->fd = -1;
+        }
+        q->coal_buf = NULL;
+        q->coal_cap = 0u;
+        q->head = NULL;
+        q->futex_word = 0u;
+    }
+    g_async_started = false;
+}
+
+void sink_async_submit(size_t sink_idx, sink_async_req_t *req) {
+    if (__builtin_expect(sink_idx >= (size_t)SINK_FILE_COUNT || req == NULL, 0)) {
+        return;
+    }
+    sink_async_queue_t *q = &g_async_sinks[sink_idx];
+    sink_async_req_t *cur = __atomic_load_n(&q->head, __ATOMIC_RELAXED);
+    for (;;) {
+        req->next = cur;
+        if (__atomic_compare_exchange_n(&q->head, &cur, req, false,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+    if (__builtin_expect(__atomic_load_n(&q->coal_futex, __ATOMIC_SEQ_CST) != 0u, 0)) {
+        uint32_t got = __atomic_add_fetch(&q->coal_arrived, 1u, __ATOMIC_ACQ_REL);
+        if (got >= __atomic_load_n(&q->coal_target, __ATOMIC_RELAXED)) {
+            if (__atomic_exchange_n(&q->coal_futex, 0u, __ATOMIC_ACQ_REL) != 0u) {
+                sink_futex_wake(&q->coal_futex, 1);
+            }
+        }
+    }
+    if (__atomic_load_n(&q->futex_word, __ATOMIC_SEQ_CST) == 1u) {
+        uint32_t expected = 1u;
+        if (__atomic_compare_exchange_n(&q->futex_word, &expected, 0u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            sink_futex_wake(&q->futex_word, 1);
+        }
+    }
+}
+
+int sink_stage_matches_bufs(char *const bufs[SINK_FILE_COUNT],
+                            size_t cap,
+                            size_t lens[SINK_FILE_COUNT],
+                            uint8_t *dirty_mask,
+                            bytes_view_t request_id_raw,
+                            const char *body_base,
+                            const sink_match_t *matches,
+                            size_t match_count) {
+    if (match_count == 0u) {
+        return 0;
+    }
+    if (__builtin_expect(bufs == NULL || lens == NULL || dirty_mask == NULL ||
+                         matches == NULL || body_base == NULL, 0)) {
+        return -1;
+    }
+    size_t rid_len = request_id_raw.len;
+    const char *rid_data = request_id_raw.data;
+    if (__builtin_expect(rid_len > 0u && rid_data == NULL, 0)) {
+        return -1;
+    }
+    if (__builtin_expect(rid_len + 6u > cap, 0)) {
+        return -1;
+    }
+
+    /* Pre-check total space needed per sink so batch switches are atomic (no partial lines). */
+    size_t need[SINK_FILE_COUNT] = {0u, 0u, 0u, 0u};
+    for (size_t i = 0u; i < match_count; i++) {
+        uint8_t s = matches[i].sink_idx;
+        if (__builtin_expect((size_t)s >= (size_t)SINK_FILE_COUNT || bufs[s] == NULL, 0)) {
+            return -1;
+        }
+        size_t rlen = (matches[i].rule_idx < 10u) ? 3u : ((matches[i].rule_idx < 100u) ? 4u : 5u);
+        size_t line_len = rid_len + rlen + (size_t)matches[i].val_len + 1u;
+        if (__builtin_expect(line_len > cap - need[s], 0)) {
+            return -1;
+        }
+        need[s] += line_len;
+    }
+    for (size_t s = 0u; s < (size_t)SINK_FILE_COUNT; s++) {
+        if (need[s] > 0u && lens[s] > cap - need[s]) {
+            return 1; /* Caller must flush current batch and retry on a fresh batch. */
+        }
+    }
+
+    uint8_t dirty = *dirty_mask;
+    for (size_t i = 0u; i < match_count; i++) {
+        uint8_t s = matches[i].sink_idx;
+        char *bbuf = bufs[s];
+        const char *val_data = body_base + matches[i].val_off;
+        size_t val_len = (size_t)matches[i].val_len;
+
+        char rule_tab[8];
+        size_t rule_tab_len = format_rule_tabbed(matches[i].rule_idx, rule_tab);
+        size_t cur_len = lens[s];
+        char *dst = bbuf + cur_len;
+
+        if (rid_len > 0u) {
+            (void)memcpy(dst, rid_data, rid_len);
+            dst += rid_len;
+        }
+        (void)memcpy(dst, rule_tab, rule_tab_len);
+        dst += rule_tab_len;
+        if (val_len > 0u) {
+            (void)memcpy(dst, val_data, val_len);
+            dst += val_len;
+        }
+        *dst = '\n';
+
+        lens[s] = cur_len + rid_len + rule_tab_len + val_len + 1u;
+        dirty |= (uint8_t)(1u << s);
+    }
+
+    *dirty_mask = dirty;
+    return 0;
 }

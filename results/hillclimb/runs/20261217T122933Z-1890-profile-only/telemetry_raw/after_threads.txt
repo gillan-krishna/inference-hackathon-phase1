@@ -1,0 +1,9 @@
+tid=1 comm=server-prof utime=1 stime=8 majflt=61
+tid=10 comm=sink-3 utime=6 stime=37 majflt=0
+tid=11 comm=worker-0 utime=193 stime=119 majflt=41
+tid=12 comm=worker-1 utime=190 stime=104 majflt=0
+tid=13 comm=worker-2 utime=156 stime=106 majflt=0
+tid=14 comm=worker-3 utime=213 stime=102 majflt=0
+tid=7 comm=sink-0 utime=2 stime=30 majflt=0
+tid=8 comm=sink-1 utime=1 stime=42 majflt=0
+tid=9 comm=sink-2 utime=6 stime=36 majflt=0

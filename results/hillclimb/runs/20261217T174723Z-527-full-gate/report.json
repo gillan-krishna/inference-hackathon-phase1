@@ -1,0 +1,124 @@
+{
+  "timestamp": "2026-12-17T17:54:51Z",
+  "run_dir": "/work/results/hillclimb/runs/20261217T174723Z-527-full-gate",
+  "meta": {
+    "run_id": "20261217T174723Z-527",
+    "mode": "full-gate",
+    "git_sha": "34ad93f",
+    "git_dirty": true,
+    "entities": 200000,
+    "server_memory": "4g",
+    "server_mem_mb": 512,
+    "duration_s": 15,
+    "warmup_s": 3,
+    "connections": 256,
+    "slow_clients": 64,
+    "legacy_per_sec": 20
+  },
+  "verdict": "KEEP (New Best)",
+  "gates": {
+    "rulecheck_pass": true,
+    "fanalyzer_pass": true,
+    "asan_pass": true,
+    "conformance_must_pass": true,
+    "error_rate_pass": true,
+    "legacy_pass": true,
+    "slow_pass": true,
+    "sigkill_pass": true,
+    "nginx_20pct_gate": true
+  },
+  "conformance": {
+    "must_fail": [],
+    "should_passed": 10,
+    "should_total": 10
+  },
+  "slow_client_ratio": 1.0083,
+  "sigkill_sinkcheck": {
+    "lines": 301164,
+    "expected_at_least": 301098,
+    "bad": 0,
+    "missing": 0,
+    "excess": 0,
+    "truncated": 0,
+    "errors": 0,
+    "bytes": {
+      "sink-0.log": 212291,
+      "sink-1.log": 2435144,
+      "sink-2.log": 1189761,
+      "sink-3.log": 7792730
+    }
+  },
+  "per_core": {
+    "1": {
+      "thr_ratio": 278.4039,
+      "p50_ratio": 52.3636,
+      "p99_ratio": 354.9867,
+      "cand_rps": 45908.8,
+      "base_rps": 164.9,
+      "cand_p50_us": 5632,
+      "base_p50_us": 294912,
+      "cand_p99_us": 9600,
+      "base_p99_us": 3407872,
+      "gate_pass": true
+    },
+    "2": {
+      "thr_ratio": 296.1736,
+      "p50_ratio": 137.3333,
+      "p99_ratio": 549.9259,
+      "cand_rps": 85298.0,
+      "base_rps": 288.0,
+      "cand_p50_us": 3072,
+      "base_p50_us": 421888,
+      "cand_p99_us": 6912,
+      "base_p99_us": 3801088,
+      "gate_pass": true
+    },
+    "4": {
+      "thr_ratio": 112.9541,
+      "p50_ratio": 56.8,
+      "p99_ratio": 308.4337,
+      "cand_rps": 49202.8,
+      "base_rps": 435.6,
+      "cand_p50_us": 5120,
+      "base_p50_us": 290816,
+      "cand_p99_us": 10624,
+      "base_p99_us": 3276800,
+      "gate_pass": true
+    }
+  },
+  "scores": {
+    "avg_thr_ratio": 229.1772,
+    "avg_p50_ratio": 82.1656,
+    "avg_p99_ratio": 404.4488,
+    "avg_cap_ratio": 1.0,
+    "min_ratio": 52.3636,
+    "phase1_composite": 192.486057,
+    "phase2_estimate": 250.943357,
+    "scaling_2c": 0.929,
+    "scaling_4c": 0.2679
+  },
+  "syscalls": null,
+  "telemetry": {},
+  "perf_stat": {},
+  "profile_summary": {},
+  "hotspots": [],
+  "trace_summary": null,
+  "stage_breakdown": null,
+  "visual_profiles": {},
+  "diagnostic_flags": [],
+  "comparison": {
+    "best_file": "/work/results/hillclimb/best-full-gate.json",
+    "previous_best_score": 180.322288,
+    "score_delta_pct": "+6.75%"
+  },
+  "rulecheck": {
+    "language": "c",
+    "status": {
+      "R3": "PASS",
+      "R9": "PASS",
+      "R10": "MANUAL"
+    },
+    "findings": [],
+    "notes": []
+  }
+}

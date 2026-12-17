@@ -1,0 +1,345 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 10K of event 'cpu-clock'
+# Event count (approx.): 10773773763
+#
+# Overhead  Command      Shared Object     Symbol                                                          
+# ........  ...........  ................  ................................................................
+#
+    14.72%  server-prof  server-prof       [.] parse_infer_features_avx2
+            |
+            ---parse_infer_features_avx2
+               |          
+                --14.68%--parse_infer_request
+                          h3_end_stream_cb
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7c883d80e1f5
+
+     3.00%  server-prof  [unknown]         [k] 0xffffffffb02e6c0d
+            |
+            ---0xffffffffb02e6c0d
+               |          
+               |--2.27%--0xffffffffb0739af0
+               |          0xffffffffb073351c
+               |          0xffffffffb073376d
+               |          0xffffffffb096b3fd
+               |          0xffffffffb0650b81
+               |          0xffffffffb0650f4d
+               |          0xffffffffb0650fed
+               |          0xffffffffb02028ad
+               |          0xffffffffb123d0ce
+               |          0xffffffffb000012f
+               |          write
+               |          sink_async_thread_main
+               |          0x7c883d80e1f5
+               |          
+                --0.60%--0xffffffffb11f2c3e
+                          0xffffffffb11f2d22
+                          0xffffffffb11ec93d
+
+     2.56%  server-prof  [unknown]         [k] 0xffffffffb1250733
+            |
+            ---0xffffffffb1250733
+               |          
+                --1.54%--0xffffffffb0333cad
+                          |          
+                           --1.16%--0xffffffffb0f43646
+                                     |          
+                                      --0.80%--0xffffffffb10dc752
+                                                0xffffffffb10dcb7b
+                                                0xffffffffb10dce75
+                                                0xffffffffb10dd0ca
+                                                |          
+                                                 --0.79%--0xffffffffb10de98d
+                                                           0xffffffffb10df0c9
+                                                           0xffffffffb108e69e
+                                                           0xffffffffb108e81e
+                                                           0xffffffffb108e9b5
+                                                           0xffffffffb108ef59
+                                                           0xffffffffb0f76c87
+                                                           0xffffffffb0f76d15
+                                                           0xffffffffb0f76f6e
+                                                           0xffffffffb0f776d1
+                                                           0xffffffffb0f77e9c
+                                                           0xffffffffb02c5d60
+                                                           0xffffffffb1251f34
+                                                           0xffffffffb02c6754
+                                                           0xffffffffb02c67fa
+                                                           0xffffffffb0f73d0b
+                                                           0xffffffffb10927cc
+                                                           0xffffffffb1094abd
+                                                           0xffffffffb1094bdf
+                                                           0xffffffffb1094d59
+                                                           0xffffffffb1096203
+                                                           0xffffffffb10d7795
+                                                           0xffffffffb10dc07d
+                                                           0xffffffffb10edfae
+                                                           |          
+                                                            --0.70%--0xffffffffb0f3ceff
+                                                                      0xffffffffb0f3faa5
+                                                                      0xffffffffb0f4012c
+                                                                      0xffffffffb0f40285
+                                                                      0xffffffffb02043b0
+                                                                      0xffffffffb123d0ce
+                                                                      0xffffffffb000012f
+                                                                      __sendmmsg
+                                                                      |          
+                                                                       --0.67%--worker_thread_main
+                                                                                 0x7c883d80e1f5
+
+     2.26%  server-prof  [unknown]         [k] 0xffffffffb1250f2b
+            |
+            ---0xffffffffb1250f2b
+               |          
+                --1.50%--0xffffffffb06cdb80
+                          0xffffffffb0650a2a
+                          0xffffffffb0650f4d
+                          0xffffffffb0650fed
+                          0xffffffffb02028ad
+                          0xffffffffb123d0ce
+                          0xffffffffb000012f
+                          write
+                          sink_async_thread_main
+                          0x7c883d80e1f5
+
+     1.90%  server-prof  [unknown]         [k] 0xffffffffb0309303
+            |
+            ---0xffffffffb0309303
+               0xffffffffb1248b1c
+               |          
+                --1.79%--0xffffffffb12491fb
+                          |          
+                          |--0.72%--0xffffffffb11ec978
+                          |          
+                           --0.69%--0xffffffffb124fe7e
+                                     0xffffffffb124fef7
+                                     |          
+                                      --0.51%--0xffffffffb06c8e1e
+                                                0xffffffffb06c8e9f
+                                                0xffffffffb06caa42
+                                                0xffffffffb02043a5
+                                                0xffffffffb123d0ce
+                                                0xffffffffb000012f
+                                                syscall
+                                                0x7c883d80e1f5
+
+     1.58%  server-prof  [unknown]         [k] 0xffffffffb02c5d09
+            |
+            ---0xffffffffb02c5d09
+               |          
+                --1.50%--0xffffffffb02c696a
+                          |          
+                           --1.08%--0xffffffffb1242a13
+                                     0xffffffffb000181f
+
+     1.21%  server-prof  server-prof       [.] conn_write_pkt
+            |
+            ---conn_write_pkt
+               |          
+                --1.16%--ngtcp2_conn_write_vmsg
+                          ngtcp2_conn_writev_stream_versioned
+                          flush_dirty_conn
+                          flush_all_dirty
+                          |          
+                           --1.11%--worker_thread_main
+                                     0x7c883d80e1f5
+
+     1.04%  server-prof  server-prof       [.] conn_recv_pkt
+            |
+            ---conn_recv_pkt
+               |          
+                --1.03%--ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7c883d80e1f5
+
+     0.99%  server-prof  [unknown]         [k] 0xffffffffb0ab446b
+            |
+            ---0xffffffffb0ab446b
+               0xffffffffb0f5a7de
+               0xffffffffb0f5a9bb
+               0xffffffffb0f5ab8b
+               0xffffffffb10dd42c
+               0xffffffffb10ee0b0
+               |          
+                --0.79%--0xffffffffb0f3cb19
+                          0xffffffffb0f3fb7b
+                          0xffffffffb0f3fcd4
+                          0xffffffffb0f409bb
+                          0xffffffffb02046de
+                          0xffffffffb123d0ce
+                          0xffffffffb000012f
+                          recvmmsg
+                          0x7c883d80e1f5
+
+     0.87%  server-prof  server-prof       [.] worker_thread_main
+            |
+            ---worker_thread_main
+               0x7c883d80e1f5
+
+     0.85%  server-prof  server-prof       [.] L_AES_GCM_decrypt_vaes_loop_256
+            |
+            ---L_AES_GCM_decrypt_vaes_loop_256
+               0xa00007c88
+
+     0.85%  server-prof  server-prof       [.] nghttp3_map_find
+            |
+            ---nghttp3_map_find
+
+     0.85%  server-prof  server-prof       [.] ngtcp2_map_find
+            |
+            ---ngtcp2_map_find
+
+     0.81%  server-prof  server-prof       [.] format_double_fast.part.0
+            |
+            ---format_double_fast.part.0
+               format_infer_ok_json
+               h3_end_stream_cb
+               nghttp3_conn_read_bidi
+               nghttp3_conn_read_stream2
+               q_recv_stream_data_cb
+               conn_recv_stream
+               conn_recv_pkt
+               ngtcp2_conn_read_pkt_versioned
+               feed_packet_to_conn
+               worker_thread_main
+               0x7c883d80e1f5
+
+     0.81%  server-prof  server-prof       [.] ngtcp2_rtb_recv_ack
+            |
+            ---ngtcp2_rtb_recv_ack
+               |          
+                --0.79%--conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7c883d80e1f5
+
+     0.75%  server-prof  server-prof       [.] alloc_pool_malloc
+            |
+            ---alloc_pool_malloc
+
+     0.75%  server-prof  server-prof       [.] nghttp3_qpack_decoder_read_request
+            |
+            ---nghttp3_qpack_decoder_read_request
+               |          
+                --0.74%--conn_decode_headers
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7c883d80e1f5
+
+     0.71%  server-prof  server-prof       [.] ngtcp2_ksl_range_exclusive_search
+            |
+            ---ngtcp2_ksl_range_exclusive_search
+               |          
+                --0.56%--ngtcp2_gaptr_is_pushed
+
+     0.70%  server-prof  server-prof       [.] nghttp3_qpack_huffman_decode
+            |
+            ---nghttp3_qpack_huffman_decode
+               nghttp3_qpack_decoder_read_request
+               conn_decode_headers
+               nghttp3_conn_read_bidi
+               nghttp3_conn_read_stream2
+               q_recv_stream_data_cb
+               conn_recv_stream
+               conn_recv_pkt
+               ngtcp2_conn_read_pkt_versioned
+               feed_packet_to_conn
+               worker_thread_main
+               0x7c883d80e1f5
+
+     0.68%  server-prof  server-prof       [.] parse_infer_request
+            |
+            ---parse_infer_request
+               |          
+                --0.64%--h3_end_stream_cb
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7c883d80e1f5
+
+     0.67%  server-prof  [unknown]         [k] 0xffffffffb12437bd
+            |
+            ---0xffffffffb12437bd
+               0xffffffffb12438bf
+               |          
+                --0.60%--0xffffffffb1242c3c
+                          0xffffffffb000160f
+
+     0.63%  server-prof  server-prof       [.] ngtcp2_conn_write_vmsg
+            |
+            ---ngtcp2_conn_write_vmsg
+               |          
+                --0.60%--ngtcp2_conn_writev_stream_versioned
+                          flush_dirty_conn
+                          flush_all_dirty
+                          |          
+                           --0.58%--worker_thread_main
+                                     0x7c883d80e1f5
+
+     0.61%  server-prof  server-prof       [.] q_hp_mask_cb
+            |
+            ---q_hp_mask_cb
+
+     0.60%  server-prof  server-prof       [.] nghttp3_opl_pop
+            |
+            ---nghttp3_opl_pop
+
+     0.60%  server-prof  server-prof       [.] ngtcp2_conn_read_pkt_versioned
+            |
+            ---ngtcp2_conn_read_pkt_versioned
+               feed_packet_to_conn
+               worker_thread_main
+               0x7c883d80e1f5
+
+     0.55%  server-prof  server-prof       [.] L_AES_GCM_decrypt_vaes_l1_vaes_ctr8_last
+            |
+            ---L_AES_GCM_decrypt_vaes_l1_vaes_ctr8_last
+               0xa00007c88
+
+     0.54%  server-prof  server-prof       [.] nghttp3_http_on_header
+            |
+            ---nghttp3_http_on_header
+               |          
+                --0.50%--conn_decode_headers
+                          nghttp3_conn_read_bidi
+                          nghttp3_conn_read_stream2
+                          q_recv_stream_data_cb
+                          conn_recv_stream
+                          conn_recv_pkt
+                          ngtcp2_conn_read_pkt_versioned
+                          feed_packet_to_conn
+                          worker_thread_main
+                          0x7c883d80e1f5
+
+     0.52%  server-prof  server-prof       [.] conn_prepare_key_update
+            |
+            ---conn_prepare_key_update
+
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

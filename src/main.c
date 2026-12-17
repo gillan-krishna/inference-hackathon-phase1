@@ -6,6 +6,7 @@
 #include "config.h"
 #include "protocol.h"
 #include "store.h"
+#include "trace.h"
 #include "transport.h"
 
 #include <limits.h>
@@ -196,6 +197,7 @@ static int install_signal_handlers(void)
 int main(void)
 {
     alloc_init();
+    TRACE_INIT();
 
     if (install_signal_handlers() != 0) {
         (void)fprintf(stderr, "main: failed to install signal handlers\n");
@@ -246,6 +248,7 @@ int main(void)
     }
     (void)memset(store, 0, sizeof(*store));
 
+    TRACE_BEGIN(t_manifest);
     if (manifest_load(reloader.slots[0], cfg.models_dir, reloader.arenas[0],
                       MAIN_MANIFEST_ARENA_BYTES) != 0) {
         (void)fprintf(stderr, "main: failed to load manifest from %s\n", cfg.models_dir);
@@ -253,15 +256,18 @@ int main(void)
         alloc_shutdown();
         return EXIT_FAILURE;
     }
+    TRACE_END(TRACE_STAGE_STARTUP_MANIFEST, t_manifest, (uint32_t)reloader.slots[0]->model_count);
     reloader.current_idx = 0u;
     __atomic_store_n(&reloader.active, reloader.slots[0], __ATOMIC_RELEASE);
 
+    TRACE_BEGIN(t_store);
     if (store_open(store, cfg.data_dir, cfg.worker_count) != 0) {
         (void)fprintf(stderr, "main: failed to open entity store from %s\n", cfg.data_dir);
         (void)pthread_mutex_destroy(&reloader.mu);
         alloc_shutdown();
         return EXIT_FAILURE;
     }
+    TRACE_END(TRACE_STAGE_STARTUP_STORE, t_store, (uint32_t)store->count);
 
 #ifdef __linux__
     if (pipe2(g_reload_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
@@ -295,6 +301,7 @@ int main(void)
 #endif
 
     store_close(store);
+    TRACE_DUMP();
     (void)pthread_mutex_destroy(&reloader.mu);
     alloc_shutdown();
 

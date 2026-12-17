@@ -12,3 +12,14 @@ server-linux-amd64.sha256
 *.o
 *.a
 *.ci
+# Raw profiler & trace outputs (1 GiB repo cap guardrail)
+perf.data
+perf.data.*
+*.perf.gz
+*.trace.json
+trace_perfetto.json
+*.callgrind
+callgrind.out.*
+*.sqlog
+*.qlog
+results/hillclimb/runs/*/profiles/

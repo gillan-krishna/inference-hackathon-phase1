@@ -1,0 +1,1 @@
+{"lines": 301164, "expected_at_least": 301098, "bad": 0, "missing": 0, "excess": 0, "truncated": 0, "errors": 0, "bytes": {"sink-0.log": 212291, "sink-1.log": 2435144, "sink-2.log": 1189761, "sink-3.log": 7792730}}
