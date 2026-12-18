@@ -1,7 +1,6 @@
 #ifndef INFER_STORE_H
 #define INFER_STORE_H
 
-#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -11,36 +10,51 @@
 #define STORE_RECORD_HEAD_BYTES 16u
 #define STORE_MAX_VALUES 4096u
 #define STORE_MAGIC_STR "P1STORE1"
-#define STORE_CACHE_SETS 131072u
-#define STORE_CACHE_WAYS 3u
 #define STORE_PREFIX_BUCKETS 65536u
-#define STORE_SYNC_PREREDUCE_MAX_COUNT 200000u
-#define STORE_SYNC_PREREDUCE_MAX_BYTES ((uint64_t)512u * 1024u * 1024u)
+#define STORE_REC_SHARDS 256u
 
 typedef struct store_index_entry {
     uint64_t key;
     uint64_t record_offset;
 } store_index_entry_t;
 
-typedef struct store_cache_set {
-    uint32_t seq;
-    uint32_t meta;
-    uint64_t keys[STORE_CACHE_WAYS];
-    double scores[STORE_CACHE_WAYS];
-    uint64_t pad_tail;
-} store_cache_set_t;
+typedef struct store_rec_slot {
+    uint64_t key;
+    uint32_t data_off;
+    uint16_t count;
+    uint8_t active;
+    uint8_t accessed;
+} store_rec_slot_t;
 
-typedef struct store_bg_state {
-    uint64_t next_idx;
-    uint64_t advise_pos;
-    unsigned char *scan_buf;
-    size_t scan_buf_cap;
-    pthread_t thread;
-    uint32_t worker_count;
-    bool thread_started;
-    _Alignas(64) int stop;
-    bool done;
-} store_bg_state_t;
+typedef struct store_rec_shard {
+    _Alignas(64) uint32_t rwlock;
+    uint32_t write_pos;
+    uint32_t head;
+    uint32_t tail;
+    uint32_t live_count;
+    uint32_t slot_cap;
+    uint32_t slot_mask;
+    uint32_t ht_mask;
+    uint32_t data_cap;
+    unsigned char *data;
+    store_rec_slot_t *slots;
+    uint32_t *ht;
+} store_rec_shard_t;
+
+typedef struct store_io_pool store_io_pool_t;
+
+typedef struct store_io_comp {
+    double score;
+    uint32_t job_idx;
+    int32_t rc;
+} store_io_comp_t;
+
+typedef enum store_probe_res {
+    STORE_PROBE_ERR = -1,
+    STORE_PROBE_HIT = 0,
+    STORE_PROBE_NOT_FOUND = 1,
+    STORE_PROBE_MISS = 2
+} store_probe_res_t;
 
 typedef struct entity_store {
     int fd;
@@ -54,22 +68,38 @@ typedef struct entity_store {
     bool use_avx2;
     const store_index_entry_t *index_entries;
     uint32_t *prefix_hi;
-    store_cache_set_t *cache;
-    uint64_t *precomputed_bits;
-    store_bg_state_t *bg;
+    store_rec_shard_t *shards;
+    store_io_pool_t *io_pool;
 } entity_store_t;
 
 int store_open(entity_store_t *store, const char *data_dir, uint32_t worker_count);
 void store_close(entity_store_t *store);
 int store_lookup_score(const entity_store_t *store, uint64_t key,
                        double *out_score, bool *out_found);
-void store_pre_reduce_step(const entity_store_t *store);
+store_probe_res_t store_probe_or_locate(const entity_store_t *store, uint64_t key,
+                                        double *out_score, uint64_t *out_record_offset);
+int store_read_and_eval_at(const entity_store_t *store, uint64_t key,
+                           uint64_t record_offset, double *out_score);
+
+void store_io_register_worker(const entity_store_t *store, uint32_t worker_id,
+                              int wake_efd, uint32_t *in_epoll_ptr);
+void store_io_unregister_worker(const entity_store_t *store, uint32_t worker_id);
+int store_io_submit(const entity_store_t *store, uint32_t worker_id, uint32_t job_idx,
+                    uint64_t key, uint64_t record_offset);
+bool store_io_has_completions(const entity_store_t *store, uint32_t worker_id);
+uint32_t store_io_drain(const entity_store_t *store, uint32_t worker_id,
+                        store_io_comp_t *out_comps, uint32_t max_comps);
 
 static inline void store_prefetch_key(const entity_store_t *store, uint64_t key) {
-    if (store != NULL && store->cache != NULL) {
-        uint64_t h = (key * UINT64_C(11400714819323198485)) >> 47u;
-        size_t idx = (size_t)(h & (uint64_t)(STORE_CACHE_SETS - 1u));
-        __builtin_prefetch(&store->cache[idx], 0, 1);
+    if (store != NULL && store->shards != NULL) {
+        uint64_t h = key * UINT64_C(11400714819323198485);
+        const store_rec_shard_t *shard =
+            &store->shards[(size_t)((h >> 56u) & (uint64_t)(STORE_REC_SHARDS - 1u))];
+        __builtin_prefetch(shard, 0, 1);
+        if (shard->ht != NULL) {
+            uint32_t b = (uint32_t)((h >> 32u) & (uint64_t)shard->ht_mask);
+            __builtin_prefetch(&shard->ht[b], 0, 1);
+        }
     }
 }
 

@@ -212,6 +212,26 @@ typedef struct tr_pending_resp {
 
 _Static_assert(sizeof(tr_pending_resp_t) == 16u, "tr_pending_resp_t must be 16 bytes");
 
+#define TR_ASYNC_STORE_CAP 256u
+#define TR_ASYNC_STORE_TEXT_CAP 1024u
+
+typedef struct tr_store_job {
+    uint32_t slot_idx;
+    uint32_t conn_gen;
+    uint32_t stream_idx;
+    uint32_t stream_gen;
+    uint32_t rid_off;
+    uint32_t rid_len;
+    uint32_t fam_off;
+    uint32_t fam_len;
+    uint32_t ver_off;
+    uint32_t ver_len;
+    double stub_output;
+    uint32_t match_count;
+    sink_match_t matches[REQUEST_MAX_SINK_MATCHES];
+    char text[TR_ASYNC_STORE_TEXT_CAP];
+} tr_store_job_t;
+
 typedef struct tr_sink_batch {
     char *bufs[SINK_FILE_COUNT];
     size_t lens[SINK_FILE_COUNT];
@@ -253,7 +273,13 @@ struct tr_worker {
     int epoll_fd;
     int reload_wake_fd;
     int sink_wake_efd;
+    int store_wake_efd;
     struct sockaddr_in local_addr;
+
+    tr_store_job_t *store_jobs;
+    int32_t *store_job_next;
+    int32_t store_job_free_head;
+    uint32_t pending_store_jobs;
 
     uint8_t static_secret[TR_STATIC_SECRET_LEN];
     sink_writer_t sinks;
@@ -1816,7 +1842,7 @@ static void flush_pending_responses(tr_worker_t *w)
         (void)fprintf(stderr, "transport: sink_flush_all failed\n");
     }
 
-    submit_pending_resp_array(w, w->pending_resps, w->pending_resp_count, sink_ok, false);
+    submit_pending_resp_array(w, w->pending_resps, w->pending_resp_count, sink_ok, true);
     w->pending_resp_count = 0u;
 }
 
@@ -1860,6 +1886,235 @@ static int send_early_413(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t 
     return 0;
 }
 
+static int finish_infer_ok_response(tr_worker_t *w,
+                                    tr_conn_slot_t *slot,
+                                    tr_stream_ctx_t *st,
+                                    const parsed_request_t *parsed,
+                                    double score,
+                                    bool mark_dirty)
+{
+    size_t need = parsed->request_id_raw.len + parsed->model_family_raw.len +
+                  parsed->model_version_raw.len + 256u;
+    if (ensure_resp_buf_capacity(w, st, need) != 0) {
+        static const char msg_503[] = "{\"request_id\":null,\"error\":\"server busy\"}";
+        prepare_static_json(st, 503u, msg_503, sizeof(msg_503) - 1u);
+        int rc = submit_stream_response(slot, st);
+        if (mark_dirty) {
+            mark_conn_dirty(w, slot);
+        }
+        return rc;
+    }
+    size_t rcap = (st->resp_large_slab_idx >= 0) ? TR_LARGE_SLAB_CAP : sizeof(st->small_resp_buf);
+    TRACE_BEGIN(t_fmt);
+    st->resp_len = format_infer_ok_json((char *)st->resp_buf, rcap, parsed, score);
+    TRACE_END(TRACE_STAGE_RESP_FORMAT, t_fmt, (uint32_t)st->resp_len);
+    st->resp_status = 200u;
+
+    if (parsed->match_count > 0u) {
+        TRACE_BEGIN(t_sink);
+        int sink_rc;
+        if (w->async_sinks) {
+            tr_sink_batch_t *b = &w->sink_batches[w->cur_sink_batch];
+            if (b->resp_count >= TR_PENDING_RESP_CAP) {
+                submit_current_async_sink_batch(w, false);
+                b = &w->sink_batches[w->cur_sink_batch];
+            }
+            sink_rc = sink_stage_matches_bufs(b->bufs, w->sink_batch_cap, b->lens,
+                                              &b->dirty_mask, parsed->request_id_raw,
+                                              parsed->body_base, parsed->matches,
+                                              parsed->match_count);
+            if (sink_rc == 1) {
+                submit_current_async_sink_batch(w, false);
+                b = &w->sink_batches[w->cur_sink_batch];
+                sink_rc = sink_stage_matches_bufs(b->bufs, w->sink_batch_cap, b->lens,
+                                                  &b->dirty_mask, parsed->request_id_raw,
+                                                  parsed->body_base, parsed->matches,
+                                                  parsed->match_count);
+            }
+        } else {
+            sink_rc = sink_stage_matches(&w->sinks, parsed->request_id_raw, parsed->body_base,
+                                         parsed->matches, parsed->match_count);
+        }
+        TRACE_END(TRACE_STAGE_SINK_STAGE, t_sink, (uint32_t)parsed->match_count);
+        if (sink_rc != 0) {
+            static const char msg_500[] = "{\"request_id\":null,\"error\":\"sink error\"}";
+            prepare_static_json(st, 500u, msg_500, sizeof(msg_500) - 1u);
+            int rc = submit_stream_response(slot, st);
+            if (mark_dirty) {
+                mark_conn_dirty(w, slot);
+            }
+            return rc;
+        }
+        return queue_pending_response(w, slot, st);
+    }
+
+    int rc = submit_stream_response(slot, st);
+    if (mark_dirty) {
+        mark_conn_dirty(w, slot);
+    }
+    return rc;
+}
+
+static bool try_submit_async_store_job(tr_worker_t *w,
+                                       tr_conn_slot_t *slot,
+                                       tr_stream_ctx_t *st,
+                                       const parsed_request_t *parsed,
+                                       uint64_t record_offset)
+{
+    if (w->store_jobs == NULL || w->store_job_free_head < 0) {
+        return false;
+    }
+
+    size_t total_text = parsed->request_id_raw.len + parsed->model_family_raw.len +
+                        parsed->model_version_raw.len;
+    for (size_t i = 0u; i < parsed->match_count; i++) {
+        total_text += (size_t)parsed->matches[i].val_len;
+    }
+    if (total_text > (size_t)TR_ASYNC_STORE_TEXT_CAP) {
+        return false;
+    }
+
+    int32_t job_idx = w->store_job_free_head;
+    tr_store_job_t *job = &w->store_jobs[(uint32_t)job_idx];
+    job->slot_idx = slot->slot_idx;
+    job->conn_gen = slot->gen;
+    job->stream_idx = st->stream_idx;
+    job->stream_gen = st->stream_gen;
+    job->stub_output = parsed->stub_output;
+    job->match_count = (uint32_t)parsed->match_count;
+
+    uint32_t pos = 0u;
+    job->rid_off = pos;
+    job->rid_len = (uint32_t)parsed->request_id_raw.len;
+    if (job->rid_len > 0u) {
+        (void)memcpy(job->text + pos, parsed->request_id_raw.data, (size_t)job->rid_len);
+        pos += job->rid_len;
+    }
+    job->fam_off = pos;
+    job->fam_len = (uint32_t)parsed->model_family_raw.len;
+    if (job->fam_len > 0u) {
+        (void)memcpy(job->text + pos, parsed->model_family_raw.data, (size_t)job->fam_len);
+        pos += job->fam_len;
+    }
+    job->ver_off = pos;
+    job->ver_len = (uint32_t)parsed->model_version_raw.len;
+    if (job->ver_len > 0u) {
+        (void)memcpy(job->text + pos, parsed->model_version_raw.data, (size_t)job->ver_len);
+        pos += job->ver_len;
+    }
+    for (size_t i = 0u; i < parsed->match_count; i++) {
+        sink_match_t m = parsed->matches[i];
+        if (m.val_len > 0u) {
+            (void)memcpy(job->text + pos, parsed->body_base + m.val_off, (size_t)m.val_len);
+        }
+        m.val_off = pos;
+        job->matches[i] = m;
+        pos += (uint32_t)m.val_len;
+    }
+
+    if (store_io_submit(w->store, w->worker_id, (uint32_t)job_idx,
+                        parsed->entity_key, record_offset) != 0) {
+        return false;
+    }
+
+    w->store_job_free_head = w->store_job_next[(uint32_t)job_idx];
+    w->pending_store_jobs++;
+    return true;
+}
+
+static bool reap_completed_store_jobs(tr_worker_t *w, uint64_t now, bool flush_tx)
+{
+    if (w->store_jobs == NULL || w->pending_store_jobs == 0u) {
+        return false;
+    }
+    store_io_comp_t comps[64];
+    bool reaped_any = false;
+    for (;;) {
+        uint32_t n = store_io_drain(w->store, w->worker_id, comps, 64u);
+        if (n == 0u) {
+            break;
+        }
+        reaped_any = true;
+        for (uint32_t i = 0u; i < n; i++) {
+            uint32_t jidx = comps[i].job_idx;
+            if (jidx >= TR_ASYNC_STORE_CAP) {
+                continue;
+            }
+            tr_store_job_t *job = &w->store_jobs[jidx];
+            if (job->slot_idx < w->conn_alloc_count) {
+                tr_conn_slot_t *slot = &w->conns[job->slot_idx];
+                tr_stream_ctx_t *st = (job->stream_idx < w->stream_alloc_count)
+                                          ? &w->streams[job->stream_idx]
+                                          : NULL;
+                if (slot->state == TR_CONN_ACTIVE && slot->gen == job->conn_gen &&
+                    slot->httpconn != NULL && st != NULL && st->in_use &&
+                    st->owner == slot && st->stream_gen == job->stream_gen &&
+                    !st->resp_submitted) {
+                    if (comps[i].rc != 0) {
+                        static const char msg_500[] = "{\"request_id\":null,\"error\":\"internal error\"}";
+                        prepare_static_json(st, 500u, msg_500, sizeof(msg_500) - 1u);
+                        if (submit_stream_response(slot, st) != 0) {
+                            ngtcp2_ccerr_set_application_error(&slot->last_error,
+                                                               NGHTTP3_H3_INTERNAL_ERROR, NULL, 0);
+                        }
+                        mark_conn_dirty(w, slot);
+                    } else {
+                        parsed_request_t rebuilt;
+                        rebuilt.body_base = job->text;
+                        rebuilt.request_id_raw.data = job->text + job->rid_off;
+                        rebuilt.request_id_raw.len = (size_t)job->rid_len;
+                        rebuilt.model_family_raw.data = job->text + job->fam_off;
+                        rebuilt.model_family_raw.len = (size_t)job->fam_len;
+                        rebuilt.model_version_raw.data = job->text + job->ver_off;
+                        rebuilt.model_version_raw.len = (size_t)job->ver_len;
+                        rebuilt.entity_key = 0u;
+                        rebuilt.stub_output = job->stub_output;
+                        rebuilt.ok_prefix_len = 0u;
+                        rebuilt.has_request_id = true;
+                        rebuilt.match_count = (size_t)job->match_count;
+                        if (job->match_count > 0u) {
+                            (void)memcpy(rebuilt.matches, job->matches,
+                                         (size_t)job->match_count * sizeof(sink_match_t));
+                        }
+                        if (finish_infer_ok_response(w, slot, st, &rebuilt,
+                                                     comps[i].score, true) != 0) {
+                            ngtcp2_ccerr_set_application_error(&slot->last_error,
+                                                               NGHTTP3_H3_INTERNAL_ERROR, NULL, 0);
+                            mark_conn_dirty(w, slot);
+                        }
+                    }
+                }
+            }
+            w->store_job_next[jidx] = w->store_job_free_head;
+            w->store_job_free_head = (int32_t)jidx;
+            if (w->pending_store_jobs > 0u) {
+                w->pending_store_jobs--;
+            }
+        }
+        if (n < 64u) {
+            break;
+        }
+    }
+
+    if (!reaped_any) {
+        return false;
+    }
+
+    if (w->async_sinks) {
+        maybe_submit_async_sink_batch(w, false);
+    } else if (w->pending_resp_count > 0u) {
+        flush_pending_responses(w);
+    }
+
+    if (flush_tx && w->dirty_count > 0u) {
+        TRACE_BEGIN(t_tx_store);
+        TRACE_SAVE_U32(tx_dirty_store, w->dirty_count);
+        flush_all_dirty(w, now);
+        TRACE_END(TRACE_STAGE_TX_FLUSH_DIRTY, t_tx_store, tx_dirty_store);
+    }
+    return true;
+}
+
 static int handle_infer_request(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_ctx_t *st)
 {
     TRACE_BEGIN(t_req);
@@ -1878,79 +2133,43 @@ static int handle_infer_request(tr_worker_t *w, tr_conn_slot_t *slot, tr_stream_
     TRACE_END(TRACE_STAGE_JSON_PARSE, t_parse, (uint32_t)st->req_len);
     if (err == INFER_OK) {
         double score = 0.0;
-        bool found = false;
-        if (store_lookup_score(w->store, parsed->entity_key, &score, &found) != 0) {
+        uint64_t rec_off = 0u;
+        store_probe_res_t pr = store_probe_or_locate(w->store, parsed->entity_key,
+                                                     &score, &rec_off);
+        if (pr == STORE_PROBE_ERR) {
             static const char msg_500[] = "{\"request_id\":null,\"error\":\"internal error\"}";
             release_req_large_slab(w, st);
             prepare_static_json(st, 500u, msg_500, sizeof(msg_500) - 1u);
             TRACE_END(TRACE_STAGE_REQ_TOTAL, t_req, 500u);
             return submit_stream_response(slot, st);
         }
-        if (!found) {
+        if (pr == STORE_PROBE_NOT_FOUND) {
             err = INFER_ERR_ENTITY;
         } else {
-            size_t need = parsed->request_id_raw.len + parsed->model_family_raw.len +
-                          parsed->model_version_raw.len + 256u;
-            if (ensure_resp_buf_capacity(w, st, need) != 0) {
-                static const char msg_503[] = "{\"request_id\":null,\"error\":\"server busy\"}";
-                release_req_large_slab(w, st);
-                prepare_static_json(st, 503u, msg_503, sizeof(msg_503) - 1u);
-                TRACE_END(TRACE_STAGE_REQ_TOTAL, t_req, 503u);
-                return submit_stream_response(slot, st);
-            }
-            size_t rcap = (st->resp_large_slab_idx >= 0) ? TR_LARGE_SLAB_CAP : sizeof(st->small_resp_buf);
-            TRACE_BEGIN(t_fmt);
-            st->resp_len = format_infer_ok_json((char *)st->resp_buf, rcap, parsed, score);
-            TRACE_END(TRACE_STAGE_RESP_FORMAT, t_fmt, (uint32_t)st->resp_len);
-            st->resp_status = 200u;
-
-            if (parsed->match_count > 0u) {
-                TRACE_BEGIN(t_sink);
-                int sink_rc;
-                if (w->async_sinks) {
-                    tr_sink_batch_t *b = &w->sink_batches[w->cur_sink_batch];
-                    if (b->resp_count >= TR_PENDING_RESP_CAP) {
-                        submit_current_async_sink_batch(w, false);
-                        b = &w->sink_batches[w->cur_sink_batch];
-                    }
-                    sink_rc = sink_stage_matches_bufs(b->bufs, w->sink_batch_cap, b->lens,
-                                                      &b->dirty_mask, parsed->request_id_raw,
-                                                      parsed->body_base, parsed->matches,
-                                                      parsed->match_count);
-                    if (sink_rc == 1) {
-                        submit_current_async_sink_batch(w, false);
-                        b = &w->sink_batches[w->cur_sink_batch];
-                        sink_rc = sink_stage_matches_bufs(b->bufs, w->sink_batch_cap, b->lens,
-                                                          &b->dirty_mask, parsed->request_id_raw,
-                                                          parsed->body_base, parsed->matches,
-                                                          parsed->match_count);
-                    }
-                } else {
-                    sink_rc = sink_stage_matches(&w->sinks, parsed->request_id_raw, parsed->body_base,
-                                                 parsed->matches, parsed->match_count);
+            if (pr == STORE_PROBE_MISS) {
+                if (try_submit_async_store_job(w, slot, st, parsed, rec_off)) {
+                    TRACE_MODEL_KEY(parsed->model_family_raw.data, parsed->model_family_raw.len,
+                                    parsed->model_version_raw.data, parsed->model_version_raw.len,
+                                    t_req);
+                    TRACE_END(TRACE_STAGE_REQ_TOTAL, t_req, 200u);
+                    release_req_large_slab(w, st);
+                    return 0;
                 }
-                TRACE_END(TRACE_STAGE_SINK_STAGE, t_sink, (uint32_t)parsed->match_count);
-                if (sink_rc != 0) {
-                    static const char msg_500[] = "{\"request_id\":null,\"error\":\"sink error\"}";
+                if (store_read_and_eval_at(w->store, parsed->entity_key, rec_off, &score) != 0) {
+                    static const char msg_500[] = "{\"request_id\":null,\"error\":\"internal error\"}";
                     release_req_large_slab(w, st);
                     prepare_static_json(st, 500u, msg_500, sizeof(msg_500) - 1u);
                     TRACE_END(TRACE_STAGE_REQ_TOTAL, t_req, 500u);
                     return submit_stream_response(slot, st);
                 }
-                TRACE_MODEL_KEY(parsed->model_family_raw.data, parsed->model_family_raw.len,
-                                parsed->model_version_raw.data, parsed->model_version_raw.len,
-                                t_req);
-                TRACE_END(TRACE_STAGE_REQ_TOTAL, t_req, 200u);
-                release_req_large_slab(w, st);
-                return queue_pending_response(w, slot, st);
             }
-
             TRACE_MODEL_KEY(parsed->model_family_raw.data, parsed->model_family_raw.len,
                             parsed->model_version_raw.data, parsed->model_version_raw.len,
                             t_req);
-            TRACE_END(TRACE_STAGE_REQ_TOTAL, t_req, 200u);
+            int rc = finish_infer_ok_response(w, slot, st, parsed, score, false);
+            TRACE_END(TRACE_STAGE_REQ_TOTAL, t_req, st->resp_status);
             release_req_large_slab(w, st);
-            return submit_stream_response(slot, st);
+            return rc;
         }
     }
 
@@ -3366,6 +3585,7 @@ static bool drain_rx_socket(tr_worker_t *w, uint64_t *now_io, bool refresh_clock
     }
 
     if (did_work) {
+        (void)reap_completed_store_jobs(w, now, false);
         if (w->async_sinks) {
             (void)reap_completed_sink_batches(w, now, false);
             maybe_submit_async_sink_batch(w, false);
@@ -3590,13 +3810,24 @@ static int init_worker_pools(tr_worker_t *w, size_t budget_bytes)
     w->dirty_conns = (uint32_t *)alloc_aligned((size_t)w->max_conns * sizeof(uint32_t), 64u);
     w->rx_bufs = (uint8_t *)alloc_aligned((size_t)TR_IO_BATCH * rx_cap, 64u);
     w->tx_bufs = (uint8_t *)alloc_aligned((size_t)TR_IO_BATCH * TR_TX_PKT_CAP, 64u);
+    w->store_jobs = (tr_store_job_t *)alloc_aligned(
+        (size_t)TR_ASYNC_STORE_CAP * sizeof(tr_store_job_t), 64u);
+    w->store_job_next = (int32_t *)alloc_aligned(
+        (size_t)TR_ASYNC_STORE_CAP * sizeof(int32_t), 64u);
 
     if (w->conns == NULL || w->odcid_ht == NULL || w->streams == NULL ||
         w->large_slabs == NULL || w->large_slab_next == NULL ||
         w->close_bufs == NULL || w->close_buf_next == NULL || w->timer_heap == NULL ||
-        w->dirty_conns == NULL || w->rx_bufs == NULL || w->tx_bufs == NULL) {
+        w->dirty_conns == NULL || w->rx_bufs == NULL || w->tx_bufs == NULL ||
+        w->store_jobs == NULL || w->store_job_next == NULL) {
         return -1;
     }
+
+    for (uint32_t i = 0u; i < TR_ASYNC_STORE_CAP; i++) {
+        w->store_job_next[i] = (i + 1u < TR_ASYNC_STORE_CAP) ? (int32_t)(i + 1u) : -1;
+    }
+    w->store_job_free_head = 0;
+    w->pending_store_jobs = 0u;
 
     (void)memset(w->odcid_ht, 0, (size_t)w->odcid_ht_cap * sizeof(tr_odcid_bucket_t));
 
@@ -3667,11 +3898,13 @@ static void *worker_thread_main(void *arg)
     }
 #endif
 
-    struct epoll_event events[4];
+    struct epoll_event events[8];
+    store_io_register_worker(w->store, w->worker_id, w->store_wake_efd, &w->in_epoll);
 
     while (*w->stop_flag == 0) {
         refresh_worker_manifest(w);
         uint64_t now = worker_refresh_now(w);
+        (void)reap_completed_store_jobs(w, now, false);
         if (w->async_sinks) {
             (void)reap_completed_sink_batches(w, now, false);
         }
@@ -3685,22 +3918,27 @@ static void *worker_thread_main(void *arg)
             TRACE_END(TRACE_STAGE_TX_FLUSH_DIRTY, t_tx_tmr, tx_dirty_tmr);
         }
 
-        if (w->async_sinks) {
-            __atomic_store_n(&w->in_epoll, 1u, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&w->done_batch_mask, __ATOMIC_SEQ_CST) != 0u) {
-                __atomic_store_n(&w->in_epoll, 0u, __ATOMIC_RELAXED);
-                (void)reap_completed_sink_batches(w, worker_refresh_now(w), true);
-                continue;
+        __atomic_store_n(&w->in_epoll, 1u, __ATOMIC_SEQ_CST);
+        bool sink_ready = w->async_sinks &&
+                          (__atomic_load_n(&w->done_batch_mask, __ATOMIC_SEQ_CST) != 0u);
+        bool store_ready = store_io_has_completions(w->store, w->worker_id);
+        if (sink_ready || store_ready) {
+            __atomic_store_n(&w->in_epoll, 0u, __ATOMIC_RELAXED);
+            now = worker_refresh_now(w);
+            if (store_ready) {
+                (void)reap_completed_store_jobs(w, now, true);
             }
+            if (sink_ready) {
+                (void)reap_completed_sink_batches(w, worker_refresh_now(w), true);
+            }
+            continue;
         }
 
         uint64_t timeout_ns = compute_epoll_timeout_ns(w, now);
         TRACE_BEGIN(t_ep);
-        int nfds = worker_epoll_wait(w, events, 4, timeout_ns);
+        int nfds = worker_epoll_wait(w, events, 8, timeout_ns);
         TRACE_END(TRACE_STAGE_EPOLL_WAIT, t_ep, (nfds > 0) ? (uint32_t)nfds : 0u);
-        if (w->async_sinks) {
-            __atomic_store_n(&w->in_epoll, 0u, __ATOMIC_RELAXED);
-        }
+        __atomic_store_n(&w->in_epoll, 0u, __ATOMIC_RELAXED);
         if (nfds < 0) {
             if (errno == EINTR) {
                 continue;
@@ -3708,14 +3946,12 @@ static void *worker_thread_main(void *arg)
             break;
         }
         if (nfds == 0) {
-            if (w->worker_id == 0u) {
-                store_pre_reduce_step(w->store);
-            }
             continue;
         }
 
         bool has_udp = false;
         bool has_sink_done = false;
+        bool has_store_done = false;
         for (int ei = 0; ei < nfds; ei++) {
             if (w->reload_wake_fd >= 0 && events[ei].data.fd == w->reload_wake_fd) {
                 char drain_buf[64];
@@ -3725,12 +3961,18 @@ static void *worker_thread_main(void *arg)
             } else if (w->sink_wake_efd >= 0 && events[ei].data.fd == w->sink_wake_efd) {
                 drain_sink_wake_efd(w->sink_wake_efd);
                 has_sink_done = true;
+            } else if (w->store_wake_efd >= 0 && events[ei].data.fd == w->store_wake_efd) {
+                drain_sink_wake_efd(w->store_wake_efd);
+                has_store_done = true;
             } else if (events[ei].data.fd == w->udp_fd) {
                 has_udp = true;
             }
         }
 
         now = worker_refresh_now(w);
+        if (has_store_done) {
+            (void)reap_completed_store_jobs(w, now, !has_udp && !has_sink_done);
+        }
         if (has_sink_done) {
             (void)reap_completed_sink_batches(w, now, !has_udp);
         }
@@ -3750,9 +3992,16 @@ static void *worker_thread_main(void *arg)
                 }
             }
         }
+        (void)reap_completed_store_jobs(w, worker_refresh_now(w), true);
         if (w->async_sinks) {
             (void)reap_completed_sink_batches(w, worker_refresh_now(w), true);
         }
+    }
+
+    store_io_unregister_worker(w->store, w->worker_id);
+    if (w->store_wake_efd >= 0) {
+        (void)close(w->store_wake_efd);
+        w->store_wake_efd = -1;
     }
 
     if (w->async_sinks) {
@@ -3852,6 +4101,10 @@ static void cleanup_workers_before_run(tr_worker_t *workers, uint32_t count)
             (void)close(w->sink_wake_efd);
             w->sink_wake_efd = -1;
         }
+        if (w->store_wake_efd >= 0) {
+            (void)close(w->store_wake_efd);
+            w->store_wake_efd = -1;
+        }
         if (w->ssl_ctx != NULL) {
             wolfSSL_CTX_free(w->ssl_ctx);
             w->ssl_ctx = NULL;
@@ -3946,6 +4199,7 @@ int transport_run(const transport_deps_t *deps)
         w->epoll_fd = -1;
         w->reload_wake_fd = (i == 0u) ? deps->reload_wake_fd : -1;
         w->sink_wake_efd = -1;
+        w->store_wake_efd = -1;
 
         uint8_t seed_bytes[16];
         if (fill_secure_random(seed_bytes, sizeof(seed_bytes)) != 0 ||
@@ -4007,6 +4261,17 @@ int transport_run(const transport_deps_t *deps)
             (void)epoll_ctl(w->epoll_fd, EPOLL_CTL_ADD, w->reload_wake_fd, &rev);
         }
 #ifdef __linux__
+        w->store_wake_efd = eventfd(0u, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (w->store_wake_efd >= 0) {
+            struct epoll_event stev;
+            (void)memset(&stev, 0, sizeof(stev));
+            stev.events = EPOLLIN;
+            stev.data.fd = w->store_wake_efd;
+            if (epoll_ctl(w->epoll_fd, EPOLL_CTL_ADD, w->store_wake_efd, &stev) != 0) {
+                (void)close(w->store_wake_efd);
+                w->store_wake_efd = -1;
+            }
+        }
         if (w->async_sinks) {
             w->sink_wake_efd = eventfd(0u, EFD_NONBLOCK | EFD_CLOEXEC);
             if (w->sink_wake_efd < 0) {

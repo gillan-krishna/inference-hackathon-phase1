@@ -1,0 +1,110 @@
+{
+  "timestamp": "2026-12-18T04:42:55Z",
+  "run_dir": "/work/results/hillclimb/runs/20261218T043626Z-363-cold-io",
+  "meta": {
+    "run_id": "20261218T043626Z-363",
+    "mode": "cold-io",
+    "git_sha": "0000b52",
+    "git_dirty": true,
+    "entities": 1000000,
+    "server_memory": "1g",
+    "server_mem_mb": 256,
+    "duration_s": 10,
+    "warmup_s": 2,
+    "connections": 128,
+    "slow_clients": 16,
+    "legacy_per_sec": 10
+  },
+  "verdict": "KEEP (New Best)",
+  "gates": {
+    "rulecheck_pass": true,
+    "fanalyzer_pass": true,
+    "asan_pass": true,
+    "conformance_must_pass": true,
+    "error_rate_pass": true,
+    "legacy_pass": true,
+    "slow_pass": null,
+    "sigkill_pass": null,
+    "nginx_20pct_gate": true
+  },
+  "conformance": {
+    "must_fail": [],
+    "should_passed": 10,
+    "should_total": 10
+  },
+  "slow_client_ratio": null,
+  "sigkill_sinkcheck": null,
+  "per_core": {
+    "1": {
+      "thr_ratio": 159.6135,
+      "p50_ratio": 48.2078,
+      "p99_ratio": 309.8947,
+      "cand_rps": 26224.5,
+      "base_rps": 164.3,
+      "cand_p50_us": 4928,
+      "base_p50_us": 237568,
+      "cand_p99_us": 9728,
+      "base_p99_us": 3014656,
+      "gate_pass": true
+    },
+    "2": {
+      "thr_ratio": 112.7773,
+      "p50_ratio": 53.9178,
+      "p99_ratio": 246.8571,
+      "cand_rps": 30540.1,
+      "base_rps": 270.8,
+      "cand_p50_us": 4672,
+      "base_p50_us": 251904,
+      "cand_p99_us": 10752,
+      "base_p99_us": 2654208,
+      "gate_pass": true
+    },
+    "4": {
+      "thr_ratio": 74.7523,
+      "p50_ratio": 46.7368,
+      "p99_ratio": 176.6076,
+      "cand_rps": 30454.1,
+      "base_rps": 407.4,
+      "cand_p50_us": 4864,
+      "base_p50_us": 227328,
+      "cand_p99_us": 10112,
+      "base_p99_us": 1785856,
+      "gate_pass": true
+    }
+  },
+  "scores": {
+    "avg_thr_ratio": 115.7144,
+    "avg_p50_ratio": 49.6208,
+    "avg_p99_ratio": 244.4531,
+    "avg_cap_ratio": 1.0,
+    "min_ratio": 46.7368,
+    "phase1_composite": 106.174172,
+    "phase2_estimate": 137.985023,
+    "scaling_2c": 0.5823,
+    "scaling_4c": 0.2903
+  },
+  "syscalls": null,
+  "telemetry": {},
+  "perf_stat": {},
+  "profile_summary": {},
+  "hotspots": [],
+  "trace_summary": null,
+  "stage_breakdown": null,
+  "visual_profiles": {},
+  "diagnostic_flags": [],
+  "comparison": {
+    "best_file": "/work/results/hillclimb/best-cold-io.json",
+    "previous_best_score": 49.63361,
+    "score_delta_pct": "+113.92%"
+  },
+  "rulecheck": {
+    "language": "c",
+    "status": {
+      "R3": "PASS",
+      "R9": "PASS",
+      "R10": "MANUAL"
+    },
+    "findings": [],
+    "notes": []
+  }
+}
