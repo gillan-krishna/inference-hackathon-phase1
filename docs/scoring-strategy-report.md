@@ -123,8 +123,9 @@ flowchart LR
 1. **User-Space DCID Worker Router (Fixes `loadgen` 16-Socket Bottleneck):**
    Encode `worker_id = next_conn++ % num_workers` in byte 0 of server SCIDs. When packets land on the ≤16 active `SO_REUSEPORT` sockets, steer them via a cache-line-aligned lock-free SPSC ring to the owning worker core and reply from that core's `:8443` socket. Unlocks **all 48 physical / 96 logical cores** in Phase 2 and eliminates 4-core skew in Phase 1.
 
-2. **Adaptive Zero-Page-Cache Background Pre-Reduction (`8 GiB → 80 MB`, Phase 1):**
-   The only runtime query on `entities.store` is a record's 8-byte `double` sum. At startup (<50 ms), load the index (with `O_DIRECT` → fallback `POSIX_FADV_DONTNEED`) and report `/healthz` ready. Then run a paced, double-buffered sequential scan inside Worker 0 (AVX2/AVX-512 `f32[n] → double`), overwriting `record_offset` in-place with `double score` (**80 MB total for 5M entities**). By the time the 15 s warm-up finishes, **100% of lookups hit RAM in ~50 ns with zero disk I/O and zero page-cache thrashing** (any cold miss during early warm-up issues a non-blocking async read).
+2. ~~**Adaptive Zero-Page-Cache Background Pre-Reduction (`8 GiB → 80 MB`, Phase 1):**~~ **[REJECTED — VIOLATES SPIRIT OF §4.8/§5.4 & `AGENTS.md`]**
+   > [!CAUTION]
+   > **Removed in `S13`/`S13b`:** Proactively scanning the entire entity store and caching pre-reduced scalar `double` scores is disguised response/result precomputation and breaks production usability. Replaced with index-only startup + 256-shard demand-loaded raw `f32` record cache + real per-request AVX2 reduction + non-blocking 16/24-thread async `pread` I/O pool (which also **more than doubled `cold-io`** from `48.7x` → `106.2x`).
 
 3. **Fused Streaming QUIC-`DATA`-Frame JSON Parser (Zero 64 KiB Body Buffer):**
    Run a ~192-byte streaming SIMD JSON state machine directly inside `nghttp3`'s `recv_data` callback while each 1.2 KB QUIC packet is hot in L1D. Packet 1 extracts routing keys and prefetches the entity; Packets 2–50 stream numbers via Eisel-Lemire, count UTF-8 byte lengths branchlessly, and filter sink rules via a 64-bit Bloom filter. Eliminates per-stream 64 KiB buffers (massive win for Capacity B2 and 64 slow clients C12).

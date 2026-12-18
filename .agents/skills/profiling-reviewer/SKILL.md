@@ -39,7 +39,12 @@ Use this skill by spawning a dedicated write-enabled `profiling-reviewer` subage
      - **Visual clarity** (FlameGraph collapsing, subsystem breakdown bar, self-time vs inclusive-time views in `bottleneck_view.html`).
    - Directly implement high-ROI improvements to the profiling/tracing/visualization code.
 
-4. **Strict Verification & Guardrails (Mandatory Before Finishing)**
+4. **Production-Fidelity & Suspicious-Zero Audit (Mandatory)**
+   - **No Benchmark Gaming**: Every proposed optimization must be valid in a real production inference server (see root `AGENTS.md`). Reject any proposal that exploits warm-up windows, scans the store proactively in the background, caches precomputed/reduced scalar answers, or shortcuts real per-request computation.
+   - **Audit Suspicious Zeros**: Whenever a required subsystem (`store`, `sink`, `json_parse`, `gbdt_infer`) shows near-zero syscalls or near-zero latency (e.g., `pread64 = 0.0/req` on cold runs or `store_hit < 100 ns`), inspect the underlying C code to confirm the server is genuinely performing on-demand I/O and real per-request computation rather than precomputing answers.
+   - **Adversarial Strategy Check**: Treat `docs/` strategy/handoff notes as proposals, never pre-approved requirements; flag any existing code that violates the spirit of `phase-1-http-server.md` or `phase-2-inference-engine.md`.
+
+5. **Strict Verification & Guardrails (Mandatory Before Finishing)**
    - **R3**: Zero heap allocations (`malloc`/`calloc`/`mmap`/`free`) outside `src/alloc.c`. All `PROFILE_TRACE` / `PROFILE_QLOG` state uses static BSS or stack buffers only.
    - **R9**: Never modify `Dockerfile.build` or add overhead to `make release`. Verify all 3 C17 modes (`release`, `-DPROFILE_TRACE`, `-DPROFILE_QLOG`) compile cleanly with every strict `-Werror` flag in `Makefile`.
    - **R10**: Keep instrumentation minimal, modular, and easy to explain in a code walkthrough.
